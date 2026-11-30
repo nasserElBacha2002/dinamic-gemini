@@ -113,6 +113,7 @@ def test_auth_me_success_with_valid_token():
         "username": "admin",
         "role": "platform_admin",
         "client_id": None,
+        "account_name": None,
     }
 
 

@@ -270,7 +270,7 @@ def _portal_auth_version_for_principal(principal_id: str) -> int | None:
     )
     if row is None:
         return None
-    return row.auth_version
+    return int(row.auth_version)
 
 
 def _auth_user_from_principal_id(principal_id: str, context: AuthContext) -> AuthUser:

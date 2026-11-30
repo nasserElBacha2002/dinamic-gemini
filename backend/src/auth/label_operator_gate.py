@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from typing import cast
 
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -112,11 +113,11 @@ class LabelOperatorGateMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next) -> Response:
         path = request.url.path
         if path.startswith(_SKIP_PREFIXES):
-            return await call_next(request)
+            return cast(Response, await call_next(request))
 
         principal = _decode_bearer_principal(request)
         if principal is None or principal.role != ROLE_LABEL_OPERATOR:
-            return await call_next(request)
+            return cast(Response, await call_next(request))
 
         if not (principal.client_id or "").strip():
             logger.info("event=label_operator_denied reason=missing_client_id path=%s", path)
@@ -150,7 +151,7 @@ class LabelOperatorGateMiddleware(BaseHTTPMiddleware):
                 },
             )
 
-        return await call_next(request)
+        return cast(Response, await call_next(request))
 
 
 __all__ = [

@@ -47,6 +47,7 @@ def test_jairo_auth_me_returns_expected_principal() -> None:
         "username": "Jairo",
         "role": "platform_admin",
         "client_id": None,
+        "account_name": None,
     }
 
 

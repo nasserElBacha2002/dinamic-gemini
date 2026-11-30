@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from fastapi import APIRouter, Depends, Header
 
 from src.api.constants.route_paths import API_V3_LABEL_PORTAL_ROUTER_PREFIX
@@ -42,7 +44,7 @@ def _get_issued_repo():
 
 
 def _get_portal_account_repo() -> LabelPortalAccountRepository:
-    return get_app_container().get_label_portal_account_repo()
+    return cast(LabelPortalAccountRepository, get_app_container().get_label_portal_account_repo())
 
 
 def get_portal_issue_use_case(

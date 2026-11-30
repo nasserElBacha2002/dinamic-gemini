@@ -21,6 +21,12 @@ def _parse_dt(value: object | None) -> datetime | None:
     return None
 
 
+def _require_dt(value: object) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    raise TypeError(f"expected datetime, got {type(value)!r}")
+
+
 class SqlLabelPortalAccountRepository(LabelPortalAccountRepository):
     def __init__(self, client: SqlServerClient) -> None:
         self._client = client
@@ -172,7 +178,7 @@ class SqlLabelPortalUserRepository(LabelPortalUserRepository):
                 """
             )
             rows = cur.fetchall()
-        return [self._row_to_user(r) for r in rows if r]
+        return _users_from_rows(self, rows)
 
     def list_by_account(self, account_id: str) -> Sequence[LabelPortalUser]:
         aid = (account_id or "").strip()
@@ -188,9 +194,9 @@ class SqlLabelPortalUserRepository(LabelPortalUserRepository):
                 (aid,),
             )
             rows = cur.fetchall()
-        return [self._row_to_user(r) for r in rows if r]
+        return _users_from_rows(self, rows)
 
-    def _fetch_one(self, where_sql: str, params: tuple) -> tuple | None:
+    def _fetch_one(self, where_sql: str, params: tuple[object, ...]) -> tuple[object, ...] | None:
         with self._client.cursor() as cur:
             cur.execute(
                 f"""
@@ -200,10 +206,13 @@ class SqlLabelPortalUserRepository(LabelPortalUserRepository):
                 """,
                 params,
             )
-            return cur.fetchone()
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return tuple(row)
 
     @staticmethod
-    def _row_to_user(row: tuple | None) -> LabelPortalUser | None:
+    def _row_to_user(row: tuple[object, ...] | None) -> LabelPortalUser | None:
         if not row:
             return None
         return LabelPortalUser(
@@ -213,9 +222,18 @@ class SqlLabelPortalUserRepository(LabelPortalUserRepository):
             full_name=str(row[3]) if row[3] else None,
             password_hash=str(row[4]),
             is_active=bool(row[5]),
-            auth_version=int(row[6]),
+            auth_version=int(str(row[6])),
             last_login_at=_parse_dt(row[7]),
-            created_at=row[8],
-            updated_at=row[9],
+            created_at=_require_dt(row[8]),
+            updated_at=_require_dt(row[9]),
             created_by=str(row[10]) if row[10] else None,
         )
+
+
+def _users_from_rows(repo: SqlLabelPortalUserRepository, rows: list[tuple[object, ...]]) -> list[LabelPortalUser]:
+    users: list[LabelPortalUser] = []
+    for row in rows:
+        user = repo._row_to_user(row)
+        if user is not None:
+            users.append(user)
+    return users

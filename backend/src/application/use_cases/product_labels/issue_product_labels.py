@@ -7,6 +7,12 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.infrastructure.repositories.sql_processing_action_idempotency_repository import (
+        SqlProcessingActionIdempotencyRepository,
+    )
 
 from src.application.dto.access_principal import AccessPrincipal
 from src.application.errors import (
@@ -42,6 +48,9 @@ from src.application.use_cases.product_labels.issue_product_labels_models import
 from src.auth.label_portal_identity import (
     is_label_portal_db_user_id,
     label_portal_user_row_id,
+)
+from src.domain.image_processing.processing_action_idempotency import (
+    ProcessingActionIdempotencyRecord,
 )
 from src.domain.product_labels.format import (
     PRODUCT_LABEL_FORMAT_VERSION,
@@ -113,17 +122,12 @@ class IssueProductLabelsUseCase:
 
     def _resolve_sql_idempotent_replay(
         self,
-        idem_repo: object,
-        record: object,
+        idem_repo: SqlProcessingActionIdempotencyRepository,
+        record: ProcessingActionIdempotencyRecord,
         *,
         wait_for_in_progress: bool = False,
     ) -> IssueProductLabelsResult | None:
-        from src.infrastructure.repositories.sql_processing_action_idempotency_repository import (
-            SqlProcessingActionIdempotencyRepository,
-        )
-
-        assert isinstance(idem_repo, SqlProcessingActionIdempotencyRepository)
-        rec = record  # ProcessingActionIdempotencyRecord
+        rec = record
         attempts = 40 if wait_for_in_progress else 1
         for attempt in range(attempts):
             existing = idem_repo.get(
@@ -158,7 +162,7 @@ class IssueProductLabelsUseCase:
         code: str,
         count: int,
         now: datetime,
-        idem_record: object,
+        idem_record: ProcessingActionIdempotencyRecord,
     ) -> IssueProductLabelsResult:
         from src.infrastructure.database.sql_transaction import SqlServerTransaction
         from src.infrastructure.repositories.sql_issued_product_label_repository import (
@@ -189,7 +193,7 @@ class IssueProductLabelsUseCase:
                     txn.rollback()
                     return inner
                 try:
-                    idem_repo.insert(idem_record)  # type: ignore[arg-type]
+                    idem_repo.insert(idem_record)
                 except IdempotencyKeyReusedError:
                     race = self._resolve_sql_idempotent_replay(
                         idem_repo, idem_record, wait_for_in_progress=True
@@ -208,11 +212,10 @@ class IssueProductLabelsUseCase:
                     issued_repo=issued_repo,
                 )
                 serialized = serialize_issue_result(result)
-                record = idem_record  # type: ignore[assignment]
-                record.response_json = serialized
-                record.status = "COMPLETED"
-                record.updated_at = now
-                idem_repo.update_response(record)
+                idem_record.response_json = serialized
+                idem_record.status = "COMPLETED"
+                idem_record.updated_at = now
+                idem_repo.update_response(idem_record)
                 txn.commit()
             return result
         except IdempotencyKeyReusedError:
