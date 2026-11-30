@@ -46,14 +46,18 @@ if ! docker image inspect "${WORKER_IMAGE}" >/dev/null 2>&1; then
   docker build -t "${WORKER_IMAGE}" -f "${ROOT}/backend/Dockerfile.worker" "${ROOT}/backend"
 fi
 
-run_logged pip_audit "${RELEASE_PY}" -m pip_audit
+run_logged pip_audit "${RELEASE_PY}" -m pip_audit -r "${ROOT}/backend/requirements.txt" --strict
+(
+  cd "${ROOT}"
+  run_logged root_npm_audit npm audit --package-lock-only --audit-level=high
+)
 (
   cd "${ROOT}/frontend"
-  run_logged frontend_npm_audit npm audit --audit-level=high
+  run_logged frontend_npm_audit npm audit --package-lock-only --audit-level=high
 )
 (
   cd "${ROOT}/mobile"
-  run_logged mobile_npm_audit npm audit --audit-level=high
+  run_logged mobile_npm_audit npm audit --package-lock-only --audit-level=high
 )
 run_logged bandit "${RELEASE_PY}" -m bandit -r backend/src scripts -q
 run_logged gitleaks_detect gitleaks detect --source "${ROOT}" --redact

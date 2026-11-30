@@ -1,48 +1,54 @@
-#!/usr/bin/env sh
+#!/usr/bin/env bash
 # Phase 4 — reproducible secrets scan via pinned gitleaks container image.
-# Scans tracked files at the working-tree state (git ls-files), excluding local
-# untracked artifacts (output/, node_modules/, .venv/).
-set -u
+# A direct invocation via sh must reach Bash before using NUL-delimited reads.
+if [ -z "${BASH_VERSION:-}" ]; then
+  exec bash "$0" "$@"
+fi
+set -uo pipefail
 
 echo "== Quality Gate — Security audit (gitleaks) =="
 
-ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+ROOT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$0")/../.." && pwd)" || exit 2
 RAW_DIR="$ROOT_DIR/audit/raw"
 REPORT="$RAW_DIR/backend-gitleaks.json"
 EXIT_SIDE="$REPORT.exitcode"
 GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46}"
 
-mkdir -p "$RAW_DIR"
+mkdir -p "$RAW_DIR" || exit 2
+rm -f "$REPORT" "$EXIT_SIDE" || exit 2
 
-if ! command -v docker >/dev/null 2>&1; then
-  echo "gitleaks no ejecutado: docker no disponible." >"$REPORT"
-  echo "2" >"$EXIT_SIDE"
-  echo "ERROR: docker required for gitleaks" >&2
-  exit 2
-fi
+scan_error() {
+  printf '%s\n' "$1" >"$REPORT"
+  printf '%s\n' "${2:-2}" >"$EXIT_SIDE"
+  printf 'ERROR: %s\n' "$1" >&2
+  exit "${2:-2}"
+}
 
-if ! command -v git >/dev/null 2>&1; then
-  echo "gitleaks no ejecutado: git no disponible." >"$REPORT"
-  echo "2" >"$EXIT_SIDE"
-  exit 2
-fi
+command -v docker >/dev/null 2>&1 || scan_error "gitleaks no ejecutado: docker no disponible."
+command -v git >/dev/null 2>&1 || scan_error "gitleaks no ejecutado: git no disponible."
 
-SCAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks-wt.XXXXXX")"
-cleanup() { rm -rf "$SCAN_DIR"; }
-trap cleanup EXIT
+SCAN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gitleaks-wt.XXXXXX")" \
+  || scan_error "No se pudo crear el directorio temporal de gitleaks."
+trap 'rm -rf -- "$SCAN_DIR"' EXIT
 
-# Materialize tracked paths from the working tree (includes unstaged edits to tracked files).
-git -C "$ROOT_DIR" ls-files -z | while IFS= read -r -d '' rel; do
+# Copy tracked regular files from the working tree, including unstaged edits.
+# Skip deleted paths and symlinks, and reject parents that resolve outside the repository.
+if ! git -C "$ROOT_DIR" ls-files --cached --deduplicate -z | while IFS= read -r -d '' rel; do
   src="$ROOT_DIR/$rel"
-  [ -f "$src" ] || continue
+  [[ -f "$src" && ! -L "$src" ]] || continue
+  parent="$(CDPATH='' cd -P -- "${src%/*}" && printf '%s/' "$PWD")" || exit 2
+  case "$parent" in
+    "$ROOT_DIR"/*) ;;
+    *) continue ;;
+  esac
   dest="$SCAN_DIR/$rel"
-  mkdir -p "$(dirname "$dest")"
-  cp "$src" "$dest"
-done
-cp "$ROOT_DIR/.gitleaks.toml" "$SCAN_DIR/.gitleaks.toml"
+  mkdir -p -- "${dest%/*}" && cp -- "$src" "$dest" || exit 2
+done; then
+  scan_error "No se pudo preparar el árbol rastreado para gitleaks."
+fi
+[ -f "$SCAN_DIR/.gitleaks.toml" ] || scan_error "Falta .gitleaks.toml en el árbol rastreado."
 
-rm -f "$REPORT" "$EXIT_SIDE"
-set +e
+# Use a dedicated findings code to distinguish findings from tool failures.
 docker run --rm \
   -v "$SCAN_DIR:/repo:ro" \
   -v "$RAW_DIR:/out" \
@@ -54,17 +60,27 @@ docker run --rm \
   --no-git \
   --report-format=json \
   --report-path=/out/backend-gitleaks.json \
-  --exit-code=1
+  --exit-code=3
 RC=$?
-set -e
-echo "$RC" >"$EXIT_SIDE"
 
-if [ ! -f "$REPORT" ]; then
-  echo '[]' >"$REPORT"
-fi
+case "$RC" in
+  0)
+    if [ ! -s "$REPORT" ]; then
+      echo '[]' >"$REPORT" || exit 2
+    fi
+    ;;
+  3)
+    [ -s "$REPORT" ] || scan_error "Gitleaks informó hallazgos sin generar el reporte."
+    RC=1
+    ;;
+  1)
+    scan_error "Gitleaks falló durante la ejecución (exit 1)."
+    ;;
+  *)
+    scan_error "Gitleaks falló durante la ejecución (exit $RC)." "$RC"
+    ;;
+esac
 
+# Keep the collector contract: findings are signaled through the report and sidecar.
+printf '%s\n' "$RC" >"$EXIT_SIDE" || exit 2
 echo "Gitleaks exit=$RC image=$GITLEAKS_IMAGE report=$REPORT mode=git-ls-files-working-tree"
-if [ "$RC" -eq 0 ] || [ "$RC" -eq 1 ]; then
-  exit 0
-fi
-exit "$RC"

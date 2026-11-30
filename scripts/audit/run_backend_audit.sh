@@ -183,30 +183,28 @@ else
   fi
 fi
 
-# pip-audit
-if [ -z "${AUDIT_PYTHON:-}" ] || ! "$AUDIT_PYTHON" -c "import pip_audit" >/dev/null 2>&1; then
+# Audit the requirements installed by backend/Dockerfile and Dockerfile.worker.
+if [ -z "$BACKEND_DIR" ] || [ ! -f "$BACKEND_DIR/requirements.txt" ]; then
+  PIP_AUDIT_STATUS="EXECUTION_ERROR"
+  write_note "$PIP_AUDIT_REPORT" "pip-audit: falta backend/requirements.txt."
+  audit_write_exitcode "$PIP_AUDIT_REPORT" 2
+elif ! module_available pip_audit; then
   PIP_AUDIT_STATUS="NOT_AVAILABLE"
   write_note "$PIP_AUDIT_REPORT" "pip-audit no instalado en el entorno actual."
   audit_write_exitcode "$PIP_AUDIT_REPORT" 127
 else
-  if [ -n "$BACKEND_DIR" ] && [ -f "$BACKEND_DIR/pyproject.toml" ]; then
-    (
-      cd "$BACKEND_DIR" || exit 1
-      audit_run_module pip_audit --path . --format json --skip-editable
-    ) >"$PIP_AUDIT_REPORT" 2>&1
-    rc=$?
-    audit_write_exitcode "$PIP_AUDIT_REPORT" "$rc"
-    PIP_AUDIT_STATUS="$(mark_from_exit_code "$rc")"
-  elif [ -n "$BACKEND_DIR" ] && [ -f "$BACKEND_DIR/requirements.txt" ]; then
-    audit_run_module pip_audit -r "$BACKEND_DIR/requirements.txt" --format json >"$PIP_AUDIT_REPORT" 2>&1
-    rc=$?
-    audit_write_exitcode "$PIP_AUDIT_REPORT" "$rc"
-    PIP_AUDIT_STATUS="$(mark_from_exit_code "$rc")"
-  else
-    PIP_AUDIT_STATUS="SKIPPED"
-    write_note "$PIP_AUDIT_REPORT" "pip-audit no ejecutado: no existe backend/pyproject.toml ni backend/requirements.txt."
-    audit_write_exitcode "$PIP_AUDIT_REPORT" 0
+  audit_run_module pip_audit -r "$BACKEND_DIR/requirements.txt" --strict --format json \
+    >"$PIP_AUDIT_REPORT" 2>"$PIP_AUDIT_REPORT.stderr"
+  rc=$?
+  if [ ! -s "$PIP_AUDIT_REPORT" ]; then
+    cat "$PIP_AUDIT_REPORT.stderr" >"$PIP_AUDIT_REPORT"
+    # pip-audit reports both vulnerabilities and fatal errors with exit 1.
+    if [ "$rc" -eq 1 ]; then
+      rc=2
+    fi
   fi
+  audit_write_exitcode "$PIP_AUDIT_REPORT" "$rc"
+  PIP_AUDIT_STATUS="$(mark_from_exit_code "$rc")"
 fi
 
 # Pytest — prefer repo-root invocation matching CI when possible
