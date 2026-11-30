@@ -666,6 +666,17 @@
     "login_title": "Login title",
     "product_label": "Product label"
   },
+  "labels_portal": {
+    "title": "Label generator",
+    "client_select": "Client",
+    "client_assigned": "Assigned client",
+    "client_assigned_name": "Authorized client: {{name}}",
+    "clients_load_error": "Could not load clients.",
+    "forbidden": "You do not have permission to generate labels.",
+    "portal_only_hint": "Your account is limited to this portal. Use full Conteo credentials for the main application.",
+    "print_success": "Labels issued. If you cancelled printing, you can print again from the browser.",
+    "supplier_manual_hint": "Optional. Type a supplier name; it is not tied to the Counting catalog."
+  },
   "benchmark": {
     "compare_readonly_explain": "Compare readonly explain",
     "compare_two_runs_title": "Compare two runs title",
@@ -1854,7 +1865,29 @@
     "analytics": "Analytics",
     "clients": "Clients",
     "ai_config": "AI configuration",
-    "storage_maintenance": "File maintenance"
+    "storage_maintenance": "File maintenance",
+    "label_portal_users": "Label portal users"
+  },
+  "label_portal_admin": {
+    "title": "Label portal users",
+    "subtitle": "Accounts and access separate from Counting",
+    "new_account": "New account",
+    "new_user": "New user",
+    "load_error": "Could not load the portal directory.",
+    "save_error": "Could not save.",
+    "col_user": "User",
+    "col_account": "Portal account",
+    "col_status": "Status",
+    "col_actions": "Actions",
+    "status_active": "Active",
+    "status_inactive": "Inactive",
+    "disable": "Disable",
+    "enable": "Enable",
+    "account_name": "Account name",
+    "username": "Login username",
+    "password": "Initial password",
+    "full_name": "Full name",
+    "empty_users": "No portal users yet."
   },
   "root": {
     "not_found": "Not found"

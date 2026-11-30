@@ -1,7 +1,13 @@
 import { useMemo } from 'react';
 import { Routes, Route, useLocation, Navigate, useParams } from 'react-router-dom';
 import { Box, CircularProgress } from '@mui/material';
-import { ROUTE_HOME, ROUTE_LOGIN, ROUTE_PATH, pathToInventory } from './constants/appRoutes';
+import {
+  ROUTE_HOME,
+  ROUTE_LABELS_PORTAL,
+  ROUTE_LOGIN,
+  ROUTE_PATH,
+  pathToInventory,
+} from './constants/appRoutes';
 import MetricsLegacyRedirect from './pages/analytics/MetricsLegacyRedirect';
 import ObservabilityLegacyRedirect from './pages/analytics/ObservabilityLegacyRedirect';
 import AisleObservabilityPage from './pages/AisleObservabilityPage';
@@ -24,10 +30,15 @@ import ClientDetail from './pages/ClientDetail';
 import ClientSupplierDetail from './pages/ClientSupplierDetail';
 import AdminAiConfigPage from './pages/AdminAiConfigPage';
 import AdminStorageMaintenancePage from './pages/AdminStorageMaintenancePage';
+import AdminLabelPortalUsersPage from './pages/AdminLabelPortalUsersPage';
 import RequireUsernameAdmin from './features/auth/RequireUsernameAdmin';
 import IngestionSessionsLegacyRedirect from './features/ingestionSessions/pages/IngestionSessionsLegacyRedirect';
 import PublicLiveViewPage from './pages/PublicLiveViewPage';
+import LabelsPortalPage from './pages/LabelsPortalPage';
 import { ROUTE_PUBLIC_LIVE } from './constants/appRoutes';
+import { canManageLabelPortal, isLabelPortalOnlyUser } from './features/auth/capabilities';
+import { resolvePostLoginPath } from './features/auth/authNavigation';
+import { isLabelsPortalHostname } from './features/labels/portalHost';
 
 /** Aisle-scoped physical locations were removed; keep legacy URLs from 404ing. */
 function AisleLocationsRedirect() {
@@ -82,6 +93,10 @@ function App() {
     ),
     []
   );
+  const adminLabelPortalUsersEl = useMemo(
+    () => (canManageLabelPortal(user) ? <AdminLabelPortalUsersPage /> : <Navigate to={ROUTE_HOME} replace />),
+    [user]
+  );
   const adminStorageMaintenanceEl = useMemo(
     () => (
       <RequireUsernameAdmin>
@@ -93,20 +108,52 @@ function App() {
   const ingestionSessionsRedirectEl = useMemo(() => <IngestionSessionsLegacyRedirect />, []);
   const aisleObservabilityEl = useMemo(() => <AisleObservabilityPage />, []);
   const publicLiveEl = useMemo(() => <PublicLiveViewPage />, []);
+  const labelsPortalEl = useMemo(() => <LabelsPortalPage />, []);
   const isPublicLiveRoute = location.pathname.startsWith('/live/');
+  const isLabelsPortalRoute =
+    location.pathname === ROUTE_LABELS_PORTAL ||
+    location.pathname.startsWith(`${ROUTE_LABELS_PORTAL}/`);
+  const onLabelsPortalHost = isLabelsPortalHostname();
   if (!initialized) {
     return <AuthLoading />;
   }
   if (!user && location.pathname !== ROUTE_LOGIN && !isPublicLiveRoute) {
-    return <Navigate to={ROUTE_LOGIN} replace />;
+    const loginTarget = isLabelsPortalRoute
+      ? `${ROUTE_LOGIN}?next=${encodeURIComponent(ROUTE_LABELS_PORTAL)}`
+      : ROUTE_LOGIN;
+    return <Navigate to={loginTarget} replace />;
   }
   if (user && location.pathname === ROUTE_LOGIN) {
-    return <Navigate to={ROUTE_HOME} replace />;
+    const params = new URLSearchParams(location.search);
+    return <Navigate to={resolvePostLoginPath(user, params.get('next'))} replace />;
+  }
+  if (
+    user &&
+    isLabelPortalOnlyUser(user) &&
+    !isLabelsPortalRoute &&
+    location.pathname !== ROUTE_LOGIN
+  ) {
+    return <Navigate to={ROUTE_LABELS_PORTAL} replace />;
+  }
+  if (onLabelsPortalHost && location.pathname === ROUTE_HOME) {
+    return <Navigate to={ROUTE_LABELS_PORTAL} replace />;
+  }
+  if (onLabelsPortalHost && isPublicLiveRoute) {
+    return <Navigate to={ROUTE_LABELS_PORTAL} replace />;
+  }
+  if (
+    onLabelsPortalHost &&
+    user &&
+    !isLabelsPortalRoute &&
+    location.pathname !== ROUTE_LOGIN
+  ) {
+    return <Navigate to={ROUTE_LABELS_PORTAL} replace />;
   }
 
   return (
     <Routes>
       <Route path={ROUTE_PUBLIC_LIVE} element={publicLiveEl} />
+      <Route path={ROUTE_LABELS_PORTAL} element={labelsPortalEl} />
       <Route path={ROUTE_LOGIN} element={loginEl} />
       <Route path={ROUTE_HOME} element={shellEl}>
         <Route index element={listEl} />
@@ -121,6 +168,7 @@ function App() {
         <Route path={ROUTE_PATH.ingestionSessions} element={ingestionSessionsRedirectEl} />
         <Route path={ROUTE_PATH.ingestionSessionDetail} element={ingestionSessionsRedirectEl} />
         <Route path={ROUTE_PATH.adminAiConfig} element={adminAiConfigEl} />
+        <Route path={ROUTE_PATH.adminLabelPortalUsers} element={adminLabelPortalUsersEl} />
         <Route path={ROUTE_PATH.adminStorageMaintenance} element={adminStorageMaintenanceEl} />
         <Route path={ROUTE_PATH.dashboard} element={<Navigate to={ROUTE_HOME} replace />} />
         <Route path={ROUTE_PATH.settings} element={<Navigate to={ROUTE_HOME} replace />} />

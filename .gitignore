@@ -75,6 +75,12 @@ DIN-508/phase-2/corrections/final-corrections-status.txt
 DIN-508/phase-2/corrections/final-corrections-tests.txt
 DIN-508/phase-2/corrections/final-corrections-validation.md
 
+# Ticket evidence (local only — keep out of implementation PR diff)
+DIN-563/
+DIN-563-corrections-round-*/
+DIN-563-corrections-round-*.zip
+review/
+
 # Output files
 output/
 *.log

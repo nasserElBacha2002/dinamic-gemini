@@ -44,6 +44,7 @@ class ProcessingActionIdempotencyService:
         payload: dict[str, Any],
         actor: str | None,
         now: datetime,
+        insert_persisted: bool = True,
     ) -> IdempotencyBeginResult:
         if not idempotency_key:
             return IdempotencyBeginResult(replay=False, record=None)
@@ -77,6 +78,8 @@ class ProcessingActionIdempotencyService:
             updated_at=now,
             actor=actor,
         )
+        if not insert_persisted:
+            return IdempotencyBeginResult(replay=False, record=record)
         try:
             self._repo.insert(record)
         except IdempotencyKeyReusedError:
@@ -116,6 +119,21 @@ class ProcessingActionIdempotencyService:
         record.state_version = state_version
         record.updated_at = now
         self._repo.update_response(record)
+
+    def persist_in_progress(
+        self,
+        record: ProcessingActionIdempotencyRecord | None,
+    ) -> None:
+        if record is None:
+            return
+        self._repo.insert(record)
+
+    def abandon_in_progress(self, record: ProcessingActionIdempotencyRecord | None) -> None:
+        if record is None:
+            return
+        delete = getattr(self._repo, "delete_in_progress", None)
+        if callable(delete):
+            delete(record)
 
 
 __all__ = [

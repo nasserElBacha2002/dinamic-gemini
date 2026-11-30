@@ -2689,6 +2689,26 @@ class AuthSettings(BaseModel):
             "Optional client/company scope for the Jairo operator JWT. Env: AUTH_JAIRO_CLIENT_ID."
         ),
     )
+    auth_labels_portal_username: str = Field(
+        default_factory=lambda: (os.getenv("AUTH_LABELS_PORTAL_USERNAME", "") or "").strip(),
+        description=(
+            "Optional dedicated label-portal login username (role label_operator). "
+            "Requires hash + client_id. Env: AUTH_LABELS_PORTAL_USERNAME."
+        ),
+    )
+    auth_labels_portal_password_hash: str = Field(
+        default_factory=lambda: (os.getenv("AUTH_LABELS_PORTAL_PASSWORD_HASH", "") or "").strip(),
+        description=(
+            "Bcrypt hash for optional label-portal-only principal. Env: AUTH_LABELS_PORTAL_PASSWORD_HASH."
+        ),
+    )
+    auth_labels_portal_client_id: str = Field(
+        default_factory=lambda: (os.getenv("AUTH_LABELS_PORTAL_CLIENT_ID", "") or "").strip(),
+        description=(
+            "Required client scope when label-portal principal is enabled. "
+            "Env: AUTH_LABELS_PORTAL_CLIENT_ID."
+        ),
+    )
     auth_token_secret: str = Field(
         default_factory=lambda: (os.getenv("AUTH_TOKEN_SECRET", "") or "").strip(),
         description="Secret key used to sign auth tokens. Env: AUTH_TOKEN_SECRET.",

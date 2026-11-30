@@ -1507,6 +1507,30 @@ class AppContainer:
         )
         return self._issued_product_label_repo
 
+    def get_label_portal_account_repo(self):
+        if getattr(self, "_label_portal_account_repo", None) is not None:
+            return self._label_portal_account_repo
+        from src.runtime.container.repository_builders import (
+            build_label_portal_account_repository,
+        )
+
+        self._label_portal_account_repo = build_label_portal_account_repository(
+            self._build_sql_repository_or_memory
+        )
+        return self._label_portal_account_repo
+
+    def get_label_portal_user_repo(self):
+        if getattr(self, "_label_portal_user_repo", None) is not None:
+            return self._label_portal_user_repo
+        from src.runtime.container.repository_builders import (
+            build_label_portal_user_repository,
+        )
+
+        self._label_portal_user_repo = build_label_portal_user_repository(
+            self._build_sql_repository_or_memory
+        )
+        return self._label_portal_user_repo
+
     def get_manual_position_override_repo(self):
         if getattr(self, "_manual_position_override_repo", None) is not None:
             return self._manual_position_override_repo

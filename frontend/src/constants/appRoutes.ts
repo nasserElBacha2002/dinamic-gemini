@@ -7,9 +7,17 @@ import { ANALYTICS_TAB_QUERY_KEY, analyticsTabToUrl } from './analyticsTabs';
 import type { AnalyticsDashboardTab } from '../features/analytics-dashboard/types';
 
 export const ROUTE_LOGIN = '/login';
+/** Standalone product label generator (DIN-563). */
+export const ROUTE_LABELS_PORTAL = '/etiquetas';
 /** Anonymous public live viewer (no auth shell). */
 export const ROUTE_PUBLIC_LIVE = '/live/:token';
 export const ROUTE_HOME = '/';
+
+/** Allowed relative paths after login (`?next=`). */
+export function isSafeInAppRedirect(path: string): boolean {
+  if (!path.startsWith('/') || path.startsWith('//')) return false;
+  return !path.includes('://');
+}
 export const ROUTE_METRICS = '/metrics';
 export const ROUTE_ANALITICA = '/analitica';
 export const ROUTE_OBSERVABILIDAD = '/observabilidad';
@@ -20,6 +28,7 @@ export const LEGACY_OBSERVABILITY_ROUTE = ROUTE_OBSERVABILIDAD;
 export const ROUTE_CLIENTS = '/clientes';
 export const ROUTE_ADMIN_AI_CONFIG = '/admin/ai-config';
 export const ROUTE_ADMIN_STORAGE_MAINTENANCE = '/admin/storage-maintenance';
+export const ROUTE_ADMIN_LABEL_PORTAL_USERS = '/admin/label-portal-users';
 export const ROUTE_INGESTION_SESSIONS = '/ingestion-sessions';
 
 /** URL segment for inventory-scoped paths (leading slash added in builders). */
@@ -39,6 +48,7 @@ export const ROUTE_PATH = {
   ingestionSessions: 'ingestion-sessions',
   adminAiConfig: 'admin/ai-config',
   adminStorageMaintenance: 'admin/storage-maintenance',
+  adminLabelPortalUsers: 'admin/label-portal-users',
   dashboard: 'dashboard',
   settings: 'settings',
   inventoryDetail: 'inventories/:inventoryId',
