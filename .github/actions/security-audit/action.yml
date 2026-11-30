@@ -9,6 +9,11 @@ runs:
       with:
         python-version: "3.11"
 
+    - name: Verify container exception policy
+      if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+      shell: bash
+      run: python -m unittest discover -s scripts/audit/tests -p test_trivy_image_gate.py
+
     - name: Install Python scanners
       id: python-scanners
       if: ${{ !cancelled() && steps.python.outcome == 'success' }}
@@ -73,11 +78,31 @@ runs:
       shell: bash
       run: |
         docker build --file backend/Dockerfile --tag dinamic-audit-api:ci backend
-        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m dinamic-audit-api:ci
+        report="$RUNNER_TEMP/trivy-api.json"
+        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+          --ignorefile /dev/null --exit-code 0 --timeout 5m --format json --output "$report" dinamic-audit-api:ci
+        trivy convert --scanners vuln --ignorefile /dev/null --format table "$report"
+        python scripts/audit/check_trivy_image.py dinamic-audit-api:ci "$report" \
+          .github/actions/security-audit/debian-image-exceptions.json
 
     - name: Trivy (backend worker image)
       if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
       shell: bash
       run: |
         docker build --file backend/Dockerfile.worker --tag dinamic-audit-worker:ci backend
-        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m dinamic-audit-worker:ci
+        report="$RUNNER_TEMP/trivy-worker.json"
+        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+          --ignorefile /dev/null --exit-code 0 --timeout 5m --format json --output "$report" dinamic-audit-worker:ci
+        trivy convert --scanners vuln --ignorefile /dev/null --format table "$report"
+        python scripts/audit/check_trivy_image.py dinamic-audit-worker:ci "$report" \
+          .github/actions/security-audit/debian-image-exceptions.json
+
+    - name: Upload container scan reports
+      if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: trivy-backend-images
+        path: |
+          ${{ runner.temp }}/trivy-api.json
+          ${{ runner.temp }}/trivy-worker.json
+        if-no-files-found: ignore
