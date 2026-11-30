@@ -12,6 +12,7 @@ module.exports = {
     '<rootDir>/tests/base64ToBytes.test.ts',
     '<rootDir>/tests/compositeCursor.test.ts',
     '<rootDir>/tests/imageFilter.test.ts',
+    '<rootDir>/tests/metroAssetDimensions.test.ts',
     '<rootDir>/tests/stability.test.ts',
     '<rootDir>/tests/photoDetection.test.ts',
     '<rootDir>/tests/incrementalScan.test.ts',
