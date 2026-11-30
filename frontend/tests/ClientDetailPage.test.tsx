@@ -7,6 +7,20 @@ import ClientDetail from '../src/pages/ClientDetail';
 import { AppSnackbarProvider } from '../src/components/ui';
 import { pathToClientSupplier, pathToInventory } from '../src/constants/appRoutes';
 
+const { mockUseAuth } = vi.hoisted(() => ({
+  mockUseAuth: vi.fn(() => ({
+    user: { id: 'admin', username: 'admin', role: 'platform_admin' },
+    token: 'token',
+    initialized: true,
+    login: vi.fn(),
+    logout: vi.fn(),
+  })),
+}));
+
+vi.mock('../src/features/auth', () => ({
+  useAuth: () => mockUseAuth(),
+}));
+
 const {
   useClientMock,
   useClientSuppliersMock,

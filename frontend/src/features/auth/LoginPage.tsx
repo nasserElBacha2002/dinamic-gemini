@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ROUTE_HOME } from '../../constants/appRoutes';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Box, Button, IconButton, InputAdornment, TextField, Typography, Paper, Alert } from '@mui/material';
 import { useTranslation } from 'react-i18next';
 import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined';
@@ -8,6 +7,7 @@ import VisibilityOffOutlinedIcon from '@mui/icons-material/VisibilityOffOutlined
 import { login as loginApi, getAuthErrorMessage } from './api';
 import { useAuth } from './store';
 import { setStoredSession } from './storage';
+import { resolvePostLoginPath } from './authNavigation';
 
 /**
  * LoginPage — implementation.
@@ -19,6 +19,7 @@ export default function LoginPage() {
   const { t } = useTranslation();
   const { login } = useAuth();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -38,7 +39,7 @@ export default function LoginPage() {
       // Persist both access and refresh tokens so future refresh flows can be implemented.
       setStoredSession(res.access_token, res.refresh_token ?? null);
       login(res.user, res.access_token);
-      navigate(ROUTE_HOME, { replace: true });
+      navigate(resolvePostLoginPath(res.user, searchParams.get('next')), { replace: true });
     } catch (err) {
       setErrorMessage(getAuthErrorMessage(err));
     } finally {

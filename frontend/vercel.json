@@ -1,6 +1,44 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "etiquetas.dinamic-gemini.vercel.app" }],
+      "destination": "https://etiquetas.dinamiceducation.com/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "etiquetas.dinamic-gemini.vercel.com" }],
+      "destination": "https://etiquetas.dinamiceducation.com/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/",
+      "has": [{ "type": "host", "value": "etiquetas.dinamiceducation.com" }],
+      "destination": "/etiquetas",
+      "permanent": false
+    }
+  ],
   "headers": [
+    {
+      "source": "/etiquetas",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/etiquetas/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
     {
       "source": "/(.*)",
       "headers": [

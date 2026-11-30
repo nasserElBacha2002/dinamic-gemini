@@ -402,6 +402,7 @@ from src.application.errors import (
     DuplicateAisleCodeError,
     DurableCommandMissingError,
     EmptyUploadError,
+    IdempotencyInProgressError,
     IdempotencyKeyReusedError,
     IdempotentJobInconsistencyError,
     ImageAlreadyHasResultsError,
@@ -1088,6 +1089,11 @@ _HTTP_EXCEPTION_DISPATCH: dict[type[BaseException], Callable[[BaseException], HT
         409,
         error_code="IDEMPOTENCY_KEY_REUSED",
         detail=lambda e: str(e) or "Idempotency key reused with a different payload.",
+    ),
+    IdempotencyInProgressError: _structured_detail(
+        409,
+        error_code="IDEMPOTENCY_IN_PROGRESS",
+        detail=lambda e: str(e) or "A prior request with this idempotency key is still in progress.",
     ),
     DurableCommandMissingError: _structured_detail(
         500,

@@ -46,6 +46,17 @@ describe('productLabelsApi', () => {
     expect(opts.body).not.toBeTypeOf('string');
   });
 
+  it('forwards Idempotency-Key when provided', async () => {
+    const issueProductLabels = await loadIssueProductLabels('');
+    await issueProductLabels(
+      'client-1',
+      { internal_code: 'A', quantity: 1 },
+      { idempotencyKey: 'key-abc' }
+    );
+    const [, opts] = apiRequestJson.mock.calls[0];
+    expect(opts.headers).toEqual({ 'Idempotency-Key': 'key-abc' });
+  });
+
   it('preserves the relative API URL when VITE_API_BASE_URL is empty', async () => {
     const issueProductLabels = await loadIssueProductLabels('');
 

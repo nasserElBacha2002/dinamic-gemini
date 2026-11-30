@@ -15,6 +15,7 @@ from src.database.sqlserver import SqlServerClient
 from src.domain.image_processing.processing_action_idempotency import (
     ProcessingActionIdempotencyRecord,
 )
+from src.infrastructure.database.sql_transaction import sql_repository_cursor
 
 
 def _utc(dt: datetime | None) -> datetime | None:
@@ -45,8 +46,9 @@ def _row(row: object) -> ProcessingActionIdempotencyRecord:
 
 
 class SqlProcessingActionIdempotencyRepository(ProcessingActionIdempotencyRepository):
-    def __init__(self, client: SqlServerClient) -> None:
+    def __init__(self, client: SqlServerClient, *, connection: object | None = None) -> None:
         self._client = client
+        self._connection = connection
 
     def get(
         self,
@@ -56,7 +58,7 @@ class SqlProcessingActionIdempotencyRepository(ProcessingActionIdempotencyReposi
         asset_id: str,
         idempotency_key: str,
     ) -> ProcessingActionIdempotencyRecord | None:
-        with self._client.cursor() as cur:
+        with sql_repository_cursor(self._client, connection=self._connection) as cur:
             cur.execute(
                 """
                 SELECT id, action_type, job_id, asset_id, idempotency_key, request_hash,
@@ -70,7 +72,7 @@ class SqlProcessingActionIdempotencyRepository(ProcessingActionIdempotencyReposi
         return _row(row) if row else None
 
     def insert(self, record: ProcessingActionIdempotencyRecord) -> None:
-        with self._client.cursor() as cur:
+        with sql_repository_cursor(self._client, connection=self._connection) as cur:
             try:
                 cur.execute(
                     """
@@ -100,7 +102,7 @@ class SqlProcessingActionIdempotencyRepository(ProcessingActionIdempotencyReposi
                 ) from exc
 
     def update_response(self, record: ProcessingActionIdempotencyRecord) -> None:
-        with self._client.cursor() as cur:
+        with sql_repository_cursor(self._client, connection=self._connection) as cur:
             cur.execute(
                 """
                 UPDATE processing_action_idempotency

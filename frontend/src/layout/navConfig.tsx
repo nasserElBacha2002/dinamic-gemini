@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import {
   ROUTE_ADMIN_AI_CONFIG,
+  ROUTE_ADMIN_LABEL_PORTAL_USERS,
   ROUTE_ADMIN_STORAGE_MAINTENANCE,
   ROUTE_CLIENTS,
   ROUTE_HOME,
@@ -10,6 +11,7 @@ import Inventory2OutlinedIcon from '@mui/icons-material/Inventory2Outlined';
 import AnalyticsOutlinedIcon from '@mui/icons-material/AnalyticsOutlined';
 import PsychologyOutlinedIcon from '@mui/icons-material/PsychologyOutlined';
 import CleaningServicesOutlinedIcon from '@mui/icons-material/CleaningServicesOutlined';
+import LocalOfferOutlinedIcon from '@mui/icons-material/LocalOfferOutlined';
 import BusinessRoundedIcon from '@mui/icons-material/BusinessRounded';
 import { DRAWER_WIDTH_PX } from '../components/shell/layoutConstants';
 
@@ -41,4 +43,10 @@ export const ADMIN_STORAGE_MAINTENANCE_NAV_ITEM: PrimaryNavItem = {
   labelKey: 'nav.storage_maintenance',
   to: ROUTE_ADMIN_STORAGE_MAINTENANCE,
   icon: <CleaningServicesOutlinedIcon fontSize="small" />,
+};
+
+export const ADMIN_LABEL_PORTAL_USERS_NAV_ITEM: PrimaryNavItem = {
+  labelKey: 'nav.label_portal_users',
+  to: ROUTE_ADMIN_LABEL_PORTAL_USERS,
+  icon: <LocalOfferOutlinedIcon fontSize="small" />,
 };

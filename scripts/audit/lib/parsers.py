@@ -325,6 +325,11 @@ def parse_pip_audit(path: Path, *, exit_code: Optional[int] = None) -> ParsedToo
         tr.status = ToolStatus.SKIPPED.value
         tr.severity = "info"
         return tr
+    if tr.exit_code not in (None, 0, 1):
+        tr.status = ToolStatus.EXECUTION_ERROR.value
+        tr.error = f"pip-audit exit {tr.exit_code}"
+        tr.severity = "high"
+        return tr
     lowered = content.lower()
     if "connection" in lowered and ("error" in lowered or "failed" in lowered or "timeout" in lowered):
         if extract_json_object(content) is None:
@@ -338,11 +343,6 @@ def parse_pip_audit(path: Path, *, exit_code: Optional[int] = None) -> ParsedToo
         return tr
     data = extract_json_object(content)
     if data is None:
-        if tr.exit_code not in (None, 0, 1):
-            tr.status = ToolStatus.EXECUTION_ERROR.value
-            tr.error = f"pip-audit exit {tr.exit_code} sin JSON"
-            tr.severity = "high"
-            return tr
         tr.status = ToolStatus.PARSE_ERROR.value
         tr.severity = "low"
         tr.error = "JSON inválido en pip-audit."

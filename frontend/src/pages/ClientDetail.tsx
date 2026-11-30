@@ -6,6 +6,8 @@ import type { ClientSupplier, InventoryListItem } from '../api/types';
 import CreateClientSupplierDialog from '../components/CreateClientSupplierDialog';
 import CreateInventoryDialog from '../components/CreateInventoryDialog';
 import LabelGeneratorDialog from '../features/clients/components/LabelGeneratorDialog';
+import { useAuth } from '../features/auth';
+import { canIssueProductLabels } from '../features/auth/capabilities';
 import { PageHeader } from '../components/shell';
 import {
   DataTable,
@@ -45,7 +47,9 @@ function statusSemantic(status: string): 'success' | 'neutral' {
 
 export default function ClientDetail() {
   const { t } = useTranslation();
+  const { user } = useAuth();
   const navigate = useNavigate();
+  const showLabelGenerator = canIssueProductLabels(user);
   const { showSnackbar } = useAppSnackbar();
   const { clientId } = useParams<{ clientId: string }>();
   const safeClientId = (clientId ?? '').trim();
@@ -244,14 +248,16 @@ export default function ClientDetail() {
             >
               {t('position_labels.title')}
             </Button>
-            <Button
-              variant="outlined"
-              size="small"
-              onClick={() => setLabelGeneratorOpen(true)}
-              disabled={!safeClientId || !clientQuery.data}
-            >
-              {t('clients.labels.action_generate')}
-            </Button>
+            {showLabelGenerator ? (
+              <Button
+                variant="outlined"
+                size="small"
+                onClick={() => setLabelGeneratorOpen(true)}
+                disabled={!safeClientId || !clientQuery.data}
+              >
+                {t('clients.labels.action_generate')}
+              </Button>
+            ) : null}
             <Button component={RouterLink} to={ROUTE_CLIENTS} variant="outlined" size="small">
               {t('clients.detail.back_to_list')}
             </Button>

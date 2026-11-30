@@ -812,6 +812,56 @@ def build_client_position_label_repository(
     )
 
 
+def build_label_portal_account_repository(
+    build_repo: BuildSqlOrMemory[_RepoT],
+) -> _RepoT:
+    def _sql(client: SqlServerClient):
+        from src.infrastructure.repositories.sql_label_portal_repositories import (
+            SqlLabelPortalAccountRepository,
+        )
+
+        return SqlLabelPortalAccountRepository(client)
+
+    def _memory():
+        from src.infrastructure.repositories.memory_label_portal_repositories import (
+            MemoryLabelPortalAccountRepository,
+        )
+
+        return MemoryLabelPortalAccountRepository()
+
+    return build_repo(
+        backend_info_name="LabelPortalAccountRepository",
+        sql_error_subject="label_portal_account repo",
+        build_sql=_sql,
+        build_memory=_memory,
+    )
+
+
+def build_label_portal_user_repository(
+    build_repo: BuildSqlOrMemory[_RepoT],
+) -> _RepoT:
+    def _sql(client: SqlServerClient):
+        from src.infrastructure.repositories.sql_label_portal_repositories import (
+            SqlLabelPortalUserRepository,
+        )
+
+        return SqlLabelPortalUserRepository(client)
+
+    def _memory():
+        from src.infrastructure.repositories.memory_label_portal_repositories import (
+            MemoryLabelPortalUserRepository,
+        )
+
+        return MemoryLabelPortalUserRepository()
+
+    return build_repo(
+        backend_info_name="LabelPortalUserRepository",
+        sql_error_subject="label_portal_user repo",
+        build_sql=_sql,
+        build_memory=_memory,
+    )
+
+
 def build_issued_product_label_repository(
     build_repo: BuildSqlOrMemory[_RepoT],
 ) -> _RepoT:

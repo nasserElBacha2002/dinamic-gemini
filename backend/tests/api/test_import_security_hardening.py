@@ -98,6 +98,22 @@ def test_cors_hosted_requires_https() -> None:
     assert origins == ["https://app.example.com"]
 
 
+def test_cors_hosted_accepts_labels_portal_and_conteo_vercel_origins() -> None:
+    raw = (
+        "https://dinamic-gemini.vercel.app,"
+        "https://etiquetas.dinamiceducation.com"
+    )
+    origins = normalize_cors_allow_origins(
+        raw,
+        allow_credentials=True,
+        env=RuntimeEnvironment.PRODUCTION,
+    )
+    assert origins == [
+        "https://dinamic-gemini.vercel.app",
+        "https://etiquetas.dinamiceducation.com",
+    ]
+
+
 def test_cors_local_defaults() -> None:
     origins = normalize_cors_allow_origins(
         "",
