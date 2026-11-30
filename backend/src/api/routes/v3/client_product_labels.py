@@ -21,12 +21,12 @@ from src.application.ports.repositories import ClientRepository
 from src.application.services.image_processing.processing_action_idempotency_service import (
     ProcessingActionIdempotencyService,
 )
+from src.application.services.observability_access import CAP_PRODUCT_LABELS_ISSUE
 from src.application.use_cases.product_labels import (
     IssueProductLabelsCommand,
     IssueProductLabelsUseCase,
 )
-from src.application.services.observability_access import CAP_PRODUCT_LABELS_ISSUE
-from src.auth.dependencies import get_current_admin, require_observability_capability
+from src.auth.dependencies import require_observability_capability
 from src.auth.schemas import AuthUser
 from src.runtime.app_container import get_app_container
 

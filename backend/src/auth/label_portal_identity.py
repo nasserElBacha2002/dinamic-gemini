@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from fastapi import status
 
-from src.auth.errors import AuthHttpError
-from src.auth.schemas import AuthError, AuthUser
 from src.application.ports.label_portal_repositories import (
     LabelPortalAccountRepository,
     LabelPortalUserRepository,
 )
+from src.auth.errors import AuthHttpError
+from src.auth.schemas import AuthError, AuthUser
 
 LABEL_PORTAL_USER_ID_PREFIX = "lpu:"
 

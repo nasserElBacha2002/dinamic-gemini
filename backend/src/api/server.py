@@ -34,10 +34,10 @@ from src.api.routes.v3.admin_finalization_recovery import (
 )
 from src.api.routes.v3.admin_label_portal import router as v3_admin_label_portal_router
 from src.api.routes.v3.admin_storage import router as v3_admin_storage_router
-from src.api.routes.v3.label_portal import router as v3_label_portal_router
 from src.api.routes.v3.analytics_api import router as v3_analytics_router
 from src.api.routes.v3.clients import router as v3_clients_router
 from src.api.routes.v3.config import router as v3_config_router
+from src.api.routes.v3.label_portal import router as v3_label_portal_router
 from src.api.routes.v3.observability import router as v3_observability_router
 from src.api.routes.v3.raspberry_recognition_config import (
     raspberry_router,

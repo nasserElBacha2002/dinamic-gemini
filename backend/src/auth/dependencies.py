@@ -16,9 +16,12 @@ from src.application.services.observability_access import (
     validate_principal_tenant_binding,
 )
 from src.auth.errors import AuthHttpError
-from src.auth.schemas import AuthError, AuthUser
-from src.auth.label_portal_identity import ensure_label_portal_db_user_active, is_label_portal_db_user_id
+from src.auth.label_portal_identity import (
+    ensure_label_portal_db_user_active,
+    is_label_portal_db_user_id,
+)
 from src.auth.labels_portal_principal import ensure_labels_portal_principal_active
+from src.auth.schemas import AuthError, AuthUser
 from src.auth.security import decode_access_token
 from src.auth.service import AuthContext, get_auth_context
 

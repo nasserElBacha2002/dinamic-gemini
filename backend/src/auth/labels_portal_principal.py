@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from hashlib import sha256
 
+from src.application.services.observability_access import ROLE_LABEL_OPERATOR, normalize_role
 from src.auth.config import AuthSettings
 from src.auth.errors import AuthHttpError
 from src.auth.schemas import AuthError, AuthUser
-from src.application.services.observability_access import ROLE_LABEL_OPERATOR, normalize_role
 
 _LABELS_PORTAL_PRINCIPAL_ID = "labels_portal"
 

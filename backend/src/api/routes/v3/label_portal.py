@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Header
 
+from src.api.constants.route_paths import API_V3_LABEL_PORTAL_ROUTER_PREFIX
+from src.api.dependencies import get_client_repo, get_clock
 from src.api.errors import reraise_if_mapped
 from src.api.schemas.label_portal_schemas import LabelPortalContextResponse
 from src.api.schemas.product_label_schemas import (
@@ -27,9 +29,6 @@ from src.auth.dependencies import get_current_admin, require_observability_capab
 from src.auth.label_portal_identity import is_label_portal_db_user_id
 from src.auth.schemas import AuthUser
 from src.runtime.app_container import get_app_container
-from src.api.dependencies import get_client_repo, get_clock
-
-from src.api.constants.route_paths import API_V3_LABEL_PORTAL_ROUTER_PREFIX
 
 router = APIRouter(
     prefix=API_V3_LABEL_PORTAL_ROUTER_PREFIX,
@@ -70,9 +69,10 @@ def get_label_portal_context(
 ) -> LabelPortalContextResponse:
     account_id = (user.client_id or "").strip()
     if not account_id:
+        from fastapi import status
+
         from src.auth.errors import AuthHttpError
         from src.auth.schemas import AuthError
-        from fastapi import status
 
         raise AuthHttpError(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -92,9 +92,10 @@ def issue_portal_product_labels(
     account_repo: LabelPortalAccountRepository = Depends(_get_portal_account_repo),
 ) -> IssueProductLabelsResponse:
     if not is_label_portal_db_user_id(user.id):
+        from fastapi import status
+
         from src.auth.errors import AuthHttpError
         from src.auth.schemas import AuthError
-        from fastapi import status
 
         raise AuthHttpError(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -102,9 +103,10 @@ def issue_portal_product_labels(
         )
     account_id = (user.client_id or "").strip()
     if not account_id:
+        from fastapi import status
+
         from src.auth.errors import AuthHttpError
         from src.auth.schemas import AuthError
-        from fastapi import status
 
         raise AuthHttpError(
             status_code=status.HTTP_403_FORBIDDEN,

@@ -30,12 +30,13 @@ import {
   fetchLabelPortalDirectory,
   updateLabelPortalUser,
 } from '../api/labelPortalAdminApi';
+import { queryKeys } from '../api/queryKeys';
 
 export default function AdminLabelPortalUsersPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const directoryQuery = useQuery({
-    queryKey: ['admin', 'label-portal', 'directory'],
+    queryKey: queryKeys.admin.labelPortalDirectory(),
     queryFn: fetchLabelPortalDirectory,
   });
 
@@ -62,7 +63,7 @@ export default function AdminLabelPortalUsersPage() {
     onSuccess: async () => {
       setAccountDialogOpen(false);
       setAccountName('');
-      await queryClient.invalidateQueries({ queryKey: ['admin', 'label-portal', 'directory'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.admin.labelPortalDirectory() });
     },
   });
 
@@ -77,7 +78,7 @@ export default function AdminLabelPortalUsersPage() {
     onSuccess: async () => {
       setUserDialogOpen(false);
       setNewUser({ account_id: '', username: '', password: '', full_name: '' });
-      await queryClient.invalidateQueries({ queryKey: ['admin', 'label-portal', 'directory'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.admin.labelPortalDirectory() });
     },
   });
 
@@ -85,7 +86,7 @@ export default function AdminLabelPortalUsersPage() {
     mutationFn: (args: { userId: string; is_active: boolean; full_name: string | null }) =>
       updateLabelPortalUser(args.userId, { is_active: args.is_active, full_name: args.full_name }),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ['admin', 'label-portal', 'directory'] });
+      await queryClient.invalidateQueries({ queryKey: queryKeys.admin.labelPortalDirectory() });
     },
   });
 

@@ -13,7 +13,10 @@ from src.application.errors import IdempotencyKeyReusedError
 from src.application.services.image_processing.processing_action_idempotency_service import (
     ProcessingActionIdempotencyService,
 )
-from src.application.use_cases.product_labels import IssueProductLabelsCommand, IssueProductLabelsUseCase
+from src.application.use_cases.product_labels import (
+    IssueProductLabelsCommand,
+    IssueProductLabelsUseCase,
+)
 from src.domain.client.entities import Client, ClientStatus
 from src.infrastructure.repositories.sql_client_repository import SqlClientRepository
 from src.infrastructure.repositories.sql_issued_product_label_repository import (

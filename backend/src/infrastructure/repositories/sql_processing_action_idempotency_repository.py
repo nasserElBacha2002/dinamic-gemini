@@ -12,10 +12,10 @@ from src.application.ports.processing_action_idempotency_repository import (
     ProcessingActionIdempotencyRepository,
 )
 from src.database.sqlserver import SqlServerClient
-from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.domain.image_processing.processing_action_idempotency import (
     ProcessingActionIdempotencyRecord,
 )
+from src.infrastructure.database.sql_transaction import sql_repository_cursor
 
 
 def _utc(dt: datetime | None) -> datetime | None:

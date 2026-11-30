@@ -15,8 +15,20 @@ from src.application.errors import (
     ProductLabelIdCollisionError,
     ProductLabelIssueValidationError,
 )
+from src.application.ports.clock import Clock
+from src.application.ports.issued_product_label_repository import (
+    IssuedProductLabel,
+    IssuedProductLabelRepository,
+)
+from src.application.ports.label_portal_repositories import LabelPortalAccountRepository
+from src.application.ports.repositories import ClientRepository
 from src.application.services.image_processing.processing_action_idempotency_service import (
     ProcessingActionIdempotencyService,
+)
+from src.application.use_cases.client_position_labels.manage import require_client_scope
+from src.application.use_cases.label_portal.emit_scope import (
+    principal_uses_label_portal_emit_scope,
+    require_label_portal_emit_scope,
 )
 from src.application.use_cases.product_labels.issue_idempotency import (
     ISSUE_PRODUCT_LABELS_ACTION,
@@ -24,21 +36,9 @@ from src.application.use_cases.product_labels.issue_idempotency import (
     serialize_issue_result,
 )
 from src.application.use_cases.product_labels.issue_product_labels_models import (
-    IssueProductLabelsResult,
     IssuedProductLabelView,
+    IssueProductLabelsResult,
 )
-from src.application.ports.clock import Clock
-from src.application.ports.issued_product_label_repository import (
-    IssuedProductLabel,
-    IssuedProductLabelRepository,
-)
-from src.application.ports.repositories import ClientRepository
-from src.application.use_cases.client_position_labels.manage import require_client_scope
-from src.application.use_cases.label_portal.emit_scope import (
-    principal_uses_label_portal_emit_scope,
-    require_label_portal_emit_scope,
-)
-from src.application.ports.label_portal_repositories import LabelPortalAccountRepository
 from src.auth.label_portal_identity import (
     is_label_portal_db_user_id,
     label_portal_user_row_id,

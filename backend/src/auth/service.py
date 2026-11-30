@@ -20,10 +20,9 @@ from uuid import uuid4
 
 from fastapi import status
 
+from src.application.services.observability_access import ROLE_LABEL_OPERATOR
 from src.auth.config import AuthSettings, get_auth_settings
 from src.auth.errors import AuthHttpError
-from src.auth.schemas import AuthError, AuthUser, LoginRequest, LoginResponse
-from src.application.services.observability_access import ROLE_LABEL_OPERATOR
 from src.auth.label_portal_identity import (
     is_label_portal_db_user_id,
     label_portal_user_row_id,
@@ -34,6 +33,7 @@ from src.auth.labels_portal_principal import (
     labels_portal_env_configured,
     labels_portal_username_conflicts,
 )
+from src.auth.schemas import AuthError, AuthUser, LoginRequest, LoginResponse
 from src.auth.security import create_access_token, verify_password
 
 # Temporary second operator (env-provisioned hash only; no registration flow).

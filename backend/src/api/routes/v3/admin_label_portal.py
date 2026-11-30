@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, status
 
 from src.api.constants.route_paths import API_V3_ADMIN_ROUTER_PREFIX
+from src.api.dependencies import get_clock
 from src.api.errors import reraise_if_mapped
 from src.api.schemas.label_portal_schemas import (
     CreateLabelPortalAccountRequest,
@@ -24,7 +25,6 @@ from src.application.use_cases.label_portal.manage_users import (
 )
 from src.auth.dependencies import get_current_admin, require_observability_capability
 from src.auth.schemas import AuthUser
-from src.api.dependencies import get_clock
 from src.runtime.app_container import get_app_container
 
 router = APIRouter(

@@ -5,8 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from src.application.use_cases.product_labels.issue_product_labels_models import (
-    IssueProductLabelsResult,
     IssuedProductLabelView,
+    IssueProductLabelsResult,
 )
 
 ISSUE_PRODUCT_LABELS_ACTION = "ISSUE_PRODUCT_LABELS"
