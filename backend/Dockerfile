@@ -51,8 +51,10 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
 COPY requirements.txt .
 COPY docker/verify_api_runtime_deps.py /tmp/verify_api_runtime_deps.py
 
+# pip is used during the build only. Its wheel bundles its own copy of setuptools.
 RUN pip install --no-cache-dir --upgrade pip "setuptools>=84.2.1" \
     && pip install --no-cache-dir -r requirements.txt \
+    && python -m pip uninstall --yes pip \
     && python /tmp/verify_api_runtime_deps.py \
     && rm -f /tmp/verify_api_runtime_deps.py
 
