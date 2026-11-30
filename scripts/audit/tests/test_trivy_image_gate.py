@@ -105,6 +105,11 @@ class ImageGateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no OS package scan"):
             self.outcome()
 
+    def test_rejects_a_scalar_policy_field_that_could_match_substrings(self):
+        self.policy["findings"]["HIGH"]["libxml2"] = CVE + "9"
+        with self.assertRaisesRegex(ValueError, "exact vulnerability IDs"):
+            self.outcome()
+
     def test_clean_os_report_passes_after_expiry(self):
         del self.report["Results"][0]["Vulnerabilities"]
         self.assertEqual(self.outcome(date(2026, 12, 30)), (0, 0))

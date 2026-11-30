@@ -29,9 +29,12 @@ def review_findings(report, policy, image, today):
         raise ValueError("image report has no OS package scan for the detected distribution")
 
     expiry = date.fromisoformat(policy["expires_on"])
+    images = policy["images"]
+    if not isinstance(images, list):
+        raise ValueError("exception policy must list exact image names")
     eligible_image = (
         today < expiry
-        and image in policy["images"]
+        and image in images
         and os["Family"] == "debian"
         and os["Name"].split(".", 1)[0] == policy["debian_major"]
         and metadata["ImageConfig"]["architecture"] == policy["architecture"]
@@ -52,6 +55,9 @@ def review_findings(report, policy, image, today):
 
             package = finding["PkgName"]
             vulnerability = finding["VulnerabilityID"]
+            approved_ids = exemptions[severity].get(package, [])
+            if not isinstance(approved_ids, list):
+                raise ValueError("exception policy must list exact vulnerability IDs")
             fixed_version = finding.get("FixedVersion", "")
             details = (
                 f"{severity} {result['Target']}: {package}@{finding['InstalledVersion']}"
@@ -63,7 +69,7 @@ def review_findings(report, policy, image, today):
                 and result["Type"] == "debian"
                 and fixed_version == ""
                 and finding.get("Status") in UNFIXED_STATUSES
-                and vulnerability in exemptions[severity].get(package, [])
+                and vulnerability in approved_ids
             ):
                 allowed.append(details)
             else:
