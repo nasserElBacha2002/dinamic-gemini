@@ -14,7 +14,7 @@
 # Blocking intent:
 # - Backend quality must pass.
 # - Frontend quality must pass.
-# - Security audits (pip-audit + npm audit high) must pass.
+# - Security audits (pip-audit, npm audit, Bandit, Trivy) must pass.
 #
 # GitHub Free note:
 # If branch protection / required status checks are unavailable for this private
@@ -116,40 +116,12 @@ jobs:
         run: npm run build
 
   security-main-light:
-    name: Main security — pip-audit + npm audit high
+    name: Main security — dependency and code scans
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: pip
-          cache-dependency-path: backend/pyproject.toml
+          persist-credentials: false
 
-      - name: Install backend runtime and pip-audit
-        working-directory: backend
-        run: |
-          # pip>=26.2 — PYSEC-2026-3721
-          python -m pip install --upgrade "pip>=26.2"
-          # setuptools>=83.0.0 — PYSEC-2026-3447 / CVE-2026-59890 (MANIFEST.in Unicode bypass)
-          pip install "setuptools>=83.0.0" pip-audit
-          pip install -e .
-
-      - name: pip-audit
-        working-directory: backend
-        run: pip-audit --skip-editable
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
-
-      - name: npm audit --audit-level=high
-        working-directory: frontend
-        run: npm audit --audit-level=high
+      - uses: ./.github/actions/security-audit

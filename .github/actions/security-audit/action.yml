@@ -1,0 +1,108 @@
+name: Security audit
+description: Audit deployed Python requirements, npm lockfiles, Python source, and container images.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      id: python
+      with:
+        python-version: "3.11"
+
+    - name: Verify container exception policy
+      if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+      shell: bash
+      run: python -m unittest discover -s scripts/audit/tests -p test_trivy_image_gate.py
+
+    - name: Install Python scanners
+      id: python-scanners
+      if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+      shell: bash
+      run: python -m pip install pip-audit==2.10.1 bandit==1.9.4
+
+    - name: pip-audit (backend image requirements)
+      if: ${{ !cancelled() && steps.python-scanners.outcome == 'success' }}
+      shell: bash
+      run: python -m pip_audit -r backend/requirements.txt --strict
+
+    - name: Bandit (Python source, high severity)
+      if: ${{ !cancelled() && steps.python-scanners.outcome == 'success' }}
+      shell: bash
+      run: python -m bandit -r backend/src scripts -lll
+
+    - uses: actions/setup-node@v4
+      id: node
+      if: ${{ !cancelled() }}
+      with:
+        node-version: "22"
+
+    # Audit directly from each lockfile without installing dependencies or running lifecycle scripts.
+    - name: npm audit (root)
+      if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+      shell: bash
+      run: npm audit --package-lock-only --audit-level=high
+
+    - name: npm audit (frontend)
+      if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+      shell: bash
+      working-directory: frontend
+      run: npm audit --package-lock-only --audit-level=high
+
+    - name: npm audit (mobile)
+      if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+      shell: bash
+      working-directory: mobile
+      run: npm audit --package-lock-only --audit-level=high
+
+    - name: Install Trivy (Linux x86-64)
+      id: trivy
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        install_dir="$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXX")"
+        cd "$install_dir"
+        curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+          https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz \
+          --output trivy.tar.gz
+        echo 'bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  trivy.tar.gz' | sha256sum --check
+        tar -xzf trivy.tar.gz trivy
+        echo "$install_dir" >> "$GITHUB_PATH"
+
+    - name: Trivy (repository filesystem)
+      if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+      shell: bash
+      run: trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --timeout 5m --skip-dirs .git .
+
+    - name: Trivy (backend API image)
+      if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+      shell: bash
+      run: |
+        docker build --file backend/Dockerfile --tag dinamic-audit-api:ci backend
+        report="$RUNNER_TEMP/trivy-api.json"
+        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+          --ignorefile /dev/null --exit-code 0 --timeout 5m --format json --output "$report" dinamic-audit-api:ci
+        trivy convert --scanners vuln --ignorefile /dev/null --format table "$report"
+        python scripts/audit/check_trivy_image.py dinamic-audit-api:ci "$report" \
+          .github/actions/security-audit/debian-image-exceptions.json
+
+    - name: Trivy (backend worker image)
+      if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+      shell: bash
+      run: |
+        docker build --file backend/Dockerfile.worker --tag dinamic-audit-worker:ci backend
+        report="$RUNNER_TEMP/trivy-worker.json"
+        trivy image --image-src docker --scanners vuln --severity HIGH,CRITICAL \
+          --ignorefile /dev/null --exit-code 0 --timeout 5m --format json --output "$report" dinamic-audit-worker:ci
+        trivy convert --scanners vuln --ignorefile /dev/null --format table "$report"
+        python scripts/audit/check_trivy_image.py dinamic-audit-worker:ci "$report" \
+          .github/actions/security-audit/debian-image-exceptions.json
+
+    - name: Upload container scan reports
+      if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: trivy-backend-images-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/trivy-api.json
+          ${{ runner.temp }}/trivy-worker.json
+        if-no-files-found: ignore

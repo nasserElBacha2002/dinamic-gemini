@@ -1,0 +1,53 @@
+{
+  "ticket": "DIN-534",
+  "expires_on": "2026-12-30",
+  "baseline_commit": "c74b91785dbff6d2ddcf21305c6b4ce15192b884",
+  "baseline_job": "https://github.com/nasserElBacha2002/dinamic-gemini/actions/runs/46475900286/job/142049861767",
+  "baseline_backend_tree": "96019524007c0a265fec69e8b1bedae160f1c577",
+  "reviewed_job": "https://github.com/nasserElBacha2002/dinamic-gemini/actions/runs/46480747205/job/142067238075",
+  "images": [
+    "dinamic-audit-api:ci",
+    "dinamic-audit-worker:ci"
+  ],
+  "debian_major": "13",
+  "architecture": "amd64",
+  "findings": {
+    "HIGH": {
+      "bsdutils": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "curl": ["CVE-2026-12064", "CVE-2026-8458"],
+      "libacl1": ["CVE-2026-54369"],
+      "libblkid1": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "libcurl4t64": ["CVE-2026-12064", "CVE-2026-8458"],
+      "libexpat1": ["CVE-2026-113351", "CVE-2026-115506", "CVE-2026-117610", "CVE-2026-118370"],
+      "liblastlog2-2": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "libmount1": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "libncursesw6": ["CVE-2025-69720"],
+      "libsmartcols1": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "libsqlite3-0": ["CVE-2026-119373", "CVE-2026-119374", "CVE-2026-119379"],
+      "libssl3t64": ["CVE-2026-107494", "CVE-2026-124709"],
+      "libsystemd0": ["CVE-2026-16742"],
+      "libtesseract5": ["CVE-2026-73066", "CVE-2026-88047", "CVE-2026-88048", "CVE-2026-88051", "CVE-2026-88052", "CVE-2026-88053"],
+      "libtiff6": ["CVE-2026-36849", "CVE-2026-52490"],
+      "libtinfo6": ["CVE-2025-69720"],
+      "libudev1": ["CVE-2026-16742"],
+      "libuuid1": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "libx11-6": ["CVE-2026-88806"],
+      "libx11-data": ["CVE-2026-88806"],
+      "libx11-xcb1": ["CVE-2026-88806"],
+      "libxml2": ["CVE-2026-74860", "CVE-2026-86138", "CVE-2026-86140", "CVE-2026-86142", "CVE-2026-86143", "CVE-2026-86144"],
+      "libxrender1": ["CVE-2026-88807"],
+      "login": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "mount": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"],
+      "ncurses-base": ["CVE-2025-69720"],
+      "ncurses-bin": ["CVE-2025-69720"],
+      "openssl": ["CVE-2026-107494", "CVE-2026-124709"],
+      "openssl-provider-legacy": ["CVE-2026-107494", "CVE-2026-124709"],
+      "perl-base": ["CVE-2026-9538"],
+      "tesseract-ocr": ["CVE-2026-73066", "CVE-2026-88047", "CVE-2026-88048", "CVE-2026-88051", "CVE-2026-88052", "CVE-2026-88053"],
+      "util-linux": ["CVE-2026-76642", "CVE-2026-78408", "CVE-2026-78409", "CVE-2026-78410"]
+    },
+    "CRITICAL": {
+      "libxml2": ["CVE-2026-6653"]
+    }
+  }
+}
