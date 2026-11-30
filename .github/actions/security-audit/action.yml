@@ -101,7 +101,7 @@ runs:
       if: ${{ !cancelled() && steps.trivy.outcome == 'success' }}
       uses: actions/upload-artifact@v4
       with:
-        name: trivy-backend-images
+        name: trivy-backend-images-${{ github.run_attempt }}
         path: |
           ${{ runner.temp }}/trivy-api.json
           ${{ runner.temp }}/trivy-worker.json
