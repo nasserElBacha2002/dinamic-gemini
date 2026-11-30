@@ -32,7 +32,9 @@ from src.api.routes.v3.admin_ai_config import router as v3_admin_ai_config_route
 from src.api.routes.v3.admin_finalization_recovery import (
     router as v3_admin_finalization_recovery_router,
 )
+from src.api.routes.v3.admin_label_portal import router as v3_admin_label_portal_router
 from src.api.routes.v3.admin_storage import router as v3_admin_storage_router
+from src.api.routes.v3.label_portal import router as v3_label_portal_router
 from src.api.routes.v3.analytics_api import router as v3_analytics_router
 from src.api.routes.v3.clients import router as v3_clients_router
 from src.api.routes.v3.config import router as v3_config_router
@@ -54,6 +56,7 @@ from src.api.security_headers import (
     resolve_hsts_enabled,
 )
 from src.auth.errors import AuthHttpError
+from src.auth.label_operator_gate import LabelOperatorGateMiddleware
 from src.auth.routes import router as auth_router
 from src.config import load_settings, resolve_sqlserver_connection_config
 from src.database.migrations import ensure_schema_compatibility, get_required_schema_version
@@ -143,6 +146,9 @@ app.add_middleware(
     hsts_max_age_sec=_hsts_max_age,
 )
 
+# Deny-by-default for label_operator (DIN-563) — after security headers, before routes.
+app.add_middleware(LabelOperatorGateMiddleware)
+
 # Behind HTTPS-terminating ALB, redirects must use https; middleware trusts X-Forwarded-Proto from listed hosts.
 _forwarded = (settings.forwarded_trusted_hosts or "").strip()
 if _forwarded:
@@ -178,6 +184,8 @@ app.include_router(v3_observability_router)
 app.include_router(v3_config_router)
 app.include_router(auth_router)
 app.include_router(v3_admin_ai_config_router)
+app.include_router(v3_admin_label_portal_router)
+app.include_router(v3_label_portal_router)
 app.include_router(v3_admin_storage_router)
 app.include_router(v3_admin_finalization_recovery_router)
 

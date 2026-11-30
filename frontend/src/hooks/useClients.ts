@@ -35,11 +35,12 @@ function clientSuppliersListKeyPart(
   return out;
 }
 
-export function useClients(listQuery?: ClientsListQuery) {
+export function useClients(listQuery?: ClientsListQuery, options?: { enabled?: boolean }) {
   const q = clientsListKeyPart(listQuery);
   return useQuery({
     queryKey: queryKeys.clients.list(q),
     queryFn: () => listClients(listQuery),
+    enabled: options?.enabled !== false,
   });
 }
 

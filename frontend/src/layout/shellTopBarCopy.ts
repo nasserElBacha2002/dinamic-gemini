@@ -1,6 +1,7 @@
 import { matchPath } from 'react-router-dom';
 import {
   ROUTE_ADMIN_AI_CONFIG,
+  ROUTE_ADMIN_LABEL_PORTAL_USERS,
   ROUTE_CLIENTS,
   ROUTE_HOME,
   ROUTE_INGESTION_SESSIONS,
@@ -66,6 +67,12 @@ export function topBarCopy(pathname: string): { titleKey: string; subtitleKey?: 
   }
   if (pathname === ROUTE_ADMIN_AI_CONFIG) {
     return { titleKey: 'routes.admin_ai_config.title', subtitleKey: 'routes.admin_ai_config.subtitle' };
+  }
+  if (pathname === ROUTE_ADMIN_LABEL_PORTAL_USERS) {
+    return {
+      titleKey: 'label_portal_admin.title',
+      subtitleKey: 'label_portal_admin.subtitle',
+    };
   }
   return { titleKey: 'shell.default_title', subtitleKey: 'shell.default_subtitle' };
 }

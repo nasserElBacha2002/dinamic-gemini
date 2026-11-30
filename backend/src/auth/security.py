@@ -24,6 +24,13 @@ _PWD_CONTEXT = CryptContext(
 _JWT_ALG = "HS256"
 
 
+def hash_password(plain_password: str) -> str:
+    """Hash a plaintext password for persistence (label portal users, env provisioning)."""
+    if not plain_password:
+        raise ValueError("password required")
+    return _PWD_CONTEXT.hash(plain_password)
+
+
 def verify_password(plain_password: str, password_hash: str) -> bool:
     """
     Verify that the submitted plaintext password matches the stored hash.
@@ -49,6 +56,7 @@ def create_access_token(
     secret: str,
     expires_minutes: int,
     now: datetime | None = None,
+    extra_claims: dict[str, str] | None = None,
 ) -> str:
     """
     Create a signed access token for an authenticated v3 administrator session.
@@ -95,6 +103,10 @@ def create_access_token(
     scoped = (client_id or "").strip() or None
     if scoped:
         payload["client_id"] = scoped
+    if extra_claims:
+        for key, value in extra_claims.items():
+            if value:
+                payload[key] = value
     token = jwt.encode(payload, secret, algorithm=_JWT_ALG)
     if not isinstance(token, str):
         # PyJWT may return bytes in older versions; normalize.

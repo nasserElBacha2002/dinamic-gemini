@@ -1,10 +1,12 @@
 """Product label mint use cases."""
 
 from src.application.use_cases.product_labels.issue_product_labels import (
-    IssuedProductLabelView,
     IssueProductLabelsCommand,
-    IssueProductLabelsResult,
     IssueProductLabelsUseCase,
+)
+from src.application.use_cases.product_labels.issue_product_labels_models import (
+    IssuedProductLabelView,
+    IssueProductLabelsResult,
 )
 
 __all__ = [

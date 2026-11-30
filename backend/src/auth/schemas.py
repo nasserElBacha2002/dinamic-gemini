@@ -37,6 +37,10 @@ class AuthUser(BaseModel):
             "Only platform_admin may omit client_id (global scope)."
         ),
     )
+    account_name: str | None = Field(
+        default=None,
+        description="Label portal account display name (label_operator from DB only).",
+    )
 
 
 class LoginResponse(BaseModel):

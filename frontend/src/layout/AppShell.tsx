@@ -33,8 +33,10 @@ import { useTranslation } from 'react-i18next';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { ROUTE_HOME, ROUTE_INVENTORIES_ROOT } from '../constants/appRoutes';
 import { useAuth } from '../features/auth';
+import { canManageLabelPortal } from '../features/auth/capabilities';
 import {
   ADMIN_AI_CONFIG_NAV_ITEM,
+  ADMIN_LABEL_PORTAL_USERS_NAV_ITEM,
   ADMIN_STORAGE_MAINTENANCE_NAV_ITEM,
   DRAWER_WIDTH,
   PRIMARY_NAV_ITEMS,
@@ -73,11 +75,15 @@ export default function AppShell() {
   const navDrawerId = useId();
   const { titleKey, subtitleKey } = topBarCopy(pathname);
   const navItems = useMemo((): PrimaryNavItem[] => {
+    let items = [...PRIMARY_NAV_ITEMS];
     if (user?.username === 'admin') {
-      return [...PRIMARY_NAV_ITEMS, ADMIN_AI_CONFIG_NAV_ITEM, ADMIN_STORAGE_MAINTENANCE_NAV_ITEM];
+      items = [...items, ADMIN_AI_CONFIG_NAV_ITEM, ADMIN_STORAGE_MAINTENANCE_NAV_ITEM];
     }
-    return PRIMARY_NAV_ITEMS;
-  }, [user?.username]);
+    if (canManageLabelPortal(user)) {
+      items = [...items, ADMIN_LABEL_PORTAL_USERS_NAV_ITEM];
+    }
+    return items;
+  }, [user]);
 
   useEffect(() => {
     setMobileNavOpen(false);

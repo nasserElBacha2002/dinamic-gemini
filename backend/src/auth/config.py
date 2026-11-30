@@ -27,6 +27,9 @@ class AuthSettings:
     refresh_token_expires_minutes: int
     admin_client_id: str = ""
     jairo_client_id: str = ""
+    labels_portal_username: str = ""
+    labels_portal_password_hash: str = ""
+    labels_portal_client_id: str = ""
 
 
 def get_auth_settings(settings: Settings | None = None) -> AuthSettings:
@@ -47,4 +50,7 @@ def get_auth_settings(settings: Settings | None = None) -> AuthSettings:
         refresh_token_expires_minutes=s.auth_refresh_token_expires_minutes,
         admin_client_id=(getattr(s, "auth_admin_client_id", "") or "").strip(),
         jairo_client_id=(getattr(s, "auth_jairo_client_id", "") or "").strip(),
+        labels_portal_username=(getattr(s, "auth_labels_portal_username", "") or "").strip(),
+        labels_portal_password_hash=(getattr(s, "auth_labels_portal_password_hash", "") or "").strip(),
+        labels_portal_client_id=(getattr(s, "auth_labels_portal_client_id", "") or "").strip(),
     )

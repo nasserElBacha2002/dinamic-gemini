@@ -1,12 +1,21 @@
 // Auth types for v3.2.1 — Minimal Administrative Authentication.
 // Contracts mirror the backend auth schemas. defines shape only.
 
-export type AuthRole = 'administrator';
+export type AuthRole =
+  | 'administrator'
+  | 'platform_admin'
+  | 'company_admin'
+  | 'operator'
+  | 'label_operator'
+  | string;
 
 export interface AuthUser {
   id: string;
   username: string;
   role: AuthRole;
+  client_id?: string | null;
+  /** Label portal account display name (DB-backed label_operator). */
+  account_name?: string | null;
 }
 
 export interface LoginRequestDto {

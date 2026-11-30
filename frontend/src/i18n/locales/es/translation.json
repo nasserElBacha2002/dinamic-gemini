@@ -836,6 +836,17 @@
     "login_title": "Iniciar sesión",
     "product_label": "Dinamic Inventory"
   },
+  "labels_portal": {
+    "title": "Generador de etiquetas",
+    "client_select": "Cliente",
+    "client_assigned": "Cliente asignado",
+    "client_assigned_name": "Cliente autorizado: {{name}}",
+    "clients_load_error": "No se pudieron cargar los clientes.",
+    "forbidden": "No tenés permiso para generar etiquetas.",
+    "portal_only_hint": "Tu cuenta está limitada a este portal. Para acceder a Conteo, usá credenciales con permisos completos.",
+    "print_success": "Etiquetas emitidas. Si cancelaste la impresión, podés volver a imprimir desde el navegador.",
+    "supplier_manual_hint": "Opcional. Escribí el nombre del proveedor; no está vinculado al catálogo de Conteo."
+  },
   "benchmark": {
     "compare_readonly_explain": "Esta comparación es solo lectura; no modifica datos operativos.",
     "compare_two_runs_title": "Comparar dos corridas",
@@ -2708,7 +2719,28 @@
     "analytics": "Analítica",
     "clients": "Clientes",
     "ai_config": "Configuración de IA",
-    "storage_maintenance": "Mantenimiento de archivos"
+    "storage_maintenance": "Mantenimiento de archivos",
+    "label_portal_users": "Usuarios de etiquetas"
+  },
+  "label_portal_admin": {
+    "title": "Usuarios del portal de etiquetas",
+    "subtitle": "Cuentas y accesos independientes del Conteo",
+    "new_account": "Nueva cuenta",
+    "new_user": "Nuevo usuario",
+    "load_error": "No se pudo cargar el directorio del portal.",
+    "save_error": "No se pudo guardar.",
+    "col_user": "Usuario",
+    "col_account": "Cuenta del portal",
+    "col_status": "Estado",
+    "col_actions": "Acciones",
+    "status_active": "Activo",
+    "status_inactive": "Inactivo",
+    "disable": "Deshabilitar",
+    "enable": "Habilitar",
+    "account_name": "Nombre de la cuenta",
+    "username": "Usuario de acceso",
+    "password": "Contraseña inicial",
+    "full_name": "Nombre completo"
   },
   "root": {
     "not_found": "Página no encontrada"

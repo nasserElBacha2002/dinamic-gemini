@@ -36,6 +36,8 @@ CAP_POSITION_RESULTS_VIEW = "position_results:view"
 CAP_POSITION_PROCESSING_START = "position_processing:start"
 CAP_POSITION_PROCESSING_REPROCESS = "position_processing:reprocess"
 CAP_POSITION_PROCESSING_RECOVER = "position_processing:recover"
+CAP_PRODUCT_LABELS_ISSUE = "product_labels:issue"
+CAP_LABEL_PORTAL_MANAGE = "label_portal:manage"
 
 _POSITION_PROCESSING_CAPS = frozenset(
     {
@@ -66,6 +68,7 @@ _POSITION_OVERRIDE_SUPERVISOR = frozenset(
 ROLE_PLATFORM_ADMIN = "platform_admin"
 ROLE_COMPANY_ADMIN = "company_admin"
 ROLE_OPERATOR = "operator"
+ROLE_LABEL_OPERATOR = "label_operator"
 # Legacy JWT role — treated as platform_admin for a documented transition window.
 ROLE_ADMINISTRATOR_LEGACY = "administrator"
 
@@ -85,6 +88,7 @@ _ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
             CAP_POSITION_PROCESSING_START,
             CAP_POSITION_PROCESSING_REPROCESS,
             CAP_POSITION_PROCESSING_RECOVER,
+            CAP_PRODUCT_LABELS_ISSUE,
         }
     ),
     ROLE_COMPANY_ADMIN: frozenset(
@@ -95,6 +99,7 @@ _ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
             CAP_DOWNLOAD_ARTIFACTS,
             CAP_VIEW_ARTIFACT_PREVIEW,
             CAP_CANCEL_RETRY,
+            CAP_PRODUCT_LABELS_ISSUE,
             *_POSITION_OVERRIDE_ALL,
             *_POSITION_PROCESSING_CAPS,
         }
@@ -109,6 +114,8 @@ _ROLE_CAPABILITIES: dict[str, frozenset[str]] = {
             CAP_VIEW_ARTIFACT_PREVIEW,
             CAP_CANCEL_RETRY,
             CAP_FINALIZATION_RECOVERY,
+            CAP_PRODUCT_LABELS_ISSUE,
+            CAP_LABEL_PORTAL_MANAGE,
             *_POSITION_OVERRIDE_ALL,
             *_POSITION_PROCESSING_CAPS,
         }
@@ -136,8 +143,10 @@ _ROLE_CAPABILITIES["operador"] = frozenset(
         CAP_POSITION_PROCESSING_START,
         CAP_POSITION_PROCESSING_REPROCESS,
         CAP_POSITION_PROCESSING_RECOVER,
+        CAP_PRODUCT_LABELS_ISSUE,
     }
 )
+_ROLE_CAPABILITIES[ROLE_LABEL_OPERATOR] = frozenset({CAP_PRODUCT_LABELS_ISSUE})
 
 
 class ObservabilityAuthError(Exception):
@@ -173,6 +182,11 @@ def capabilities_for_role(role: str) -> frozenset[str]:
 
 def principal_has_capability(user: AuthUser, capability: str) -> bool:
     return capability in capabilities_for_role(user.role)
+
+
+def is_label_portal_only_role(role: str | None) -> bool:
+    """True when the principal must not use full Conteo navigation (label portal only)."""
+    return normalize_role(role) == ROLE_LABEL_OPERATOR
 
 
 def validate_principal_tenant_binding(user: AuthUser) -> None:

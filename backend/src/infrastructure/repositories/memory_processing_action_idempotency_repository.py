@@ -55,5 +55,17 @@ class MemoryProcessingActionIdempotencyRepository(ProcessingActionIdempotencyRep
         with self._lock:
             self._rows[key] = deepcopy(record)
 
+    def delete_in_progress(self, record: ProcessingActionIdempotencyRecord) -> None:
+        key = (
+            record.action_type,
+            record.job_id,
+            record.asset_id,
+            record.idempotency_key,
+        )
+        with self._lock:
+            row = self._rows.get(key)
+            if row is not None and row.status == "IN_PROGRESS":
+                self._rows.pop(key, None)
+
 
 __all__ = ["MemoryProcessingActionIdempotencyRepository"]

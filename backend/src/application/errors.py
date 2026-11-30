@@ -262,6 +262,10 @@ class IdempotencyKeyReusedError(Exception):
     """Same Idempotency-Key with a different payload (409)."""
 
 
+class IdempotencyInProgressError(Exception):
+    """Same Idempotency-Key while a prior attempt is still in progress (409)."""
+
+
 class DurableCommandMissingError(Exception):
     """Raised when a mutation could not persist a durable command."""
 
