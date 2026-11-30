@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.4
-FROM python:3.11-slim@sha256:db3ff2e1800a8581e2c48a27c3995339d47bdf046da21c7627accd3d51053a93
+FROM python:3.11-slim-trixie@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 
 WORKDIR /app
 
@@ -14,15 +14,12 @@ ENV FORWARDED_TRUSTED_HOSTS=*
 #   worker path in Dockerfile.worker (both images install libzbar0).
 # - tesseract-ocr (+ spa/eng) for Phase 4 INTERNAL_OCR: OpenCloud DEV spawns on-demand workers
 #   inside this API container (docker-compose only runs `api`), so the binary must live here too.
-# - Use Microsoft's Debian 12 repo WITHOUT [arch=amd64] so apt installs the native .deb (amd64 or arm64).
-#   The previous amd64-only apt line broke ARM64 images: libc6:amd64 is not installable on aarch64.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    apt-transport-https \
-    build-essential \
+# - Use Microsoft's Debian 13 repository package, which configures APT for amd64 and arm64.
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    git \
-    gnupg \
     libglib2.0-0 \
     libgssapi-krb5-2 \
     libsm6 \
@@ -35,11 +32,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr-spa \
     tesseract-ocr-eng \
     unixodbc \
-    unixodbc-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /etc/apt/keyrings \
-    && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" > /etc/apt/sources.list.d/microsoft-prod.list \
+    && curl -fsSL https://packages.microsoft.com/config/debian/13/packages-microsoft-prod.deb \
+        -o /tmp/packages-microsoft-prod.deb \
+    && echo "d0c2f69250c6ce0d4c6220b142f999d039a3c560af7f980b943687d106ca8e38  /tmp/packages-microsoft-prod.deb" | sha256sum -c \
+    && dpkg -i /tmp/packages-microsoft-prod.deb \
+    && rm /tmp/packages-microsoft-prod.deb \
     && apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
     && echo "msodbcsql18 image arch audit: $(dpkg --print-architecture)" \
@@ -54,7 +51,7 @@ RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin appuser \
 COPY requirements.txt .
 COPY docker/verify_api_runtime_deps.py /tmp/verify_api_runtime_deps.py
 
-RUN pip install --no-cache-dir --upgrade pip \
+RUN pip install --no-cache-dir --upgrade pip "setuptools>=84.2.1" \
     && pip install --no-cache-dir -r requirements.txt \
     && python /tmp/verify_api_runtime_deps.py \
     && rm -f /tmp/verify_api_runtime_deps.py
