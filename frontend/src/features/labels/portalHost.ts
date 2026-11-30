@@ -1,14 +1,20 @@
 /**
  * Hostnames for the standalone labels portal (same Vercel deployment as Conteo).
- * Custom prod domain can be added here; override locally via VITE_LABELS_PORTAL_HOST.
+ * Canonical: https://etiquetas.dinamiceducation.com
+ * Override locally via VITE_LABELS_PORTAL_HOST.
  */
 
-export const LABELS_PORTAL_HOST_VERCEL = 'etiquetas.dinamic-gemini.vercel.app';
-export const LABELS_PORTAL_HOST_PRODUCTION = 'etiquetas.dinamiceducation.com';
+export const LABELS_PORTAL_HOST = 'etiquetas.dinamiceducation.com';
+
+/** Previous Vercel subdomains; still recognized until edge redirects fully replace them. */
+export const LEGACY_LABELS_PORTAL_HOSTS = [
+  'etiquetas.dinamic-gemini.vercel.app',
+  'etiquetas.dinamic-gemini.vercel.com',
+] as const;
 
 const BUILT_IN_PORTAL_HOSTS = new Set<string>([
-  LABELS_PORTAL_HOST_VERCEL,
-  LABELS_PORTAL_HOST_PRODUCTION,
+  LABELS_PORTAL_HOST,
+  ...LEGACY_LABELS_PORTAL_HOSTS,
 ]);
 
 export function isLabelsPortalHostname(hostname?: string): boolean {
@@ -22,6 +28,3 @@ export function isLabelsPortalHostname(hostname?: string): boolean {
   if (fromEnv && host === fromEnv) return true;
   return BUILT_IN_PORTAL_HOSTS.has(host);
 }
-
-/** Primary hostname documented for operators (Vercel until custom DNS). */
-export const LABELS_PORTAL_HOST = LABELS_PORTAL_HOST_VERCEL;
