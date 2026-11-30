@@ -1886,7 +1886,8 @@
     "account_name": "Account name",
     "username": "Login username",
     "password": "Initial password",
-    "full_name": "Full name"
+    "full_name": "Full name",
+    "empty_users": "No portal users yet."
   },
   "root": {
     "not_found": "Not found"

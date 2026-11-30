@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -13,22 +13,19 @@ import {
   MenuItem,
   Select,
   Stack,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableRow,
   TextField,
   Typography,
 } from '@mui/material';
 import { useTranslation } from 'react-i18next';
 import PageHeader from '../components/shell/PageHeader';
-import { LoadingBlock, ErrorAlert } from '../components/ui';
+import { DataTable, LoadingBlock, ErrorAlert } from '../components/ui';
+import type { DataTableColumn } from '../components/ui/DataTable';
 import {
   createLabelPortalAccount,
   createLabelPortalUser,
   fetchLabelPortalDirectory,
   updateLabelPortalUser,
+  type LabelPortalUser,
 } from '../api/labelPortalAdminApi';
 import { queryKeys } from '../api/queryKeys';
 
@@ -90,6 +87,61 @@ export default function AdminLabelPortalUsersPage() {
     },
   });
 
+  const renderToggleButton = (u: LabelPortalUser): ReactNode => (
+    <Button
+      size="small"
+      onClick={() =>
+        toggleActiveMut.mutate({
+          userId: u.id,
+          is_active: !u.is_active,
+          full_name: u.full_name,
+        })
+      }
+      disabled={toggleActiveMut.isPending}
+    >
+      {u.is_active ? t('label_portal_admin.disable') : t('label_portal_admin.enable')}
+    </Button>
+  );
+
+  const columns = useMemo<DataTableColumn<LabelPortalUser>[]>(
+    () => [
+      {
+        id: 'user',
+        label: t('label_portal_admin.col_user'),
+        cell: (u) => (
+          <>
+            <Typography variant="body2" fontWeight={600}>
+              {u.username}
+            </Typography>
+            {u.full_name ? (
+              <Typography variant="caption" color="text.secondary">
+                {u.full_name}
+              </Typography>
+            ) : null}
+          </>
+        ),
+      },
+      {
+        id: 'account',
+        label: t('label_portal_admin.col_account'),
+        cell: (u) => accountsById.get(u.account_id) ?? u.account_id,
+      },
+      {
+        id: 'status',
+        label: t('label_portal_admin.col_status'),
+        cell: (u) =>
+          u.is_active ? t('label_portal_admin.status_active') : t('label_portal_admin.status_inactive'),
+      },
+      {
+        id: 'actions',
+        label: t('label_portal_admin.col_actions'),
+        align: 'right',
+        cell: (u) => renderToggleButton(u),
+      },
+    ],
+    [accountsById, t, toggleActiveMut.isPending]
+  );
+
   return (
     <Box>
       <PageHeader title={t('label_portal_admin.title')} subtitle={t('label_portal_admin.subtitle')} />
@@ -108,55 +160,28 @@ export default function AdminLabelPortalUsersPage() {
       ) : null}
 
       {directoryQuery.data ? (
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              <TableCell>{t('label_portal_admin.col_user')}</TableCell>
-              <TableCell>{t('label_portal_admin.col_account')}</TableCell>
-              <TableCell>{t('label_portal_admin.col_status')}</TableCell>
-              <TableCell align="right">{t('label_portal_admin.col_actions')}</TableCell>
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {directoryQuery.data.users.map((u) => (
-              <TableRow key={u.id}>
-                <TableCell>
-                  <Typography variant="body2" fontWeight={600}>
-                    {u.username}
-                  </Typography>
-                  {u.full_name ? (
-                    <Typography variant="caption" color="text.secondary">
-                      {u.full_name}
-                    </Typography>
-                  ) : null}
-                </TableCell>
-                <TableCell>{accountsById.get(u.account_id) ?? u.account_id}</TableCell>
-                <TableCell>
-                  {u.is_active
-                    ? t('label_portal_admin.status_active')
-                    : t('label_portal_admin.status_inactive')}
-                </TableCell>
-                <TableCell align="right">
-                  <Button
-                    size="small"
-                    onClick={() =>
-                      toggleActiveMut.mutate({
-                        userId: u.id,
-                        is_active: !u.is_active,
-                        full_name: u.full_name,
-                      })
-                    }
-                    disabled={toggleActiveMut.isPending}
-                  >
-                    {u.is_active
-                      ? t('label_portal_admin.disable')
-                      : t('label_portal_admin.enable')}
-                  </Button>
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+        <DataTable<LabelPortalUser>
+          rows={directoryQuery.data.users}
+          rowKey={(u) => u.id}
+          columns={columns}
+          size="small"
+          mobile={{
+            mode: 'card',
+            title: (u) => u.username,
+            subtitle: (u) => u.full_name,
+            status: (u) =>
+              u.is_active ? t('label_portal_admin.status_active') : t('label_portal_admin.status_inactive'),
+            primaryAction: renderToggleButton,
+            fields: [
+              {
+                id: 'account',
+                label: t('label_portal_admin.col_account'),
+                value: (u) => accountsById.get(u.account_id) ?? u.account_id,
+              },
+            ],
+          }}
+          emptyState={{ message: t('label_portal_admin.empty_users') }}
+        />
       ) : null}
 
       <Dialog open={accountDialogOpen} onClose={() => setAccountDialogOpen(false)} fullWidth maxWidth="sm">

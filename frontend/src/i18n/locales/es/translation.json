@@ -2740,7 +2740,8 @@
     "account_name": "Nombre de la cuenta",
     "username": "Usuario de acceso",
     "password": "Contraseña inicial",
-    "full_name": "Nombre completo"
+    "full_name": "Nombre completo",
+    "empty_users": "Todavía no hay usuarios del portal."
   },
   "root": {
     "not_found": "Página no encontrada"
