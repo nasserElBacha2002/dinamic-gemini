@@ -5,10 +5,12 @@
 # CI/CD contract (DEV):
 # - **Develop quality gate** is the only blocking validation before automatic DEV deploy.
 # - This workflow runs after that gate completes (`workflow_run`). It does **not** deploy
-#   unless the gate **concluded success** and the triggering event was a **push** to **develop**.
+#   unless the gate **concluded success**, the triggering event was a **push** to **develop**,
+#   and `workflow_run.head_repository` is **this** repository (fork PRs never deploy).
 # - On **push to develop** with a **failed / cancelled** quality gate, this workflow **fails
 #   visibly** (`should-deploy` exits 1) so the run is red and no SSH deploy runs.
-# - **PRs** and **manual** quality-gate runs: `should-deploy` exits 0 with `deploy=false` (no deploy).
+# - **PRs** (including forks) and **manual** quality-gate runs: `should-deploy` exits 0
+#   with `deploy=false` (no deploy).
 # - **workflow_dispatch** here: manual backend deploy still runs (does not depend on the gate).
 # - Frontend DEV (Vercel): Git integration on push to `develop` — see `docs/deployment/DEV-VERCEL.md`.
 #
@@ -16,8 +18,11 @@
 # main is not production. Production will use a dedicated branch later.
 #
 # Automatic deploy: `workflow_run` after "Develop quality gate" completes.
-# Filters: only when gate succeeded + **push** to **develop** + path filter:
+# Filters: gate succeeded + **push** to **develop** on **this repository** + path filter:
 #   `backend/**` or this workflow file changed.
+# `github.event.*` is passed through `env:` (never interpolated into `run:`).
+# Deploy jobs also require event == push, head_branch == develop, and
+# head_repository.full_name == github.repository. workflow_dispatch stays allowed.
 # Manual deploy: `workflow_dispatch` on THIS workflow (unchanged behavior).
 #
 # Secrets: DEV_HOST, DEV_USER, DEV_SSH_PRIVATE_KEY
@@ -71,54 +76,65 @@ jobs:
           fetch-depth: 0
 
       - id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "Manual deploy; proceeding without quality gate."
             echo "deploy=true" >> "$GITHUB_OUTPUT"
             echo "head_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          CONCLUSION="${{ github.event.workflow_run.conclusion }}"
-          EVENT="${{ github.event.workflow_run.event }}"
-          HEAD_BRANCH="${{ github.event.workflow_run.head_branch }}"
-          HEAD_SHA="${{ github.event.workflow_run.head_sha }}"
-          echo "workflow_run: conclusion=${CONCLUSION} event=${EVENT} head_branch=${HEAD_BRANCH}"
+          echo "workflow_run: conclusion=${CONCLUSION} event=${EVENT} head_branch=${HEAD_BRANCH} head_repository=${HEAD_REPOSITORY}"
+
+          # Fork (or any other repository) workflow_run must not deploy or check out that SHA.
+          if [ "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]; then
+            echo "workflow_run head repository is not this repository; skipping deploy."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "head_sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Push to develop with failed gate: block deploy. Cancelled = superseded by a newer push (skip, green).
-          if [ "${EVENT}" = "push" ] && [ "${HEAD_BRANCH}" = "develop" ] && [ "${CONCLUSION}" = "cancelled" ]; then
+          if [ "$EVENT" = "push" ] && [ "$HEAD_BRANCH" = "develop" ] && [ "$CONCLUSION" = "cancelled" ]; then
             echo "Quality gate was cancelled (likely superseded by a newer develop push); skipping deploy."
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "head_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${EVENT}" = "push" ] && [ "${HEAD_BRANCH}" = "develop" ] && [ "${CONCLUSION}" != "success" ]; then
+          if [ "$EVENT" = "push" ] && [ "$HEAD_BRANCH" = "develop" ] && [ "$CONCLUSION" != "success" ]; then
             echo "::error::DEV backend deploy is blocked because Develop quality gate did not succeed (conclusion=${CONCLUSION}). Fix the gate or use workflow_dispatch on this workflow for a manual deploy."
             exit 1
           fi
 
           # Non-success for PR / manual gate / other branches: skip safely (green).
-          if [ "${CONCLUSION}" != "success" ]; then
+          if [ "$CONCLUSION" != "success" ]; then
             echo "Quality gate did not succeed; skipping deploy (not a blocking push-to-develop failure)."
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "head_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${EVENT}" != "push" ]; then
+          if [ "$EVENT" != "push" ]; then
             echo "Not a push to develop (e.g. PR or manual gate run); skipping deploy."
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "head_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "${HEAD_BRANCH}" != "develop" ]; then
+          if [ "$HEAD_BRANCH" != "develop" ]; then
             echo "Push not on develop; skipping deploy."
             echo "deploy=false" >> "$GITHUB_OUTPUT"
             echo "head_sha=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          git checkout "${HEAD_SHA}"
+          git checkout "$HEAD_SHA"
           BASE=$(git rev-parse "${HEAD_SHA}^" 2>/dev/null || true)
           if [ -z "${BASE}" ]; then
             echo "No parent commit; deploying."
@@ -127,7 +143,7 @@ jobs:
             exit 0
           fi
 
-          CHANGED=$(git diff --name-only "${BASE}" "${HEAD_SHA}")
+          CHANGED=$(git diff --name-only "$BASE" "$HEAD_SHA")
           BACKEND_PATH_RE='^backend/|^\.github/workflows/deploy-dev-opencloud-backend\.yml'
           echo "head_sha=${HEAD_SHA}"
           if grep -qE "${BACKEND_PATH_RE}" <<< "${CHANGED}"; then
@@ -147,7 +163,17 @@ jobs:
     name: Migration file guard (push via gate only)
     runs-on: ubuntu-latest
     needs: [should-deploy]
-    if: needs.should-deploy.outputs.deploy == 'true'
+    # Same gate as deploy: same-repo push to develop, or an explicit manual dispatch.
+    if: >-
+      needs.should-deploy.outputs.deploy == 'true' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'develop' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
+      )
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -157,10 +183,11 @@ jobs:
 
       - name: Validate migration presence for DB-layer changes
         env:
+          EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ needs.should-deploy.outputs.head_sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "Skipping migration presence (manual deploy)."
             exit 0
           fi
@@ -181,7 +208,18 @@ jobs:
     name: SSH deploy + local health
     runs-on: ubuntu-latest
     needs: [should-deploy, migration-presence]
-    if: needs.should-deploy.outputs.deploy == 'true'
+    # Fork pull_request runs of the quality gate must not reach SSH, even if
+    # should-deploy outputs were poisoned. Manual workflow_dispatch stays allowed.
+    if: >-
+      needs.should-deploy.outputs.deploy == 'true' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'develop' &&
+          github.event.workflow_run.head_repository.full_name == github.repository
+        )
+      )
     steps:
       - name: Deploy on server (git reset + docker-compose)
         uses: appleboy/ssh-action@v1.2.0
