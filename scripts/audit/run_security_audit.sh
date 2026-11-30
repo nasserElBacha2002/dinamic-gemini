@@ -12,7 +12,8 @@ ROOT_DIR="$(CDPATH='' cd -P -- "$(dirname -- "$0")/../.." && pwd)" || exit 2
 RAW_DIR="$ROOT_DIR/audit/raw"
 REPORT="$RAW_DIR/backend-gitleaks.json"
 EXIT_SIDE="$REPORT.exitcode"
-GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks@sha256:0e99e8821643ea5b235718642b93bb32486af9c8162c8b8731f7cbdc951a7f46}"
+# v8.30.1 supports the global [[allowlists]] in .gitleaks.toml.
+GITLEAKS_IMAGE="${GITLEAKS_IMAGE:-zricethezav/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f}"
 
 mkdir -p "$RAW_DIR" || exit 2
 rm -f "$REPORT" "$EXIT_SIDE" || exit 2

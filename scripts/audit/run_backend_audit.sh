@@ -184,6 +184,7 @@ else
 fi
 
 # Audit the requirements installed by backend/Dockerfile and Dockerfile.worker.
+rm -f "$PIP_AUDIT_REPORT.stderr"
 if [ -z "$BACKEND_DIR" ] || [ ! -f "$BACKEND_DIR/requirements.txt" ]; then
   PIP_AUDIT_STATUS="EXECUTION_ERROR"
   write_note "$PIP_AUDIT_REPORT" "pip-audit: falta backend/requirements.txt."
