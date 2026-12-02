@@ -1,5 +1,5 @@
 diff --git a/node_modules/@expo/cli/build/src/utils/npm.js b/node_modules/@expo/cli/build/src/utils/npm.js
-index a49faac..d9f6068 100644
+index a49faac..3bc760a 100644
 --- a/node_modules/@expo/cli/build/src/utils/npm.js
 +++ b/node_modules/@expo/cli/build/src/utils/npm.js
 @@ -60,7 +60,7 @@ function _stream() {
@@ -11,15 +11,28 @@ index a49faac..d9f6068 100644
      _tar = function() {
          return data;
      };
-@@ -171,7 +171,7 @@ async function extractNpmTarballAsync(stream, props) {
+@@ -171,12 +171,19 @@ async function extractNpmTarballAsync(stream, props) {
      transformStream.on("data", (chunk)=>{
          hash.update(chunk);
      });
 -    await pipeline(stream, transformStream, _tar().default.extract({
-+    await pipeline(stream, transformStream, _tar().extract({
++    // tar 8 extract() reads options.input. It no longer returns a Writable
++    // that stream.pipeline can use as its destination.
++    const extracted = _tar().extract({
          cwd,
          filter,
++        input: transformStream,
          onentry: (0, _createFileTransform.createEntryResolver)(name),
+         strip: strip != null ? strip : 1
+-    }, fileList));
++    }, fileList);
++    await Promise.all([
++        pipeline(stream, transformStream),
++        extracted
++    ]);
+     return hash.digest("hex");
+ }
+ 
 diff --git a/node_modules/@expo/cli/build/src/utils/tar.js b/node_modules/@expo/cli/build/src/utils/tar.js
 index 8bf12d8..5caf49a 100644
 --- a/node_modules/@expo/cli/build/src/utils/tar.js
