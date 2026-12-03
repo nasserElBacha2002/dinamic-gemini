@@ -20,9 +20,9 @@ echo "==> Backend: ruff"
 echo "==> Backend: mypy"
 ( cd backend && "$PYTHON_BIN" -m mypy src )
 
-echo "==> Backend: pytest (repo root, same as CI)"
+echo "==> Backend: pytest (suite completa con coverage, igual que CI)"
 export PATH="$(cd backend && pwd)/.venv/bin:${PATH}"
-pytest
+pytest --cov=src --cov-report=term-missing --cov-report=html
 
 echo "==> Frontend: npm ci (if node_modules missing)"
 if [[ ! -d frontend/node_modules ]]; then

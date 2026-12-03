@@ -133,7 +133,7 @@ pythonpath = ["."]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = "--cov=src --cov-report=term-missing --cov-report=html"
+# Sin --cov en addopts. Coverage solo en el comando de CI / quality_gate.sh.
 markers = [
     "integration: tests that require external services (e.g. SQL Server)",
     "release_e2e: Phase 7 release E2E flows (ephemeral SQL + deterministic provider)",

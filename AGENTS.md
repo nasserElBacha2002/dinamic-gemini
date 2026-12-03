@@ -32,6 +32,23 @@ Antes de cambiar código:
 - Antes de cerrar: `git status` y `git diff` (sin pisar cambios ajenos).
 - Sin `commit`, `push`, reset destructivo, amend forzado ni deploy sin autorización explícita.
 
+## Tests (iteración vs CI)
+
+Mientras se itera, no corras la suite completa ni midas coverage.
+
+- Backend, desde la raíz: `make test-fast TESTS=backend/tests/<path-tocado>`  
+  Equivale a `pytest <path> -q` sin `--cov`. `pytest.ini` y `backend/pyproject.toml` no llevan coverage en `addopts`.
+- Frontend, archivo puntual: `make test-fast-frontend TESTS=tests/<archivo>.test.ts`  
+  O desde `frontend/`: `npm test -- tests/<archivo>.test.ts`.
+- Frontend, tests del fuente tocado: `make test-fast-frontend RELATED=1 TESTS=src/<archivo>.ts`  
+  O desde `frontend/`: `npm run test:related -- src/<archivo>.ts`.  
+  Si ese fuente lo importan muchos tests, `related` arrastra una corrida grande: preferí el archivo puntual.
+- Suite completa de pytest **con** coverage, solo en CI o justo antes del merge:  
+  `pytest --cov=src --cov-report=term-missing --cov-report=html`  
+  (lo mismo que `scripts/quality_gate.sh` y los jobs Pytest de `.github/workflows/main-quality-gate.yml` y `develop-quality-gate.yml`).
+- No hay `--cov-fail-under`. El CI no falla por un porcentaje; reporta `term-missing` y `html`, igual que cuando esos flags estaban en `addopts`.
+- No agregues timeouts por test ni por job, no saques tests del CI y no toques el gate de seguridad para acortar corridas.
+
 ## Anidados (opcional)
 
 Creá o mantené `AGENTS.md` solo en módulos que aporten reglas distintas (p. ej. `backend/`, `frontend/`, `mobile/`, `backend/src/database/`). No dupliques este archivo.

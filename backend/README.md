@@ -100,17 +100,21 @@ cp backend/.env.test.example backend/.env.test
 
 Edit `backend/.env.test` and point `SQLSERVER_DATABASE` (or `SQLSERVER_CONNECTION_STRING`) at a **dedicated** database (name should clearly indicate test, e.g. `dinamic_inventory_test` or `dinamic-inventory-test`). Pytest loads `.env.test` **after** `.env` with override so your manual dev DB is not used. It also sets `DINAMIC_PYTEST_DOTENV_LOCKED=1` so `reload_settings()` cannot reload developer `.env` and accidentally write to `dinamic-gemini`.
 
-Run tests from **repository root** (recommended; uses root `pytest.ini` and coverage):
+While iterating, run only the touched path and **without coverage** (from the repository root):
 
 ```bash
-pytest
+make test-fast TESTS=backend/tests/path/to/test_file.py
 ```
 
-Or from `backend/`:
+That is `pytest <path> -q`. Root `pytest.ini` and this `pyproject.toml` do not put `--cov` in `addopts`.
+
+The full suite with the same coverage flags CI uses (`--cov=src --cov-report=term-missing --cov-report=html`; there is no `--cov-fail-under`) runs in CI, or locally just before merge:
 
 ```bash
-cd backend && pytest
+pytest --cov=src --cov-report=term-missing --cov-report=html
 ```
+
+From `backend/` the config is this `pyproject.toml` (`testpaths = tests`). Same rule: pass `--cov=...` only when you intend to measure coverage.
 
 ### SQL Server behaviour
 
