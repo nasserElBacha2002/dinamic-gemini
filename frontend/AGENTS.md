@@ -21,4 +21,4 @@ Complementa el `AGENTS.md` raíz. Aplicable a apps web/UI cuando existan.
 
 ## Verificación
 
-Lint, build/typecheck y tests del módulo según scripts reales. Reportá omisiones.
+Mientras iterás, no corras toda la suite de Vitest. Archivo puntual: `npm test -- tests/<archivo>.test.ts`. Fuentes tocados: `npm run test:related -- src/<archivo>.ts`. Desde la raíz también: `make test-fast-frontend TESTS=...` o `RELATED=1`. La suite completa sigue en el quality gate de CI (`npm run test -- --run`). Vitest no mide coverage. Lint, build/typecheck y esas pruebas según scripts reales. Reportá omisiones.

@@ -192,13 +192,30 @@ Opciones y modos: `python -m src.app --help`. Requiere las mismas variables de e
 
 ## Testing
 
-**Backend** (desde la raíz; respeta `pytest.ini`):
+Mientras se itera, corré solo el path tocado y **sin coverage**. La suite completa con coverage corre en CI (quality gates de `main` y `develop`) o justo antes del merge (`scripts/quality_gate.sh`).
+
+**Backend, iteración** (desde la raíz; equivale a `pytest <path> -q`, sin `--cov`):
 
 ```bash
-pytest
+make test-fast TESTS=backend/tests/ruta/al/test_archivo.py
 ```
 
-**Frontend:**
+**Backend, suite completa con coverage** (mismos flags que CI: `--cov=src --cov-report=term-missing --cov-report=html`; no hay `--cov-fail-under`):
+
+```bash
+pytest --cov=src --cov-report=term-missing --cov-report=html
+```
+
+**Frontend, iteración** (Vitest no usa coverage ni en local ni en CI):
+
+```bash
+make test-fast-frontend TESTS=tests/archivo.test.ts
+make test-fast-frontend RELATED=1 TESTS=src/archivo.ts
+```
+
+Si el fuente lo importan muchos tests, `RELATED=1` puede arrastrar una corrida grande: preferí el archivo puntual.
+
+**Frontend, suite completa** (la que corre el quality gate):
 
 ```bash
 cd frontend && npm run typecheck && npm test
