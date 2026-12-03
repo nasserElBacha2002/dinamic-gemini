@@ -8,6 +8,7 @@ ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app
 
 # Same SQL Server ODBC stack as Dockerfile (multi-arch Microsoft repo; no [arch=amd64] pin).
+COPY docker/install_fixed_libexpat.sh /tmp/install_fixed_libexpat.sh
 RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
@@ -34,6 +35,8 @@ RUN apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
     && echo "msodbcsql18 image arch audit: $(dpkg --print-architecture)" \
     && dpkg -s msodbcsql18 | grep -E '^Package:|^Version:|^Architecture:' \
+    && bash /tmp/install_fixed_libexpat.sh \
+    && rm -f /tmp/install_fixed_libexpat.sh \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

@@ -1,5 +1,6 @@
 # Gitleaks configuration — Phase 4 corrections (+ Phase 5/6 allowlists-only).
-# Prefer scanning the Git-tracked tree (see run_security_audit.sh).
+# DIN-526: .env, .env.* and secrets/*.json are not allowlisted.
+# Tracked placeholders stay in the example allowlist below.
 # Use [[allowlists]] only — [allowlist] is rejected by gitleaks >= 8.30.
 
 title = "dinamic-gemini"
@@ -8,7 +9,7 @@ title = "dinamic-gemini"
 useDefault = true
 
 [[allowlists]]
-description = "Build artifacts, deps, local env, and audit machine outputs"
+description = "Build artifacts, dependencies, and audit machine outputs"
 paths = [
   '''(^|/)node_modules/''',
   '''(^|/)\.venv/''',
@@ -30,9 +31,6 @@ paths = [
   '''(^|/)review/''',
   '''(^|/)phase4-security-hardening-.*\.txt$''',
   '''(^|/)implementation-corrections-.*\.txt$''',
-  '''\.env$''',
-  '''\.env\..*$''',
-  '''(^|/)secrets/[^/]+\.json$''',
 ]
 
 [[allowlists]]
