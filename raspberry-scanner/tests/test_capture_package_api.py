@@ -16,7 +16,7 @@ from camera import FakeCamera
 from capture_session_store import CaptureSessionStore
 from inventory_context_fixture import install_test_inventory_context
 from package_upload_store import PackageUploadStore
-from scanner_service import ScannerSession
+from scanner_service import Reading, ScannerSession
 from test_session_package_export import FakeRecognition, item_reading, position_reading
 from session_package_upload import PackageUploadError
 from test_session_package_upload import (
@@ -132,6 +132,46 @@ class CapturePackageApiTests(unittest.TestCase):
         session_id = self.capture.snapshot()["capture_session_id"]
         assert isinstance(session_id, str)
         return session_id
+
+    def test_finish_exports_zip_when_only_scans_were_rejected(self) -> None:
+        self.capture.start("A1")
+        self.capture.record(
+            Reading(
+                1,
+                "bad-label",
+                0,
+                {
+                    "accepted": False,
+                    "classification": "REJECTED",
+                    "recognition": {
+                        "selection_mode": "SPECIFIC",
+                        "client_id": "client-a",
+                        "supplier_id": "supplier-a",
+                        "results": {
+                            "ITEM": {
+                                "status": "INVALID",
+                                "error_code": "LABEL_SHAPE_MISMATCH",
+                            },
+                            "POSITION": {"status": "NOT_APPLICABLE"},
+                        },
+                    },
+                },
+            )
+        )
+        session_id = self.capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        status, body = self._request("POST", "/api/capture/finish")
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertEqual(payload["state"], "FINISHED")
+        self.assertEqual(payload["rejected_count"], 1)
+        self.assertEqual(payload["accepted_count"], 0)
+        filename = payload["package_filename"]
+        self.assertIsInstance(filename, str)
+        self.assertTrue(str(filename).endswith(".zip"))
+        download_status, headers, download_body = self._request_download()
+        self.assertEqual(download_status, 200)
+        self.assertEqual(headers["content-type"], "application/zip")
 
     def test_finish_exports_zip_with_photos_and_download_serves_zip(self) -> None:
         session_id = self._start_capture_with_photos()

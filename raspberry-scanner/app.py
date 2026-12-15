@@ -582,7 +582,7 @@ def make_handler(
                         "session package export is not configured",
                     )
                 return snapshot
-            if not snapshot.get("accepted_count"):
+            if not snapshot.get("physical_count"):
                 return self._public_capture_snapshot()
             self._export_finished_session_package()
             return self._public_capture_snapshot()
