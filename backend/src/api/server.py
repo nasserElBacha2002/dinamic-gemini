@@ -398,6 +398,10 @@ def _worker_thread_fn() -> None:
 @app.on_event("startup")
 def start_worker() -> None:
     """Run schema compatibility guard and start optional worker."""
+    from src.observability.sensitive_query_logging import install_sensitive_query_log_redaction
+
+    install_sensitive_query_log_redaction()
+
     from src.application.services.position_traceability import (
         set_traceability_stored_artifact_reader,
     )

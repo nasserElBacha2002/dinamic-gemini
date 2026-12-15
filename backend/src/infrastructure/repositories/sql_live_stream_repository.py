@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from src.application.errors import RepositoryRowMappingError
+import pyodbc
+
+from src.application.errors import (
+    LiveStreamChannelCredentialsConflictError,
+    RepositoryRowMappingError,
+)
 from src.application.ports.live_stream_repository import LiveStreamRepository
 from src.database.sqlserver import SqlServerClient
 from src.domain.live_stream.entities import LiveChannelCredentials, LiveViewGrant
@@ -67,11 +72,28 @@ def _grant_from_row(row: object) -> LiveViewGrant:
     )
 
 
+def _is_live_channel_credentials_unique_violation(exc: pyodbc.IntegrityError) -> bool:
+    blob = str(exc).lower()
+    if "2627" not in blob and "2601" not in blob:
+        return False
+    return "aisle_live_channel_credentials" in blob or "uq_aisle_live_channel" in blob
+
+
 class SqlLiveStreamRepository(LiveStreamRepository):
     def __init__(self, client: SqlServerClient) -> None:
         self._client = client
 
     def upsert_channel_credentials(self, record: LiveChannelCredentials) -> None:
+        try:
+            self._upsert_channel_credentials(record)
+        except pyodbc.IntegrityError as exc:
+            if _is_live_channel_credentials_unique_violation(exc):
+                raise LiveStreamChannelCredentialsConflictError(
+                    "Live channel credentials conflict with an existing row"
+                ) from exc
+            raise
+
+    def _upsert_channel_credentials(self, record: LiveChannelCredentials) -> None:
         with sql_repository_cursor(self._client) as cur:
             cur.execute(
                 """

@@ -36,12 +36,16 @@ class MediaMtxAuthService:
         enabled: bool,
         fixed_publish_username: str = "",
         fixed_publish_password: str = "",
+        fixed_read_username: str = "",
+        fixed_read_password: str = "",
     ) -> None:
         self._repo = repo
         self._server_secret = server_secret
         self._enabled = enabled
         self._fixed_publish_user = (fixed_publish_username or "").strip()
         self._fixed_publish_password = fixed_publish_password or ""
+        self._fixed_read_user = (fixed_read_username or "").strip()
+        self._fixed_read_password = fixed_read_password or ""
 
     def authorize(
         self,
@@ -117,22 +121,24 @@ class MediaMtxAuthService:
             )
             return MediaMtxAuthDecision(allowed=False)
 
-        channel_read = self._repo.find_channel_credentials_by_read_user(user)
-        if channel_read is not None:
-            if act not in _READ_ACTIONS:
-                return MediaMtxAuthDecision(allowed=False)
-            if mtx_path and not self._paths_compatible(mtx_path, channel_read.mediamtx_path):
-                return MediaMtxAuthDecision(allowed=False)
-            expected = derive_channel_password(
-                server_secret=self._server_secret,
-                mediamtx_path=channel_read.mediamtx_path,
-                purpose="read",
-            )
-            if passwords_equal(pwd, expected) or verify_live_stream_secret(
-                pwd, channel_read.read_password_hash
+        if mtx_path:
+            channel_by_path = self._repo.get_channel_credentials_by_path(mtx_path)
+            if channel_by_path is not None and self._allow_read(
+                channel=channel_by_path,
+                pwd=pwd,
+                user=user,
+                mtx_path=mtx_path,
             ):
                 return MediaMtxAuthDecision(allowed=True)
-            return MediaMtxAuthDecision(allowed=False)
+
+        channel_read = self._repo.find_channel_credentials_by_read_user(user)
+        if channel_read is not None and self._allow_read(
+            channel=channel_read,
+            pwd=pwd,
+            user=user,
+            mtx_path=mtx_path,
+        ):
+            return MediaMtxAuthDecision(allowed=True)
 
         grant = self._repo.find_view_grant_by_view_user(user)
         if grant is not None:
@@ -157,6 +163,44 @@ class MediaMtxAuthService:
             user,
         )
         return MediaMtxAuthDecision(allowed=False)
+
+    def _allow_read(
+        self,
+        *,
+        channel: LiveChannelCredentials,
+        pwd: str,
+        user: str,
+        mtx_path: str,
+    ) -> bool:
+        if mtx_path and not self._paths_compatible(mtx_path, channel.mediamtx_path):
+            logger.info(
+                "event=mediamtx_auth_denied reason=path_mismatch path=%s expected=%s user=%s",
+                mtx_path,
+                channel.mediamtx_path,
+                user,
+            )
+            return False
+        fixed_read_user = self._fixed_read_user or self._fixed_publish_user
+        fixed_read_password = self._fixed_read_password or self._fixed_publish_password
+        if (
+            fixed_read_user
+            and fixed_read_password
+            and passwords_equal(user, fixed_read_user)
+            and passwords_equal(pwd, fixed_read_password)
+        ):
+            return True
+        expected = derive_channel_password(
+            server_secret=self._server_secret,
+            mediamtx_path=channel.mediamtx_path,
+            purpose="read",
+        )
+        if passwords_equal(pwd, expected) or verify_live_stream_secret(
+            pwd, channel.read_password_hash
+        ):
+            if user and not passwords_equal(user, channel.read_username):
+                return False
+            return True
+        return False
 
     def _allow_publish(
         self,
