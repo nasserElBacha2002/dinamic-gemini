@@ -27,7 +27,7 @@ from inventory_context import (
     resolve_or_provision_aisle_for_capture,
 )
 from recognition import RecognitionService
-from scan_semantics import build_scan_semantics
+from scan_semantics import build_audit_scan_semantics, build_scan_semantics
 from scanner_service import Reading
 
 LOGGER = logging.getLogger(__name__)
@@ -194,12 +194,14 @@ class CaptureService:
             decision = reading.decision or {}
             if decision.get("accepted") is not True:
                 self._rejected_count += 1
+                self._append_audit_scan_locked(reading, decision)
                 self._persist_session_locked()
                 return
             self._f2_accepted_count += 1
             line = _export_line(reading.value, decision)
             if line is None:
                 self._not_exportable_count += 1
+                self._append_audit_scan_locked(reading, decision)
                 self._persist_session_locked()
                 return
             semantics = build_scan_semantics(
@@ -262,6 +264,29 @@ class CaptureService:
         if job_to_enqueue is not None:
             assert self._photo_queue is not None
             self._photo_queue.put(job_to_enqueue)
+
+    def _append_audit_scan_locked(self, reading: Reading, decision: dict[str, object]) -> None:
+        if self._session_store is None or self._capture_session_id is None:
+            return
+        semantics = build_audit_scan_semantics(reading.value, decision)
+        classification = str(decision.get("classification") or "REJECTED")
+        sequence_number = self._next_sequence_number
+        self._next_sequence_number += 1
+        self._photo_records.append(
+            PhotoCaptureRecord(
+                capture_photo_id=str(uuid.uuid4()),
+                sequence_number=sequence_number,
+                scanner_sequence=reading.sequence,
+                export_line=reading.value,
+                status="PHOTO_FAILED",
+                captured_at=_utc_now_iso(),
+                file_name=None,
+                photo_sha256=None,
+                photo_size_bytes=None,
+                error=f"scan_{classification.lower()}",
+                scan_semantics=semantics.to_dict(),
+            )
+        )
 
     def report_listener_error(self, exc: Exception) -> None:
         with self._lock:
