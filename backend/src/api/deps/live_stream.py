@@ -65,4 +65,6 @@ def get_mediamtx_auth_service() -> MediaMtxAuthService:
         enabled=bool(getattr(settings, "live_stream_enabled", False)),
         fixed_publish_username=getattr(settings, "live_stream_fixed_publish_username", ""),
         fixed_publish_password=getattr(settings, "live_stream_fixed_publish_password", ""),
+        fixed_read_username=getattr(settings, "live_stream_fixed_read_username", ""),
+        fixed_read_password=getattr(settings, "live_stream_fixed_read_password", ""),
     )
