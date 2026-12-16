@@ -24,6 +24,7 @@ from src.application.services.product_labels.issued_product_label_resolver impor
     IssuedProductLabelResolver,
 )
 from src.application.use_cases.aisles.create_aisle import CreateAisleUseCase
+from src.application.use_cases.inventories import manage_local_inventory_package
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
 from src.application.use_cases.inventories.manage_local_inventory_package import (
     ConfirmLocalInventoryPackage,
@@ -450,7 +451,71 @@ def test_parse_accepts_technical_manifest_with_csv_envelope() -> None:
     assert parsed.capture_session_id == "session-1"
 
 
-def test_preview_and_confirm_creates_source_assets(tmp_path: Path) -> None:
+def _build_audit_rows_zip(*, only_rejected: bool, list_missing_photo: bool) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(_build_zip())) as original:
+        manifest = json.loads(original.read("manifest.json"))
+        product = next(csv.DictReader(io.StringIO(original.read("results.csv").decode())))
+    marker = {
+        **product,
+        "source": "LOCAL_POSITION_LABEL",
+        "internal_code": "",
+        "quantity": "",
+        "quantity_status": "NOT_APPLICABLE",
+    }
+    rejected = {
+        **product,
+        "capture_photo_id": "photo-rejected",
+        "client_file_id": "photo-rejected",
+        "capture_order": "2",
+        "position_code": "",
+        "internal_code": "bad-label",
+        "quantity": "",
+        "quantity_status": "NOT_APPLICABLE",
+        "detection_status": " rejected ",
+        "requires_review": "true",
+    }
+    rows = [rejected] if only_rejected else [marker, product, rejected]
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=HEADERS, lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    csv_bytes = output.getvalue().encode()
+    checksum = hashlib.sha256(csv_bytes).hexdigest()
+    manifest.update(
+        row_count=len(rows),
+        csv_checksum_sha256=checksum,
+        checksum_sha256=checksum,
+    )
+    if only_rejected:
+        manifest.update(photos=[], included_photo_count=0)
+    if list_missing_photo:
+        manifest.update(
+            status="PARTIAL",
+            expected_photo_count=manifest["included_photo_count"] + 1,
+            missing_photos=[
+                {
+                    "capture_photo_id": "photo-rejected",
+                    "sequence_number": 2,
+                    "reason": "PHOTO_FAILED",
+                    "error": "No image captured for rejected scan",
+                }
+            ],
+        )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("results.csv", csv_bytes)
+        archive.writestr("manifest.json", json.dumps(manifest))
+        for photo in manifest["photos"]:
+            archive.writestr(f"photos/{photo['file_name']}", JPEG_BYTES)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["normal", "partial-mixed", "unlisted-audit-photo", "only-rejected"]
+)
+def test_preview_and_confirm_creates_source_assets(
+    tmp_path: Path, scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     inventory_repo = MemoryInventoryRepository()
     aisle_repo = MemoryAisleRepository()
     inventory_repo.save(
@@ -493,11 +558,33 @@ def test_preview_and_confirm_creates_source_assets(tmp_path: Path) -> None:
         enabled=True,
         staging_root=tmp_path,
     )
-    packaged = preview.execute(inventory_id="inventory-1", content=_build_zip())
+    content = (
+        _build_zip()
+        if scenario == "normal"
+        else _build_audit_rows_zip(
+            only_rejected=scenario == "only-rejected",
+            list_missing_photo=scenario != "unlisted-audit-photo",
+        )
+    )
+    if scenario == "only-rejected":
+        with pytest.raises(LocalInventoryPackageImportError) as exc:
+            preview.execute(inventory_id="inventory-1", content=content)
+        assert exc.value.code == "PACKAGE_NO_PRODUCTIVE_ROWS"
+        assert "only rejected detections" in str(exc.value)
+        assert "no importable rows" in str(exc.value)
+        # Simulate an audit-only package previewed before the gate was fixed.
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                manage_local_inventory_package, "assert_package_csv_rows_ready", lambda rows: None
+            )
+            packaged = preview.execute(inventory_id="inventory-1", content=content)
+    else:
+        packaged = preview.execute(inventory_id="inventory-1", content=content)
     assert packaged.status == "PREVIEWED"
-    assert packaged.included_photo_count == 1
+    assert packaged.included_photo_count == (0 if scenario == "only-rejected" else 1)
     assert packaged.csv_import is not None
-    assert packaged.csv_import.valid_rows == 1
+    expected_csv_rows = 3 if scenario in {"partial-mixed", "unlisted-audit-photo"} else 1
+    assert packaged.csv_import.valid_rows == expected_csv_rows
 
     asset_repo = MemorySourceAssetRepository()
     storage = MemoryArtifactStorage()
@@ -540,6 +627,20 @@ def test_preview_and_confirm_creates_source_assets(tmp_path: Path) -> None:
             inventory_repo=inventory_repo,
         ),
     )
+    if scenario == "only-rejected":
+        with pytest.raises(LocalInventoryPackageImportError) as exc:
+            confirm.execute(
+                inventory_id="inventory-1",
+                export_id="export-pkg-1",
+                conflict_policy="SKIP",
+                confirmed_by_user_id="user-1",
+            )
+        assert exc.value.code == "PACKAGE_NO_PRODUCTIVE_ROWS"
+        assert "only rejected detections" in str(exc.value)
+        assert not writer.list_for_inventory("inventory-1")
+        assert not position_repo.list_by_aisle("aisle-1", job_id=None)
+        return
+
     confirmed, duplicate = confirm.execute(
         inventory_id="inventory-1",
         export_id="export-pkg-1",
@@ -549,6 +650,15 @@ def test_preview_and_confirm_creates_source_assets(tmp_path: Path) -> None:
     assert duplicate is False
     assert confirmed.status == "CONFIRMED"
     results = writer.list_for_inventory("inventory-1")
+    assert len(results) == (1 if scenario == "normal" else 2)
+    if scenario != "normal":
+        assert {result.internal_code for result in results} == {None, "SKU-1"}
+        stored_csv = csv_repo.get_by_id(packaged.csv_import.id)
+        assert stored_csv is not None
+        audit_row = next(row for row in stored_csv.rows if row.internal_code == "bad-label")
+        assert audit_row.status == "PREVIEW_VALID"
+        assert audit_row.productive_result_id is None
+    results = [result for result in results if result.internal_code == "SKU-1"]
     assert len(results) == 1
     assert results[0].has_image_evidence is True
     assert results[0].source_asset_id is not None

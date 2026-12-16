@@ -74,9 +74,10 @@ class MediaMtxAuthService:
             return MediaMtxAuthDecision(allowed=False)
 
         if act in _PUBLISH_ACTIONS:
-            channel = self._repo.find_channel_credentials_by_publish_user(user) if user else None
-            if channel is None and mtx_path:
-                channel = self._repo.get_channel_credentials_by_path(mtx_path)
+            channel = self._repo.get_channel_credentials_by_path(mtx_path) if mtx_path else None
+            # RTMP connect can send an empty path or just the stream key.
+            if channel is None and user:
+                channel = self._repo.find_channel_credentials_by_publish_user(user)
             if channel is not None and self._allow_publish(channel=channel, pwd=pwd, user=user, mtx_path=mtx_path):
                 return MediaMtxAuthDecision(allowed=True)
             if channel is not None:
@@ -86,17 +87,6 @@ class MediaMtxAuthService:
                     user,
                 )
                 return MediaMtxAuthDecision(allowed=False)
-            if (
-                self._fixed_publish_user
-                and self._fixed_publish_password
-                and user
-                and passwords_equal(user, self._fixed_publish_user)
-                and passwords_equal(pwd, self._fixed_publish_password)
-                and mtx_path
-            ):
-                by_path = self._repo.get_channel_credentials_by_path(mtx_path)
-                if by_path is not None and by_path.publish_blocked_at is None:
-                    return MediaMtxAuthDecision(allowed=True)
             logger.info(
                 "event=mediamtx_auth_denied reason=publish_rejected path=%s user=%s",
                 mtx_path,
