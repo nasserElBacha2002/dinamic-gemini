@@ -333,7 +333,7 @@ class PreviewLocalInventoryPackage:
             else frozenset()
         )
         for row in csv_record.rows:
-            if row.status == "REJECTED":
+            if row.status == "REJECTED" or row.is_audit_only:
                 continue
             if row.capture_photo_id not in by_photo:
                 if row.capture_photo_id in missing_ids:
@@ -804,7 +804,11 @@ class ConfirmLocalInventoryPackage:
         cursor: SqlCursorLike | None = None,
     ) -> tuple[LocalCsvProductiveResult, ...]:
         """DB-only productive writes inside the shared package/CSV transaction."""
-        assert_package_csv_rows_ready(rows_to_import)
+        # Older previews may contain only audit rows, which selection now filters out.
+        rows_for_gate = rows_to_import
+        if not rows_to_import and all(row.is_audit_only for row in record.rows):
+            rows_for_gate = record.rows
+        assert_package_csv_rows_ready(rows_for_gate)
         evidence: dict[str, str] = {}
         for row in rows_to_import:
             asset_id = asset_id_by_photo.get(row.capture_photo_id)

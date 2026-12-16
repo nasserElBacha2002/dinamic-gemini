@@ -440,7 +440,7 @@ class SqlLocalCsvImportRepository:
             )
 
         eligible = {
-            row.secondary_key for row in record.rows if row.status == "PREVIEW_VALID"
+            row.secondary_key for row in record.rows if row.is_eligible_for_import
         }
         conflict_keys = self.find_confirmed_secondary_keys(eligible, cursor=cur)
         if conflict_keys and conflict_policy == "REJECT":
@@ -451,7 +451,7 @@ class SqlLocalCsvImportRepository:
 
         to_import: list[LocalCsvImportRow] = []
         for row in record.rows:
-            if row.status != "PREVIEW_VALID":
+            if not row.is_eligible_for_import:
                 continue
             if row.secondary_key in conflict_keys:
                 continue
@@ -572,7 +572,7 @@ class SqlLocalCsvImportRepository:
             return resumed, False
 
         conflict_keys = self.find_confirmed_secondary_keys(
-            {row.secondary_key for row in record.rows if row.status == "PREVIEW_VALID"},
+            {row.secondary_key for row in record.rows if row.is_eligible_for_import},
             cursor=cur,
         )
 
@@ -582,7 +582,7 @@ class SqlLocalCsvImportRepository:
         by_row_id = {r.import_row_id: r for r in applied}
         updated_rows: list[LocalCsvImportRow] = []
         for row in record.rows:
-            if row.status != "PREVIEW_VALID":
+            if not row.is_eligible_for_import:
                 updated_rows.append(row)
                 continue
             if row.secondary_key in conflict_keys:

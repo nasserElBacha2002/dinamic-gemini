@@ -41,7 +41,14 @@ def assert_package_csv_rows_ready(rows: Iterable[LocalCsvImportRow]) -> None:
     - packages whose CSV rows are all REJECTED / empty of products also fail
     """
     materialized = tuple(rows)
-    accepted = [r for r in materialized if r.status != "REJECTED"]
+    if materialized and all(row.is_audit_only for row in materialized):
+        raise LocalInventoryPackageImportError(
+            "PACKAGE_NO_PRODUCTIVE_ROWS",
+            "Package contains only rejected detections and has no importable rows.",
+        )
+    accepted = [
+        row for row in materialized if row.status != "REJECTED" and not row.is_audit_only
+    ]
     pending = [
         r
         for r in accepted

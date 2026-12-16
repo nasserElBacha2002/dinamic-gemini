@@ -47,6 +47,15 @@ class LocalCsvImportRow:
     position_payload_raw: str | None = None
 
     @property
+    def is_audit_only(self) -> bool:
+        """Identify rejected detections independently of CSV validation status."""
+        return (self.detection_status or "").strip().upper() == "REJECTED"
+
+    @property
+    def is_eligible_for_import(self) -> bool:
+        return self.status == "PREVIEW_VALID" and not self.is_audit_only
+
+    @property
     def secondary_key(self) -> tuple[str, str]:
         """Import uniqueness key.
 
