@@ -21,4 +21,4 @@ Complementa el `AGENTS.md` raíz. Aplicable a módulos de API/servidor cuando ex
 
 ## Verificación
 
-Ejecutá los scripts de este módulo descubiertos en inspección. Si falta DB/servicios locales, reportalo.
+Mientras iterás, desde la raíz del repo: `make test-fast TESTS=backend/tests/<path-tocado>` (`pytest <path> -q`, sin coverage). La suite completa con `--cov=src --cov-report=term-missing --cov-report=html` corre en CI o en `scripts/quality_gate.sh` antes del merge. Si falta DB/servicios locales, reportalo.

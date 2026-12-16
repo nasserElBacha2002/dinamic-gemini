@@ -15,6 +15,7 @@ ENV FORWARDED_TRUSTED_HOSTS=*
 # - tesseract-ocr (+ spa/eng) for Phase 4 INTERNAL_OCR: OpenCloud DEV spawns on-demand workers
 #   inside this API container (docker-compose only runs `api`), so the binary must live here too.
 # - Use Microsoft's Debian 13 repository package, which configures APT for amd64 and arm64.
+COPY docker/install_fixed_libexpat.sh /tmp/install_fixed_libexpat.sh
 RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
@@ -41,6 +42,8 @@ RUN apt-get update \
     && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
     && echo "msodbcsql18 image arch audit: $(dpkg --print-architecture)" \
     && dpkg -s msodbcsql18 | grep -E '^Package:|^Version:|^Architecture:' \
+    && bash /tmp/install_fixed_libexpat.sh \
+    && rm -f /tmp/install_fixed_libexpat.sh \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root user (uid/gid 10001) before COPY so --chown works without recursive chown of the tree.

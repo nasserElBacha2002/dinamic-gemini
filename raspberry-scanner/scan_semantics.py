@@ -77,6 +77,104 @@ def build_recognition_snapshot_json(
     return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def audit_error_code_from_semantics(semantics: ScanSemantics) -> str:
+    if semantics.recognition_snapshot_json:
+        try:
+            parsed = json.loads(semantics.recognition_snapshot_json)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            decision: dict[str, object] = {
+                "classification": semantics.classification,
+                "recognition": {"results": {}},
+            }
+            results: dict[str, object] = {}
+            if isinstance(parsed.get("item"), dict):
+                results["ITEM"] = parsed["item"]
+            if isinstance(parsed.get("position"), dict):
+                results["POSITION"] = parsed["position"]
+            recognition = decision["recognition"]
+            assert isinstance(recognition, dict)
+            recognition["results"] = results
+            return _recognition_error_code(decision)
+    return semantics.classification or "REJECTED"
+
+
+def _recognition_error_code(decision: dict[str, object]) -> str:
+    recognition = decision.get("recognition")
+    if not isinstance(recognition, dict):
+        return str(decision.get("classification") or "REJECTED")
+    results = recognition.get("results")
+    if not isinstance(results, dict):
+        return str(decision.get("classification") or "REJECTED")
+    codes: list[str] = []
+    for branch in (results.get("ITEM"), results.get("POSITION")):
+        if not isinstance(branch, dict):
+            continue
+        code = branch.get("error_code")
+        if isinstance(code, str) and code.strip():
+            codes.append(code.strip())
+    if codes:
+        return codes[0]
+    return str(decision.get("classification") or "REJECTED")
+
+
+def build_audit_scan_semantics(
+    raw_value: str,
+    decision: dict[str, object],
+) -> ScanSemantics:
+    """Semantics for rejected or non-exportable scans included in session ZIP audit."""
+    recognition = decision.get("recognition")
+    recognition_dict = recognition if isinstance(recognition, dict) else {}
+    classification = str(decision.get("classification") or "REJECTED")
+    selection_mode = str(recognition_dict.get("selection_mode") or "")
+    client_id = recognition_dict.get("client_id")
+    supplier_id = recognition_dict.get("supplier_id")
+    item_source = recognition_dict.get("item_source")
+    position_source = recognition_dict.get("position_source")
+    results = recognition_dict.get("results")
+    results_dict = results if isinstance(results, dict) else {}
+    client_supplier_id = str(supplier_id) if isinstance(supplier_id, str) else None
+
+    def _branch(kind: str) -> dict[str, object] | None:
+        outcome = results_dict.get(kind)
+        if not isinstance(outcome, dict):
+            return None
+        branch: dict[str, object] = {"status": outcome.get("status")}
+        for key in (
+            "error_code",
+            "profile_id",
+            "profile_version",
+            "source",
+            "label_id",
+            "sku",
+            "internal_code",
+            "quantity",
+            "position_id",
+            "normalized_payload",
+        ):
+            if key in outcome and outcome[key] is not None:
+                branch[key] = outcome[key]
+        return branch
+
+    snapshot = build_recognition_snapshot_json(
+        client_supplier_id=client_supplier_id,
+        item=_branch("ITEM"),
+        position=_branch("POSITION"),
+    )
+    return ScanSemantics(
+        classification=classification,
+        selection_mode=selection_mode,
+        raw_payload=raw_value,
+        export_line=raw_value,
+        client_id=str(client_id) if isinstance(client_id, str) else None,
+        supplier_id=client_supplier_id,
+        item_source=str(item_source) if isinstance(item_source, str) else None,
+        position_source=str(position_source) if isinstance(position_source, str) else None,
+        recognition_snapshot_json=snapshot,
+    )
+
+
 def build_scan_semantics(
     raw_value: str,
     decision: dict[str, object],

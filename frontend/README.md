@@ -41,6 +41,17 @@ python -m uvicorn src.api.server:app --reload
 - Source is TypeScript (`.ts`/`.tsx`). API types and DTOs live in `src/api/types.ts`.
 - Type-check without building: `npm run typecheck`
 
+## Tests
+
+Vitest no mide coverage. Mientras se itera, corré el archivo puntual o los tests relacionados al fuente; la suite completa queda en el quality gate de CI.
+
+```bash
+npm test -- tests/archivo.test.ts
+npm run test:related -- src/archivo.ts
+```
+
+Desde la raíz del repo: `make test-fast-frontend TESTS=tests/archivo.test.ts` o `make test-fast-frontend RELATED=1 TESTS=src/archivo.ts`.
+
 ## Build
 
 ```bash

@@ -12,6 +12,7 @@ from capture_session_store import CaptureSessionState, PhotoCaptureRecord
 from local_package_contract import LOCAL_CSV_HEADERS, LOCAL_CSV_SCHEMA_VERSION
 from scan_semantics import (
     ScanSemantics,
+    audit_error_code_from_semantics,
     position_from_snapshot,
     products_from_snapshot,
     semantics_for_photo,
@@ -129,6 +130,11 @@ def _products_for_semantics(semantics: ScanSemantics) -> list[dict[str, object]]
     ]
 
 
+def _is_audit_only_scan(photo: PhotoCaptureRecord, semantics: ScanSemantics) -> bool:
+    error = photo.error or ""
+    return error.startswith("scan_")
+
+
 def _is_position_photo(semantics: ScanSemantics) -> bool:
     if semantics.classification == "POSITION":
         return True
@@ -162,6 +168,35 @@ def build_local_csv_rows(
 
     for photo in sorted_photos:
         semantics = semantics_for_photo(photo)
+        if _is_audit_only_scan(photo, semantics):
+            rows.append(
+                {
+                    "schema_version": LOCAL_CSV_SCHEMA_VERSION,
+                    "export_id": export_id_value,
+                    "exported_at": exported_at_value,
+                    "device_id": device_id,
+                    "inventory_id": inventory_id,
+                    "aisle_id": aisle_id,
+                    "capture_session_id": session.capture_session_id,
+                    "capture_photo_id": photo.capture_photo_id,
+                    "client_file_id": photo.capture_photo_id,
+                    "capture_order": str(photo.sequence_number),
+                    "captured_at": photo.captured_at,
+                    "position_code": "",
+                    "position_label_id": "",
+                    "position_payload_raw": "",
+                    "internal_code": semantics.raw_payload,
+                    "label_id": "",
+                    "quantity": "",
+                    "quantity_status": "NOT_APPLICABLE",
+                    "detection_status": "REJECTED",
+                    "source": "LOCAL_CODE_SCAN",
+                    "requires_review": "true",
+                    "error_code": audit_error_code_from_semantics(semantics),
+                    "notes": photo.error or "",
+                }
+            )
+            continue
         if _is_position_photo(semantics):
             supplier = position_from_snapshot(
                 semantics.recognition_snapshot_json,
@@ -278,9 +313,11 @@ def build_local_csv_rows(
         r
         for r in rows
         if r["source"] == "LOCAL_CODE_SCAN"
+        and r["detection_status"] != "REJECTED"
         and (r["internal_code"].strip() or r["label_id"].strip())
     ]
-    if not product_rows:
+    rejected_rows = [r for r in rows if r["detection_status"] == "REJECTED"]
+    if not product_rows and not rejected_rows:
         raise ValueError("PACKAGE_EXPORT_NO_PRODUCTS")
 
     csv_text = build_csv_document(rows)
@@ -294,6 +331,6 @@ def build_local_csv_rows(
         position_event_count=sum(
             1 for r in rows if r["source"] == "LOCAL_POSITION_LABEL"
         ),
-        rejected_detection_count=0,
+        rejected_detection_count=len(rejected_rows),
         rows=tuple(rows),
     )

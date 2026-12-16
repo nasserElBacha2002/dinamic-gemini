@@ -66,6 +66,8 @@ jobs:
       # Root pytest.ini expects tests under backend/tests and pythonpath=backend.
       # Org/repo Actions secrets may define SQLSERVER_* for deploy; clear them so
       # ``assert_pytest_sqlserver_database_is_safe()`` does not refuse a non-test DB name.
+      # Coverage ya no está en addopts. Estos flags son los que estaban por defecto.
+      # No hay --cov-fail-under. Sin path: sigue siendo la suite completa.
       - name: Pytest
         env:
           SQLSERVER_CONNECTION_STRING: ""
@@ -75,7 +77,7 @@ jobs:
           SQLSERVER_PWD: ""
         run: |
           unset SQLSERVER_CONNECTION_STRING SQLSERVER_SERVER SQLSERVER_DATABASE SQLSERVER_UID SQLSERVER_PWD
-          pytest
+          pytest --cov=src --cov-report=term-missing --cov-report=html
 
   frontend-quality:
     name: Frontend — check:cache, typecheck, lint, test, build

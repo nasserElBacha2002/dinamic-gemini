@@ -51,18 +51,18 @@ venv.bak/
 *~
 .DS_Store
 
-# GCP service account JSON (real key — never commit)
-secrets/gcp-service-account.json
-!secrets/gcp-service-account.json.example
+# Secret JSON (real keys — never commit). Examples (*.example) stay tracked.
+secrets/*.json
+!secrets/*.example
 backend/secrets/
 !backend/secrets/.gitkeep
 backend/docker-compose.override.yml
 
-# Environment variables
+# Environment variables. Ignore .env and .env.*; keep tracked placeholders.
 .env
-.env.test
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env*.example
 infrastructure/din-508-mediamtx/.env
 infrastructure/din-508-mediamtx/generated/
 DIN-508/phase-2/phase-2-diff.txt

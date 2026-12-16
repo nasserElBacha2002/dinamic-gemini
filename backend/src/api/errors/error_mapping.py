@@ -417,6 +417,7 @@ from src.application.errors import (
     JobDoesNotBelongToAisleError,
     JobNotFoundError,
     JobPromotionNotAllowedError,
+    LiveStreamChannelCredentialsConflictError,
     LiveStreamDisabledError,
     LiveStreamGrantNotFoundError,
     LiveStreamNotPreparedError,
@@ -1241,6 +1242,11 @@ _HTTP_EXCEPTION_DISPATCH: dict[type[BaseException], Callable[[BaseException], HT
         404,
         error_code="LIVE_STREAM_GRANT_NOT_FOUND",
         detail="Public live link is invalid, expired, or revoked",
+    ),
+    LiveStreamChannelCredentialsConflictError: _structured_fixed(
+        409,
+        error_code="LIVE_STREAM_CHANNEL_CREDENTIALS_CONFLICT",
+        detail="Live channel credentials conflict with an existing channel row",
     ),
 }
 

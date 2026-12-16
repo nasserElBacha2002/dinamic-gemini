@@ -771,3 +771,7 @@ class LiveStreamNotPreparedError(Exception):
 
 class LiveStreamGrantNotFoundError(Exception):
     """Raised when a public live grant is missing, expired, or revoked."""
+
+
+class LiveStreamChannelCredentialsConflictError(Exception):
+    """Raised when persisted live channel credentials violate DB uniqueness."""
