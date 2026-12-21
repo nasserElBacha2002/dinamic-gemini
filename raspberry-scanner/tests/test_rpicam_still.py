@@ -18,6 +18,18 @@ class RpicamStillCameraTests(unittest.TestCase):
         self.assertEqual(cmd[t_index + 1], "1")
         self.assertNotIn("5000", cmd)
 
+    def test_camera_encodes_package_size_and_quality(self) -> None:
+        for width, height, expected in (
+            (None, None, ("1920", "1440")),
+            (2560, 1920, ("1920", "1440")),
+            (1920, 2560, ("1440", "1920")),
+        ):
+            with self.subTest(width=width, height=height):
+                cmd = RpicamStillCamera(width=width, height=height).build_command()
+                self.assertEqual(cmd[cmd.index("--quality") + 1], "82")
+                self.assertEqual(cmd[cmd.index("--width") + 1], expected[0])
+                self.assertEqual(cmd[cmd.index("--height") + 1], expected[1])
+
     def test_command_missing_raises_not_found(self) -> None:
         camera = RpicamStillCamera(command="missing-rpicam-still")
         with patch("camera.shutil.which", return_value=None):

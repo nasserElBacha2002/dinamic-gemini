@@ -10,6 +10,9 @@ from typing import Protocol
 
 LOGGER = logging.getLogger(__name__)
 
+PACKAGE_PHOTO_MAX_EDGE = 1920
+PACKAGE_PHOTO_JPEG_QUALITY = 82
+
 
 class CameraError(RuntimeError):
     """Camera could not produce a JPEG frame."""
@@ -81,8 +84,17 @@ class RpicamStillCamera:
         # ``-t`` is capture delay before shutter (ms); keep minimal for scan sync.
         self._capture_delay_ms = max(0, int(capture_delay_ms))
         self._process_timeout_seconds = max(1.0, float(process_timeout_seconds))
-        self._width = width
-        self._height = height
+        if width is None and height is None:
+            width, height = PACKAGE_PHOTO_MAX_EDGE, 1440
+        elif width is None and height is not None:
+            width = round(height * 4 / 3)
+        elif height is None and width is not None:
+            height = round(width * 3 / 4)
+        if width is None or height is None or min(width, height) < 1:
+            raise CameraConfigurationError("camera dimensions must be positive")
+        scale = min(1, PACKAGE_PHOTO_MAX_EDGE / max(width, height))
+        self._width = max(1, round(width * scale))
+        self._height = max(1, round(height * scale))
 
     def build_command(self) -> list[str]:
         cmd = [
@@ -91,15 +103,14 @@ class RpicamStillCamera:
             "-",
             "--encoding",
             "jpg",
+            "--quality",
+            str(PACKAGE_PHOTO_JPEG_QUALITY),
             "-t",
             str(self._capture_delay_ms),
             "-n",
             "--immediate",
         ]
-        if self._width is not None:
-            cmd.extend(["--width", str(self._width)])
-        if self._height is not None:
-            cmd.extend(["--height", str(self._height)])
+        cmd.extend(["--width", str(self._width), "--height", str(self._height)])
         return cmd
 
     def capture_jpeg(self) -> bytes:

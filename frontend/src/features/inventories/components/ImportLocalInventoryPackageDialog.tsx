@@ -8,6 +8,7 @@ import {
   FormControl,
   FormHelperText,
   InputLabel,
+  LinearProgress,
   MenuItem,
   Select,
   Stack,
@@ -15,7 +16,8 @@ import {
 } from '@mui/material';
 import {
   confirmLocalInventoryPackage,
-  previewLocalInventoryPackage,
+  uploadLocalInventoryPackage,
+  type PackageUploadProgress,
 } from '../../../api/localInventoryPackagesApi';
 import {
   confirmDinamicScannerTxtImport,
@@ -67,6 +69,7 @@ export default function ImportLocalInventoryPackageDialog({
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('SKIP');
   const [busy, setBusy] = useState<'preview' | 'confirm' | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<PackageUploadProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [supplierValidationError, setSupplierValidationError] = useState('');
@@ -125,7 +128,7 @@ export default function ImportLocalInventoryPackageDialog({
         const result = await previewDinamicScannerTxtImport(inventoryId, file);
         setPreview({ kind: 'txt', data: result });
       } else {
-        const result = await previewLocalInventoryPackage(inventoryId, file);
+        const result = await uploadLocalInventoryPackage(inventoryId, file, setUploadProgress);
         setPreview({ kind: 'zip', data: result });
       }
     } catch (e) {
@@ -149,6 +152,7 @@ export default function ImportLocalInventoryPackageDialog({
         );
       }
     } finally {
+      setUploadProgress(null);
       setBusy(null);
     }
   };
@@ -277,6 +281,29 @@ export default function ImportLocalInventoryPackageDialog({
             }}
           />
         </Button>
+
+        {uploadProgress ? (
+          <Box>
+            <LinearProgress
+              aria-label={t('inventory.import_package.upload_progress_label')}
+              variant="determinate"
+              value={(100 * uploadProgress.sentBytes) / uploadProgress.totalBytes}
+            />
+            <Typography variant="body2" role="status">
+              {t('inventory.import_package.upload_progress', {
+                block: uploadProgress.block,
+                count: uploadProgress.totalBlocks,
+                sent: (uploadProgress.sentBytes / 1e6).toFixed(1),
+                total: (uploadProgress.totalBytes / 1e6).toFixed(1),
+                speed: (uploadProgress.bytesPerSecond / 1e6).toFixed(1),
+              })}
+              {uploadProgress.attempt > 1 && ` · ${t('inventory.import_package.upload_retry', {
+                block: uploadProgress.block,
+                attempt: uploadProgress.attempt,
+              })}`}
+            </Typography>
+          </Box>
+        ) : null}
 
         {error ? (
           <Alert severity="error" data-testid="import-package-error">

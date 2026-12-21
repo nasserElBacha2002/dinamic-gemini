@@ -373,6 +373,7 @@ class SqlLocalInventoryPackageRepository:
         stage_evidence(planning_pkg, planning_record, planning_rows)
 
         # apply TX — confirm under lock and commit once.
+        apply_started = time.perf_counter()
         with self._client.begin_transaction() as apply_txn:  # type: ignore[attr-defined]
             confirmed, duplicate = self._confirm_under_lock(
                 inventory_id=inventory_id,
@@ -386,6 +387,10 @@ class SqlLocalInventoryPackageRepository:
                 connection=apply_txn.connection,
             )
             apply_txn.commit()
+        logger.info(
+            "local_inventory_package_confirm stage=apply_tx duration_ms=%.1f",
+            (time.perf_counter() - apply_started) * 1000,
+        )
 
         self._log_confirm_outcome(
             confirmed=confirmed,

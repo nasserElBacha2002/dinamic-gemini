@@ -8,7 +8,7 @@ import io
 import json
 import zipfile
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, BinaryIO
 
 PACKAGE_KIND = "DINAMIC_LOCAL_AISLE_EXPORT"
 SUPPORTED_PACKAGE_VERSIONS = frozenset({1, 2})
@@ -201,17 +201,20 @@ def _read_limited(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int) -> 
 
 
 def parse_local_inventory_package(
-    content: bytes,
+    content: bytes | BinaryIO,
     *,
     max_uncompressed_bytes: int = MAX_UNCOMPRESSED_BYTES,
 ) -> ParsedLocalInventoryPackage:
-    if len(content) < 4 or content[:2] != b"PK":
+    stream = io.BytesIO(content) if isinstance(content, bytes) else content
+    prefix = stream.read(4)
+    stream.seek(0)
+    if len(prefix) < 4 or prefix[:2] != b"PK":
         raise LocalInventoryPackageError(
             "PACKAGE_NOT_ZIP",
             "Payload is not a ZIP archive",
         )
     try:
-        zf = zipfile.ZipFile(io.BytesIO(content), mode="r")
+        zf = zipfile.ZipFile(stream, mode="r")
     except zipfile.BadZipFile as exc:
         raise LocalInventoryPackageError("PACKAGE_ZIP_CORRUPT", "ZIP archive is corrupt") from exc
 
