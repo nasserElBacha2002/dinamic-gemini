@@ -256,6 +256,7 @@ def _build_stack(client: SqlServerClient, *, staging_root: Path) -> dict[str, ob
         ),
     )
     position_materializer = LocalCsvPositionMaterializer(
+        atomic_batch=client.atomic_cursor_batch,
         position_repo=SqlPositionRepository(client),
         product_record_repo=SqlProductRecordRepository(client),
         counted_product_label_repo=SqlInventoryCountedProductLabelRepository(client),
@@ -302,6 +303,8 @@ def _build_stack(client: SqlServerClient, *, staging_root: Path) -> dict[str, ob
         staging_root=staging_root,
     )
     confirm = ConfirmLocalInventoryPackage(
+        atomic_batch=client.atomic_cursor_batch,
+        reuse_cursor_connection=client.reuse_cursor_connection,
         package_repo=package_repo,
         csv_import_repo=csv_repo,
         result_writer=writer,

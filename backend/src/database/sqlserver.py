@@ -54,7 +54,10 @@ class SqlServerClient:
                 yield
                 conn.commit()
             except BaseException:
-                conn.rollback()
+                try:
+                    conn.rollback()
+                except Exception as rb_err:
+                    logger.warning("SQL atomic batch rollback failed: %s", rb_err)
                 raise
             finally:
                 self._atomic_connection.reset(token)

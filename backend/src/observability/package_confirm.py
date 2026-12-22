@@ -19,6 +19,7 @@ def configure_package_confirm_logging() -> None:
         logger.setLevel(logging.INFO)
         if not logger.hasHandlers():
             logger.addHandler(logging.StreamHandler())
+            logger.propagate = False
 
 
 def log_confirm_stage(

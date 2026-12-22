@@ -8,6 +8,7 @@ from src.application.ports.inventory_counted_product_label_repository import (
     InventoryCountedProductLabelRepository,
 )
 from src.database.sqlserver import SqlServerClient
+from src.infrastructure.database.sql_batch import chunked
 from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.infrastructure.database.sql_unique_violation import is_sql_unique_violation
 
@@ -52,31 +53,34 @@ class SqlInventoryCountedProductLabelRepository(InventoryCountedProductLabelRepo
         for row in rows:
             first.setdefault((row.aisle_id, row.label_id.upper()), row)
         ordered = [first[key] for key in sorted(first)]
-        params = tuple(
-            value for row in ordered
-            for value in (
-                row.id, row.inventory_id, row.aisle_id, row.label_id.upper(),
-                row.first_product_record_id, row.first_source_asset_id, row.first_job_id,
-                row.first_position_id, row.created_at,
-            )
-        )
-        values = ", ".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(ordered))
+        claimed: set[str] = set()
         with sql_repository_cursor(self._client, connection=self._connection) as cur:
-            cur.execute(
-                "INSERT INTO inventory_counted_product_labels ("
-                "id, inventory_id, aisle_id, label_id, first_product_record_id, "
-                "first_source_asset_id, first_job_id, first_position_id, created_at) "
-                "OUTPUT inserted.id "
-                "SELECT incoming.* "
-                f"FROM (VALUES {values}) AS incoming("
-                "id, inventory_id, aisle_id, label_id, first_product_record_id, "
-                "first_source_asset_id, first_job_id, first_position_id, created_at) "
-                "WHERE NOT EXISTS (SELECT 1 FROM inventory_counted_product_labels AS existing "
-                "WITH (UPDLOCK, HOLDLOCK) WHERE existing.aisle_id = incoming.aisle_id "
-                "AND existing.label_id = incoming.label_id)",
-                params,
-            )
-            return {str(row[0]) for row in cur.fetchall()}
+            for batch in chunked(ordered, 200):
+                params = tuple(
+                    value for row in batch
+                    for value in (
+                        row.id, row.inventory_id, row.aisle_id, row.label_id.upper(),
+                        row.first_product_record_id, row.first_source_asset_id, row.first_job_id,
+                        row.first_position_id, row.created_at,
+                    )
+                )
+                values = ", ".join(["(?, ?, ?, ?, ?, ?, ?, ?, ?)"] * len(batch))
+                cur.execute(
+                    "INSERT INTO inventory_counted_product_labels ("
+                    "id, inventory_id, aisle_id, label_id, first_product_record_id, "
+                    "first_source_asset_id, first_job_id, first_position_id, created_at) "
+                    "OUTPUT inserted.id "
+                    "SELECT incoming.* "
+                    f"FROM (VALUES {values}) AS incoming("
+                    "id, inventory_id, aisle_id, label_id, first_product_record_id, "
+                    "first_source_asset_id, first_job_id, first_position_id, created_at) "
+                    "WHERE NOT EXISTS (SELECT 1 FROM inventory_counted_product_labels AS existing "
+                    "WITH (UPDLOCK, HOLDLOCK) WHERE existing.aisle_id = incoming.aisle_id "
+                    "AND existing.label_id = incoming.label_id)",
+                    params,
+                )
+                claimed.update(str(row[0]) for row in cur.fetchall())
+        return claimed
 
     def claim_or_raise(self, row: InventoryCountedProductLabel) -> None:
         """Insert claim; raise ProductLabelAlreadyClaimedError on unique collision."""

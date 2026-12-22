@@ -214,3 +214,71 @@ def test_sql_batch_checks_owner_and_fence_before_inventory_lock():
     )
     assert cursor.execute.call_count == 3
     assert all("UPDLOCK" in call.args[0] for call in cursor.execute.call_args_list)
+
+
+def test_atomic_batch_preserves_original_error_when_rollback_fails(monkeypatch, caplog):
+    conn = Mock()
+    original = pyodbc.InterfaceError("08S01", "connection lost")
+    conn.rollback.side_effect = pyodbc.InterfaceError("08S01", "rollback connection lost")
+    monkeypatch.setattr(sqlserver.pyodbc, "connect", Mock(return_value=conn))
+    client = sqlserver.SqlServerClient("fake")
+
+    with pytest.raises(pyodbc.InterfaceError) as failure, client.atomic_cursor_batch():
+        assert client.atomic_connection is conn
+        raise original
+
+    assert failure.value is original
+    assert client.atomic_connection is None
+    conn.rollback.assert_called_once_with()
+    conn.commit.assert_not_called()
+    assert "SQL atomic batch rollback failed" in caplog.text
+
+
+def test_counted_claim_batch_chunks_and_accumulates_winners():
+    from src.application.ports.inventory_counted_product_label_repository import (
+        InventoryCountedProductLabel,
+    )
+    from src.infrastructure.repositories.sql_inventory_counted_product_label_repository import (
+        SqlInventoryCountedProductLabelRepository,
+    )
+
+    client = MagicMock()
+    cursor = client.cursor.return_value.__enter__.return_value
+    now = datetime.now(timezone.utc)
+    ids = [f"{index:04d}" for index in range(250)]
+    rows = [
+        InventoryCountedProductLabel(id_, "inv", "aisle", id_, id_, "asset", "", id_, now)
+        for id_ in ids
+    ]
+    cursor.fetchall.side_effect = [
+        [(id_,) for id_ in ids[:200]],
+        [(id_,) for id_ in ids[200:]],
+    ]
+
+    assert SqlInventoryCountedProductLabelRepository(client).try_claim_many(rows) == set(ids)
+    assert [len(call.args[1]) for call in cursor.execute.call_args_list] == [1800, 450]
+    assert cursor.fetchall.call_count == 2
+    client.cursor.assert_called_once_with()
+
+
+def test_confirm_logging_does_not_duplicate_when_root_handler_is_added_later(monkeypatch, capsys):
+    root = logging.getLogger()
+    logger = logging.Logger("package_confirm_test")
+    logger.parent = root
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr("src.observability.package_confirm.CONFIRM_LOGGERS", (logger.name,))
+    monkeypatch.setattr(logging, "getLogger", lambda name=None: logger if name else root)
+
+    configure_package_confirm_logging()
+    root_handler = logging.StreamHandler()
+    root.addHandler(root_handler)
+    try:
+        logger.info("confirmation log marker")
+    finally:
+        root.removeHandler(root_handler)
+        root_handler.close()
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
+
+    assert capsys.readouterr().err.count("confirmation log marker") == 1
