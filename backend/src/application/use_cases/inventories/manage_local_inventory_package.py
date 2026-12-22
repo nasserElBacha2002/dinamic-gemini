@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -46,6 +47,7 @@ from src.application.services.local_inventory_package_parser import (
 )
 from src.application.services.local_inventory_package_row_gate import assert_package_csv_rows_ready
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
+from src.domain.assets.entities import SourceAsset
 from src.domain.dinamic_scanner_txt.constants import SCANNER_TXT_PENDING_AISLE_ID
 from src.domain.inventory.entities import (
     Inventory,
@@ -59,6 +61,7 @@ from src.domain.local_csv_import.entities import (
 )
 from src.domain.local_csv_import.errors import (
     CONFLICT_POLICIES,
+    LOCAL_CSV_LEASE_LOST,
     LOCAL_CSV_MATERIALIZATION_FAILED,
     LocalCsvImportError,
 )
@@ -75,21 +78,21 @@ from src.domain.local_inventory_package.errors import (
 from src.domain.local_inventory_package.scanner_metadata import (
     LocalScannerPackageImportMetadata,
 )
+from src.observability.package_confirm import log_confirm_stage
 
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _confirm_stage(stage: str) -> Iterator[None]:
+def _confirm_stage(stage: str, package: LocalInventoryPackage) -> Iterator[None]:
     started = perf_counter()
     try:
         yield
     finally:
-        logger.info(
-            "local_inventory_package_confirm stage=%s duration_ms=%.1f",
-            stage,
-            (perf_counter() - started) * 1000,
+        log_confirm_stage(
+            logger, stage, started, package_id=package.id, import_id=package.csv_import_id
         )
+
 
 
 class PreviewLocalInventoryPackage:
@@ -383,6 +386,7 @@ class ConfirmLocalInventoryPackage:
         materialization_lease_sec: int = 120,
         staging_root: Path | None = None,
         reuse_cursor_connection: Callable[[], AbstractContextManager[None]] = nullcontext,
+        atomic_batch: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> None:
         self._package_repo = package_repo
         self._csv_import_repo = csv_import_repo
@@ -397,6 +401,7 @@ class ConfirmLocalInventoryPackage:
         self._canonical_position_materializer = canonical_position_materializer
         self._materialization_lease_sec = materialization_lease_sec
         self._reuse_cursor_connection = reuse_cursor_connection
+        self._atomic_batch = atomic_batch
         self._staging_root = staging_root or Path(tempfile.gettempdir()) / "dinamic_local_packages"
 
     def _materialize_pending_aisle(
@@ -455,16 +460,10 @@ class ConfirmLocalInventoryPackage:
         owner: str | None = None,
         client_supplier_id: str | None = None,
     ) -> tuple[LocalInventoryPackage, bool]:
+        started = perf_counter()
         from src.domain.inventory.write_policy import (
             InventoryNotWritableError,
             require_inventory_writable,
-        )
-        from src.domain.local_csv_import.statuses import (
-            LOCAL_CSV_IMPORT_STATUS_CONFIRMED,
-            LOCAL_CSV_IMPORT_STATUS_MATERIALIZATION_FAILED,
-            LOCAL_CSV_IMPORT_STATUS_MATERIALIZING,
-            LOCAL_CSV_IMPORT_STATUS_PREVIEWED,
-            LOCAL_CSV_IMPORT_STATUS_REQUIRES_REVIEW,
         )
 
         if not self._enabled:
@@ -491,6 +490,40 @@ class ConfirmLocalInventoryPackage:
             raise LocalInventoryPackageImportError(
                 PACKAGE_NOT_FOUND, "Package not found for export_id"
             )
+
+        try:
+            return self._confirm_package(
+                package, inventory_id=inventory_id, export_id=export_id, policy=policy,
+                confirmed_by_user_id=confirmed_by_user_id, owner=owner,
+                client_supplier_id=client_supplier_id,
+            )
+        finally:
+            log_confirm_stage(
+                logger, "TOTAL", started, package_id=package.id, import_id=package.csv_import_id
+            )
+
+    def _confirm_package(
+        self,
+        package: LocalInventoryPackage,
+        *,
+        inventory_id: str,
+        export_id: str,
+        policy: str,
+        confirmed_by_user_id: str | None,
+        owner: str | None,
+        client_supplier_id: str | None,
+    ) -> tuple[LocalInventoryPackage, bool]:
+        from src.domain.inventory.write_policy import (
+            InventoryNotWritableError,
+            require_inventory_writable,
+        )
+        from src.domain.local_csv_import.statuses import (
+            LOCAL_CSV_IMPORT_STATUS_CONFIRMED,
+            LOCAL_CSV_IMPORT_STATUS_MATERIALIZATION_FAILED,
+            LOCAL_CSV_IMPORT_STATUS_MATERIALIZING,
+            LOCAL_CSV_IMPORT_STATUS_PREVIEWED,
+            LOCAL_CSV_IMPORT_STATUS_REQUIRES_REVIEW,
+        )
 
         aisle_id_before_materialize = package.aisle_id
         package = self._materialize_pending_aisle(
@@ -531,7 +564,7 @@ class ConfirmLocalInventoryPackage:
             rows_to_import: tuple[LocalCsvImportRow, ...],
         ) -> dict[str, str]:
             nonlocal staged_evidence
-            with _confirm_stage("stage_assets"), self._reuse_cursor_connection():
+            with _confirm_stage("STAGE_ASSETS", pkg), self._reuse_cursor_connection():
                 self._assert_staging_files_exist(pkg)
                 staged_evidence = self._stage_source_assets_for_rows(
                     pkg, record, rows_to_import
@@ -547,14 +580,13 @@ class ConfirmLocalInventoryPackage:
             cursor: SqlCursorLike | None = None,
         ) -> tuple[LocalCsvProductiveResult, ...]:
             del package
-            with _confirm_stage("apply_results"):
-                return self._apply_productive_db(
-                    record,
-                    rows_to_import,
-                    confirmed_by_user_id,
-                    asset_id_by_photo=staged_evidence,
-                    cursor=cursor,
-                )
+            return self._apply_productive_db(
+                record,
+                rows_to_import,
+                confirmed_by_user_id,
+                asset_id_by_photo=staged_evidence,
+                cursor=cursor,
+            )
 
         claim_owner = (
             (owner or "").strip()
@@ -609,6 +641,11 @@ class ConfirmLocalInventoryPackage:
             )
             raise LocalInventoryPackageImportError(exc.code, exc.detail) from exc
 
+        repairing = (
+            duplicate and claimed.csv_import is not None
+            and claimed.csv_import.status == LOCAL_CSV_IMPORT_STATUS_CONFIRMED
+        )
+
         from src.application.services.import_canonical_materialization_policy import (
             raise_for_canonical_failures,
         )
@@ -618,12 +655,44 @@ class ConfirmLocalInventoryPackage:
             LOCAL_CSV_REQUIRES_REVIEW,
         )
 
+        def check_batch() -> None:
+            sql_check = getattr(self._package_repo, "check_materialization_batch", None)
+            if sql_check is not None:
+                try:
+                    sql_check(
+                        package_id=claimed.id, owner=claim_owner, fencing_version=fencing,
+                        repairing=repairing,
+                    )
+                except InventoryNotWritableError as exc:
+                    raise LocalCsvImportError(exc.code, exc.detail) from exc
+                return
+            record = self._csv_import_repo.get_by_id(claimed.csv_import_id)
+            may_repair = repairing and record is not None and (
+                record.status == LOCAL_CSV_IMPORT_STATUS_CONFIRMED
+            )
+            if not may_repair and (
+                record is None or record.status != LOCAL_CSV_IMPORT_STATUS_MATERIALIZING
+                or record.materialization_owner != claim_owner
+                or record.fencing_version != fencing
+            ):
+                raise LocalCsvImportError(LOCAL_CSV_LEASE_LOST, "Materialization lease was superseded")
+            try:
+                require_inventory_writable(
+                    self._inventory_repo.get_by_id(inventory_id), inventory_id=inventory_id
+                )
+            except InventoryNotWritableError as exc:
+                raise LocalCsvImportError(exc.code, exc.detail) from exc
+
         productive = self._result_writer.list_for_import(claimed.csv_import_id)
         inventory = self._inventory_repo.get_by_id(inventory_id)
         try:
-            with _confirm_stage("positions"), self._reuse_cursor_connection():
-                self._ensure_aisle_positions_from_productive(inventory_id, claimed, productive)
-            with _confirm_stage("canonical"):
+            with _confirm_stage("POSITIONS", claimed), self._reuse_cursor_connection():
+                self._ensure_aisle_positions_from_productive(
+                    inventory_id, claimed, productive,
+                    inventory_client_id=inventory.client_id if inventory else None,
+                    before_batch=check_batch,
+                )
+            with _confirm_stage("CANONICAL", claimed), self._reuse_cursor_connection():
                 if self._canonical_position_materializer is not None and productive:
                     client_id = ((inventory.client_id if inventory else None) or "").strip()
                     if not client_id:
@@ -635,11 +704,14 @@ class ConfirmLocalInventoryPackage:
                         productive,
                         client_id=client_id,
                         actor_id=confirmed_by_user_id,
+                        batch=True,
+                        before_batch=check_batch,
                     )
                     raise_for_canonical_failures(summary)
-            with _confirm_stage("mark_aisles"), self._reuse_cursor_connection():
+            with _confirm_stage("MARK_AISLES", claimed), self._atomic_batch():
+                check_batch()
                 self._mark_package_aisles_processed(claimed, productive)
-            with _confirm_stage("finalize"):
+            with _confirm_stage("FINALIZE", claimed):
                 confirmed = self._package_repo.finalize_package_confirmation(
                     package_id=claimed.id,
                     clock_now=self._clock.now,
@@ -665,6 +737,8 @@ class ConfirmLocalInventoryPackage:
             )
             raise
         except LocalCsvImportError as exc:
+            if exc.code == LOCAL_CSV_LEASE_LOST:
+                raise LocalInventoryPackageImportError(exc.code, str(exc)) from exc
             self._package_repo.mark_materialization_failed(
                 package_id=claimed.id,
                 error_code=exc.code,
@@ -727,6 +801,9 @@ class ConfirmLocalInventoryPackage:
         inventory_id: str,
         package: LocalInventoryPackage,
         productive: tuple[LocalCsvProductiveResult, ...] | None = None,
+        *,
+        inventory_client_id: str | None = None,
+        before_batch: Callable[[], None] | None = None,
     ) -> None:
         if self._position_materializer is None:
             return
@@ -739,6 +816,8 @@ class ConfirmLocalInventoryPackage:
             self._position_materializer.materialize(
                 results,
                 now=self._clock.now(),
+                inventory_client_id=inventory_client_id,
+                before_batch=before_batch,
                 batch_read_positions=package.status == "MATERIALIZING",
             )
 
@@ -790,15 +869,17 @@ class ConfirmLocalInventoryPackage:
         """
         _ = record
         photos_by_capture = {p.capture_photo_id: p for p in package.photos}
-        asset_id_by_photo: dict[str, str] = {}
+        row_by_photo: dict[str, LocalCsvImportRow] = {}
+        for row in rows_to_import:
+            if row.capture_photo_id in photos_by_capture:
+                row_by_photo.setdefault(row.capture_photo_id, row)
+        if not row_by_photo:
+            return {}
         upload_batch_id = package.id
         now = self._clock.now()
-        for row in rows_to_import:
-            photo = photos_by_capture.get(row.capture_photo_id)
-            if photo is None:
-                continue
-            if photo.capture_photo_id in asset_id_by_photo:
-                continue
+
+        def store_photo(photo_id: str, row: LocalCsvImportRow) -> SourceAsset:
+            photo = photos_by_capture[photo_id]
             path = Path(photo.staging_path)
             if not path.is_file():
                 raise LocalInventoryPackageImportError(
@@ -823,36 +904,69 @@ class ConfirmLocalInventoryPackage:
                     # server ordered_capture_sessions rows (FK would fail).
                     sequence_number=photo.sequence_number or row.capture_order,
                 )
+                return self._materializer.write_source_asset_to_storage(
+                    aisle_id=row.aisle_id,
+                    uploaded=uploaded,
+                    now=now,
+                    metadata_json={
+                        "local_package_id": package.id,
+                        "capture_photo_id": photo.capture_photo_id,
+                        "capture_session_id": row.capture_session_id,
+                        "asset_variant": photo.asset_variant,
+                        "package_photo_sha256": photo.sha256,
+                        "content_sha256": photo.sha256,
+                        "upload_client_file_id_original": raw_client_file_id or None,
+                    },
+                    upload_batch_id=upload_batch_id,
+                    upload_client_file_id=upload_client_file_id,
+                    sequence_number=photo.sequence_number or row.capture_order,
+                    sequence_source="CLIENT_ASSIGNED",
+                )
+
+        stored_assets: dict[str, SourceAsset] = {}
+        asset_ids: dict[str, str] = {}
+        try:
+            storage_error: Exception | None = None
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futures = {
+                    photo_id: executor.submit(store_photo, photo_id, row)
+                    for photo_id, row in row_by_photo.items()
+                }
+                for photo_id, future in futures.items():
+                    try:
+                        stored_assets[photo_id] = future.result()
+                    except Exception as exc:
+                        if storage_error is None:
+                            storage_error = exc
+            if storage_error is not None:
+                raise storage_error
+
+            resolved = self._materializer.try_save_stored_package_assets(
+                list(stored_assets.values())
+            )
+            for photo_id in row_by_photo:
+                asset = stored_assets.pop(photo_id)
+                if resolved is not None:
+                    asset_ids[photo_id] = resolved[asset.id]
+                    if asset_ids[photo_id] != asset.id:
+                        self._materializer.discard_stored_source_asset(asset)
+                    continue
                 try:
-                    asset, _rollback = self._materializer.persist_uploaded_file_as_source_asset(
-                        aisle_id=row.aisle_id,
-                        uploaded=uploaded,
-                        now=now,
-                        metadata_json={
-                            "local_package_id": package.id,
-                            "capture_photo_id": photo.capture_photo_id,
-                            "capture_session_id": row.capture_session_id,
-                            "asset_variant": photo.asset_variant,
-                            "package_photo_sha256": photo.sha256,
-                            "content_sha256": photo.sha256,
-                            "upload_client_file_id_original": raw_client_file_id or None,
-                        },
-                        upload_batch_id=upload_batch_id,
-                        upload_client_file_id=upload_client_file_id,
-                        sequence_number=photo.sequence_number or row.capture_order,
-                        sequence_source="CLIENT_ASSIGNED",
-                    )
+                    self._materializer.save_stored_source_asset(asset)
                 except DuplicateUploadIdempotencyKeyError:
                     existing = self._materializer.find_by_upload_idempotency_key(
-                        aisle_id=row.aisle_id,
+                        aisle_id=asset.aisle_id,
                         upload_batch_id=upload_batch_id,
-                        upload_client_file_id=upload_client_file_id,
+                        upload_client_file_id=asset.upload_client_file_id or "",
                     )
                     if existing is None:
                         raise
                     asset = existing
-            asset_id_by_photo[photo.capture_photo_id] = asset.id
-        return asset_id_by_photo
+                asset_ids[photo_id] = asset.id
+        finally:
+            for unpersisted in stored_assets.values():
+                self._materializer.discard_stored_source_asset(unpersisted)
+        return asset_ids
 
     def _apply_productive_db(
         self,

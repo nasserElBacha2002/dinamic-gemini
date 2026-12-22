@@ -11,6 +11,7 @@ from src.application.ports.issued_product_label_repository import (
     IssuedProductLabelRepository,
 )
 from src.database.sqlserver import SqlServerClient
+from src.infrastructure.database.sql_batch import SQL_IN_CHUNK_SIZE, chunked
 from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.infrastructure.database.sql_unique_violation import is_sql_unique_violation
 
@@ -85,6 +86,20 @@ class SqlIssuedProductLabelRepository(IssuedProductLabelRepository):
         if not row:
             return None
         return self._map(row)
+
+    def get_by_label_ids(self, label_ids: list[str]) -> dict[str, IssuedProductLabel]:
+        result: dict[str, IssuedProductLabel] = {}
+        with sql_repository_cursor(self._client, connection=self._connection) as cur:
+            for ids in chunked(label_ids, SQL_IN_CHUNK_SIZE):
+                placeholders = ", ".join("?" for _ in ids)
+                cur.execute(
+                    "SELECT id, client_id, label_id, internal_code, quantity, "
+                    "format_version, checksum, payload, created_at, created_by "
+                    f"FROM issued_product_labels WHERE label_id IN ({placeholders})",
+                    tuple(ids),
+                )
+                result.update((str(row.label_id).upper(), self._map(row)) for row in cur.fetchall())
+        return result
 
     def list_by_client(
         self, client_id: str, *, limit: int = 50, offset: int = 0

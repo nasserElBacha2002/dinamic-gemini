@@ -233,6 +233,7 @@ def get_confirm_local_inventory_package_use_case(
     return ConfirmLocalInventoryPackage(
         package_repo=container.get_local_inventory_package_repo(),
         reuse_cursor_connection=container.reuse_sql_cursor_connection,
+        atomic_batch=container.atomic_import_position_batch,
         csv_import_repo=container.get_local_csv_import_repo(),
         result_writer=container.get_local_csv_result_writer(),
         materializer=materializer,
@@ -242,6 +243,7 @@ def get_confirm_local_inventory_package_use_case(
         clock=clock,
         enabled=bool(getattr(settings, "server_local_inventory_package_enabled", False)),
         position_materializer=LocalCsvPositionMaterializer(
+            atomic_batch=container.atomic_import_position_batch,
             position_repo=position_repo,
             product_record_repo=product_record_repo,
             counted_product_label_repo=container.get_counted_product_label_repo(),

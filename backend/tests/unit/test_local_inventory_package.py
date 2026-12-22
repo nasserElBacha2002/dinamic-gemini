@@ -7,7 +7,8 @@ import hashlib
 import io
 import json
 import zipfile
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -658,7 +659,7 @@ def test_preview_and_confirm_creates_source_assets(
         audit_row = next(row for row in stored_csv.rows if row.internal_code == "bad-label")
         assert audit_row.status == "PREVIEW_VALID"
         assert audit_row.productive_result_id is None
-    results = [result for result in results if result.internal_code == "SKU-1"]
+    results = tuple(result for result in results if result.internal_code == "SKU-1")
     assert len(results) == 1
     assert results[0].has_image_evidence is True
     assert results[0].source_asset_id is not None
@@ -693,7 +694,8 @@ def test_preview_and_confirm_creates_source_assets(
     assert again_dup is True
     assert again.status == "CONFIRMED"
     assert len(position_repo.list_by_aisle("aisle-1", job_id=None)) == 1
-    assert aisle_repo.get_by_id("aisle-1").status == AisleStatus.PROCESSED
+    current_aisle = aisle_repo.get_by_id("aisle-1")
+    assert current_aisle is not None and current_aisle.status == AisleStatus.PROCESSED
 
 
 def test_confirm_fits_long_mobile_client_file_id(tmp_path: Path) -> None:
@@ -1064,7 +1066,10 @@ def _build_multiproduct_zip(
     return buf.getvalue()
 
 
-def test_confirm_multiproduct_same_photo_reuses_one_source_asset(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", [None, "post-storage", "lease-lost"])
+def test_confirm_multiproduct_same_photo_reuses_one_source_asset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str | None,
+) -> None:
     """Multilabel CSV: N rows / 1 photo must not hit upload idempotency unique twice."""
     inventory_repo = MemoryInventoryRepository()
     aisle_repo = MemoryAisleRepository()
@@ -1153,6 +1158,46 @@ def test_confirm_multiproduct_same_photo_reuses_one_source_asset(tmp_path: Path)
             inventory_repo=inventory_repo,
         ),
     )
+    if fault == "post-storage":
+        def fail_save(asset):
+            assert asset.storage_key in storage.objects
+            raise RuntimeError("injected failure after storage")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asset_repo, "save", fail_save)
+            with pytest.raises(RuntimeError, match="injected failure after storage"):
+                confirm.execute(inventory_id="inventory-1", export_id="export-multi-1")
+        assert storage.objects == {}
+        assert asset_repo.list_by_aisle("aisle-1") == []
+        assert writer.list_for_inventory("inventory-1") == ()
+        pending = package_repo.get_by_id(packaged.id)
+        assert pending is not None and pending.status == "PREVIEWED"
+        assert pending.staging_dir and Path(pending.staging_dir).is_dir()
+
+    if fault == "lease-lost":
+        claim_package = package_repo.confirm_package_atomically
+
+        def take_over(**kwargs):
+            prior, duplicate = claim_package(**kwargs)
+            assert prior.csv_import is not None
+            csv_repo.save(replace(
+                prior.csv_import,
+                materialization_owner="new-owner",
+                fencing_version=prior.csv_import.fencing_version + 1,
+                materialization_lease_expires_at=NOW - timedelta(seconds=1),
+            ))
+            return prior, duplicate
+
+        with monkeypatch.context() as patch:
+            patch.setattr(package_repo, "confirm_package_atomically", take_over)
+            with pytest.raises(LocalInventoryPackageImportError) as failure:
+                confirm.execute(inventory_id="inventory-1", export_id="export-multi-1")
+        assert failure.value.code == "LOCAL_CSV_LEASE_LOST"
+        stuck = csv_repo.get_by_id(packaged.csv_import.id)
+        assert stuck is not None and stuck.materialization_owner == "new-owner"
+        assert stuck.status == "MATERIALIZING"
+        assert len(storage.objects) == 1
+
     confirmed, duplicate = confirm.execute(
         inventory_id="inventory-1",
         export_id="export-multi-1",

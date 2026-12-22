@@ -210,6 +210,65 @@ class MaterializePositionService:
         self._record_result_metric(command, result)
         return result
 
+    def execute_import_batch(
+        self,
+        commands: list[MaterializePositionCommand],
+        *,
+        before_batch: Callable[[], None] | None = None,
+    ) -> list[MaterializePositionResult]:
+        scope = getattr(self._unit_of_work, "import_batch", None)
+        if scope is not None:
+            try:
+                with scope():
+                    if before_batch is not None:
+                        before_batch()
+                    indexed = sorted(
+                        enumerate(commands),
+                        key=lambda item: (item[1].aisle_id, item[1].recognition.normalized_code),
+                    )
+                    ordered: dict[int, MaterializePositionResult] = {}
+                    for index, command in indexed:
+                        result = self.execute(command)
+                        if result.status not in {
+                            PositionMaterializationStatus.MATERIALIZED,
+                            PositionMaterializationStatus.REUSED,
+                        }:
+                            raise _ImportBatchRejectedError(result)
+                        ordered[index] = result
+                return [ordered[index] for index in range(len(commands))]
+            except _ImportBatchRejectedError as exc:
+                # A concurrent failure rolls back the entire batch. Business rejections
+                # use the original input order to preserve the committed prefix.
+                if exc.result.status == PositionMaterializationStatus.RETRYABLE_FAILURE:
+                    return [exc.result]
+
+        outcomes = []
+        for command in commands:
+            if scope is None:
+                if before_batch is not None:
+                    before_batch()
+                result = self.execute(command)
+            else:
+                try:
+                    with scope():
+                        if before_batch is not None:
+                            before_batch()
+                        result = self.execute(command)
+                        if result.status not in {
+                            PositionMaterializationStatus.MATERIALIZED,
+                            PositionMaterializationStatus.REUSED,
+                        }:
+                            raise _ImportBatchRejectedError(result)
+                except _ImportBatchRejectedError as exc:
+                    result = exc.result
+            outcomes.append(result)
+            if result.status not in {
+                PositionMaterializationStatus.MATERIALIZED,
+                PositionMaterializationStatus.REUSED,
+            }:
+                break
+        return outcomes
+
     def materialize(self, command: MaterializePositionCommand) -> MaterializePositionResult:
         return self.execute(command)
 
@@ -416,3 +475,8 @@ class MaterializePositionService:
             outcome=outcome,
             reason_code=reason,
         )
+
+
+class _ImportBatchRejectedError(Exception):
+    def __init__(self, result: MaterializePositionResult) -> None:
+        self.result = result

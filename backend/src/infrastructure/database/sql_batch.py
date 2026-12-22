@@ -48,6 +48,14 @@ def chunked(items: Sequence[T], size: int) -> Iterable[Sequence[T]]:
         yield items[i : i + size]
 
 
+def can_fast_bind_parameter_sets(params: Sequence[Sequence[object]]) -> bool:
+    """Keep large Unicode fields on ODBC's ordinary binding path."""
+    return len(params) > 1 and all(
+        not isinstance(value, str) or len(value.encode("utf-16-le")) <= 8000
+        for row in params for value in row
+    )
+
+
 def cursor_executemany(
     cur: SqlCursorLike,
     sql: str,

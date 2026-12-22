@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
+import pytest
 
 from src.application.ports.issued_product_label_repository import IssuedProductLabel
 from src.application.services.local_csv_parser import parse_local_csv
@@ -411,6 +414,7 @@ def test_detected_summary_uses_business_position_not_local_csv_uid() -> None:
     )
     mat.materialize([result], now=NOW)
     pos = position_repo.get_by_id(position_id_for_productive("pos-display"))
+    assert pos is not None
     summary = pos.detected_summary_json or {}
     assert summary.get("position_barcode") == "A04-R-02"
     assert summary.get("review_display_label") == "SKU773421"
@@ -432,3 +436,66 @@ def test_materialize_valid_claim() -> None:
     assert product.detected_quantity == ISSUED_QTY
     assert counted.get("aisle-1", LABEL_ID) is not None
 
+
+
+@pytest.mark.parametrize("fail_at", ["post-claim", "mid-batch", "lease-lost"])
+def test_batch_rolls_back_claims_and_rows_and_can_retry(fail_at, monkeypatch):
+    issued = MemoryIssuedProductLabelRepository()
+    _issue(issued)
+    positions = MemoryPositionRepository()
+    products = MemoryProductRecordRepository()
+    claims = MemoryInventoryCountedProductLabelRepository()
+    rows = [_result(id="claimed", label_id=LABEL_ID)]
+    rows.extend(_result(id=f"row-{index}", label_id=None) for index in range(31))
+    batch_sizes = []
+
+    @contextmanager
+    def transaction():
+        stores = (positions._store, products._store, claims._by_key)
+        snapshots = [dict(store) for store in stores]
+        try:
+            yield
+        except Exception:
+            for store, snapshot in zip(stores, snapshots, strict=True):
+                store.clear()
+                store.update(snapshot)
+            raise
+        else:
+            batch_sizes.append(len(positions._store) - len(snapshots[0]))
+
+    mat = LocalCsvPositionMaterializer(
+        atomic_batch=transaction,
+        position_repo=positions,
+        product_record_repo=products,
+        counted_product_label_repo=claims,
+        issued_label_resolver=IssuedProductLabelResolver(issued_repo=issued),
+        inventory_repo=_inventory_repo(),
+    )
+    saved = positions.save
+    attempts = 0
+
+    def save(position):
+        nonlocal attempts
+        attempts += 1
+        if attempts == (1 if fail_at == "post-claim" else 15):
+            assert claims.get("aisle-1", LABEL_ID) is not None
+            raise RuntimeError(fail_at)
+        saved(position)
+
+    def check():
+        if fail_at == "lease-lost" and batch_sizes:
+            raise RuntimeError(fail_at)
+
+    with monkeypatch.context() as patch:
+        if fail_at != "lease-lost":
+            patch.setattr(positions, "save", save)
+        with pytest.raises(RuntimeError, match=fail_at):
+            mat.materialize(rows, now=NOW, batch_read_positions=True, before_batch=check)
+
+    expected = 30 if fail_at == "lease-lost" else 0
+    assert len(positions._store) == len(products._store) == expected
+    assert bool(claims.get("aisle-1", LABEL_ID)) == bool(expected)
+    assert mat.materialize(rows, now=NOW, batch_read_positions=True) == 32
+    assert len(products._store) == 32
+    assert len(claims._by_key) == 1
+    assert batch_sizes[-2:] == ([0, 2] if expected else [30, 2])

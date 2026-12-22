@@ -37,6 +37,35 @@ class SqlServerClient:
             "sqlserver_cursor_scope", default=None
         )
 
+        self._atomic_connection: ContextVar[Optional[pyodbc.Connection]] = ContextVar(
+            "sqlserver_atomic_cursor_connection", default=None
+        )
+
+    @contextmanager
+    def atomic_cursor_batch(self) -> Generator[None, None, None]:
+        """Commit all scoped repository writes together on the calling thread."""
+        if self._atomic_connection.get() is not None:
+            raise RuntimeError("Nested SQL cursor batches are not supported")
+        with self.reuse_cursor_connection():
+            conn = self._cursor_scope.get()
+            assert conn is not None
+            token = self._atomic_connection.set(conn)
+            try:
+                yield
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception as rb_err:
+                    logger.warning("SQL atomic batch rollback failed: %s", rb_err)
+                raise
+            finally:
+                self._atomic_connection.reset(token)
+
+    @property
+    def atomic_connection(self):
+        return self._atomic_connection.get()
+
     @property
     def connection_string(self) -> str:
         return self._connection_string
@@ -64,6 +93,12 @@ class SqlServerClient:
     @contextmanager
     def cursor(self) -> Generator["pyodbc.Cursor", None, None]:
         """Yield a cursor. Commit on success, roll back on exception."""
+        if self.atomic_connection is not None:
+            from src.infrastructure.database.sql_transaction import sql_repository_cursor
+
+            with sql_repository_cursor(self, connection=self.atomic_connection) as cursor:
+                yield cursor
+            return
         reused = self._cursor_scope.get()
         conn = reused
         cur: Optional[pyodbc.Cursor] = None
