@@ -14,7 +14,9 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import datetime
 
 from src.application.ports.client_position_label_repository import ClientPositionLabelRepository
@@ -22,6 +24,7 @@ from src.application.ports.inventory_counted_product_label_repository import (
     InventoryCountedProductLabel,
     InventoryCountedProductLabelRepository,
 )
+from src.application.ports.issued_product_label_repository import IssuedProductLabel
 from src.application.ports.repositories import (
     InventoryRepository,
     PositionRepository,
@@ -179,12 +182,20 @@ def _detected_summary(
     return summary
 
 
+@dataclass(frozen=True)
+class _PreparedLine:
+    payload_ok: bool
+    issued: tuple[str, int] | None
+    claim: InventoryCountedProductLabel | None
+
+
 class LocalCsvPositionMaterializer:
     """Persist aisle-visible Position/ProductRecord rows from productive CSV results."""
 
     def __init__(
         self,
         *,
+        atomic_batch: Callable[[], AbstractContextManager[None]] | None = None,
         position_repo: PositionRepository,
         product_record_repo: ProductRecordRepository,
         counted_product_label_repo: InventoryCountedProductLabelRepository,
@@ -193,6 +204,7 @@ class LocalCsvPositionMaterializer:
         client_position_label_repo: ClientPositionLabelRepository | None = None,
         positioning_signing: PositioningLabelSigningService | None = None,
     ) -> None:
+        self._atomic_batch = atomic_batch
         self._position_repo = position_repo
         self._product_record_repo = product_record_repo
         self._counted_product_label_repo = counted_product_label_repo
@@ -208,6 +220,7 @@ class LocalCsvPositionMaterializer:
         now: datetime,
         inventory_client_id: str | None = None,
         batch_read_positions: bool = False,
+        before_batch: Callable[[], None] | None = None,
     ) -> int:
         """Create or refresh inventory line positions. Returns rows written.
 
@@ -215,6 +228,13 @@ class LocalCsvPositionMaterializer:
         supply ``position_code`` for later product rows and must not appear as items.
         Previously materialized marker rows are retired (status=deleted).
         """
+        if batch_read_positions and self._atomic_batch is not None:
+            return self._materialize_batches(
+                results, now=now, inventory_client_id=inventory_client_id, before_batch=before_batch
+            )
+
+        if before_batch is not None:
+            before_batch()
         existing_positions: dict[str, Position] | None = None
         if batch_read_positions:
             position_ids = list(dict.fromkeys(position_id_for_productive(row.id) for row in results))
@@ -246,13 +266,95 @@ class LocalCsvPositionMaterializer:
                 written += 1
         return written
 
+    def _materialize_batches(
+        self,
+        results: Sequence[LocalCsvProductiveResult],
+        *,
+        now: datetime,
+        inventory_client_id: str | None,
+        before_batch: Callable[[], None] | None,
+    ) -> int:
+        assert self._atomic_batch is not None
+        labels = self._issued_label_resolver.preload(
+            (row.label_id or "").strip().upper() for row in results if (row.label_id or "").strip()
+        )
+        clients = {
+            inventory_id: self._resolve_inventory_client_id(row, inventory_client_id) or ""
+            for inventory_id, row in {row.inventory_id: row for row in results}.items()
+        }
+        written = 0
+        for offset in range(0, len(results), 30):
+            batch = results[offset : offset + 30]
+            ids = [position_id_for_productive(row.id) for row in batch]
+            with self._atomic_batch():
+                if before_batch is not None:
+                    before_batch()
+                positions = {position.id: position for position in self._position_repo.get_by_ids(ids)}
+                prepared = [
+                    self._prepare_line(row, now=now, client=clients[row.inventory_id], labels=labels)
+                    if is_inventory_line_result(row) else None
+                    for row in batch
+                ]
+                claims = [item.claim for item in prepared if item is not None and item.claim is not None]
+                claim_many = getattr(self._counted_product_label_repo, "try_claim_many", None)
+                won = (
+                    set(claim_many(claims)) if claim_many is not None
+                    else {claim.id for claim in claims if self._counted_product_label_repo.try_claim(claim)}
+                )
+                for row, position_id, item in zip(batch, ids, prepared, strict=True):
+                    prior = positions.get(position_id)
+                    if item is None:
+                        self._retire_marker_row(prior, now=now)
+                    elif self._write_inventory_line(
+                        row, existing=prior, now=now, inventory_client_id=clients[row.inventory_id],
+                        prepared=item, claim_won=item.claim is not None and item.claim.id in won,
+                    ):
+                        written += 1
+        return written
+
+    def _prepare_line(
+        self,
+        row: LocalCsvProductiveResult,
+        *,
+        now: datetime,
+        client: str,
+        labels: Mapping[str, IssuedProductLabel],
+    ) -> _PreparedLine:
+        payload_ok = self._validate_position_payload(row, inventory_client_id=client)
+        label_id = (row.label_id or "").strip().upper()
+        incomplete = bool((row.internal_code or "").strip()) and _quantity_for(row) is None
+        issued = (
+            self._resolve_issued_label(row, label_id=label_id, inventory_client_id=client,
+                                       preloaded=labels)
+            if label_id and not incomplete else None
+        )
+        claim = self._new_claim(row, label_id, now) if issued is not None else None
+        return _PreparedLine(payload_ok, issued, claim)
+
+    @staticmethod
+    def _new_claim(
+        row: LocalCsvProductiveResult, label_id: str, now: datetime,
+    ) -> InventoryCountedProductLabel:
+        position_id = position_id_for_productive(row.id)
+        return InventoryCountedProductLabel(
+            id=str(uuid.uuid4()),
+            inventory_id=row.inventory_id,
+            aisle_id=row.aisle_id,
+            label_id=label_id,
+            first_product_record_id=product_id_for_productive(row.id),
+            first_source_asset_id=(row.source_asset_id or "").strip() or position_id,
+            first_job_id="",
+            first_position_id=position_id,
+            created_at=now,
+        )
+
     def _resolve_inventory_client_id(
         self,
         result: LocalCsvProductiveResult,
         inventory_client_id: str | None,
     ) -> str | None:
         explicit = (inventory_client_id or "").strip() or None
-        if explicit:
+        if inventory_client_id is not None:
             return explicit
         if self._inventory_repo is None:
             return None
@@ -434,6 +536,7 @@ class LocalCsvPositionMaterializer:
         *,
         label_id: str,
         inventory_client_id: str | None,
+        preloaded: Mapping[str, IssuedProductLabel] | None = None,
     ) -> tuple[str, int] | None:
         """Return authoritative (sku, qty) when issued registry accepts the row; else None."""
         client_id = self._resolve_inventory_client_id(result, inventory_client_id)
@@ -466,7 +569,7 @@ class LocalCsvPositionMaterializer:
             return None
         parsed = parse_product_label_payload(raw)
         resolved = self._issued_label_resolver.resolve_parsed(
-            parsed=parsed, expected_client_id=client_id
+            parsed=parsed, expected_client_id=client_id, preloaded=preloaded
         )
         if resolved.status is not ProductLabelOutcomeStatus.VALID or resolved.product is None:
             logger.warning(
@@ -505,11 +608,14 @@ class LocalCsvPositionMaterializer:
         existing: Position | None,
         now: datetime,
         inventory_client_id: str | None,
+        prepared: _PreparedLine | None = None,
+        claim_won: bool = False,
     ) -> bool:
         # Invalid positioning payloads must not hide inventory lines from package/CSV
         # imports. Skip enrichment and still materialize the counted row.
-        position_payload_ok = self._validate_position_payload(
-            result, inventory_client_id=inventory_client_id
+        position_payload_ok = (
+            prepared.payload_ok if prepared is not None
+            else self._validate_position_payload(result, inventory_client_id=inventory_client_id)
         )
         is_txt = (result.ingestion_source or "").strip() == INGESTION_SOURCE_DINAMIC_SCANNER_TXT
         if not position_payload_ok:
@@ -548,8 +654,11 @@ class LocalCsvPositionMaterializer:
             needs_review = True
 
         if label_id and save_product:
-            resolved = self._resolve_issued_label(
-                result, label_id=label_id, inventory_client_id=inventory_client_id
+            resolved = (
+                prepared.issued if prepared is not None
+                else self._resolve_issued_label(
+                    result, label_id=label_id, inventory_client_id=inventory_client_id
+                )
             )
             if resolved is None:
                 # Generic handoff path: device/CSV values remain visible even when the
@@ -579,19 +688,9 @@ class LocalCsvPositionMaterializer:
                 else:
                     label_registry_status = "ok"
                     label_authority = "issued"
-                    claimed = self._counted_product_label_repo.try_claim(
-                        InventoryCountedProductLabel(
-                            id=str(uuid.uuid4()),
-                            inventory_id=result.inventory_id,
-                            aisle_id=result.aisle_id,
-                            label_id=label_id,
-                            first_product_record_id=product_id,
-                            first_source_asset_id=(result.source_asset_id or "").strip()
-                            or position_id,
-                            first_job_id="",
-                            first_position_id=position_id,
-                            created_at=now,
-                        )
+                    claimed = (
+                        claim_won if prepared is not None else
+                        self._counted_product_label_repo.try_claim(self._new_claim(result, label_id, now))
                     )
                     if not claimed:
                         # Idempotent re-import / cross-row dedupe: never create a second ProductRecord.

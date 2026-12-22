@@ -39,6 +39,7 @@ from src.domain.local_csv_import.statuses import (
 from src.infrastructure.database.sql_batch import (
     EXECUTEMANY_IMPORT_ROW_PARAM_SET_CHUNK,
     SQL_VALUES_PAIR_CHUNK_SIZE,
+    can_fast_bind_parameter_sets,
     chunked,
     cursor_executemany,
 )
@@ -568,7 +569,7 @@ class SqlLocalCsvImportRepository:
                 fencing_version=claim.fencing_version,
                 updated_at=now,
             )
-            self._persist(cur, resumed)
+            self._persist_header(cur, resumed)
             return resumed, False
 
         conflict_keys = self.find_confirmed_secondary_keys(
@@ -620,7 +621,22 @@ class SqlLocalCsvImportRepository:
             updated_at=now,
             rows=tuple(updated_rows),
         )
-        self._persist(cur, materializing)
+        self._persist_header(cur, materializing)
+        previous_rows = {row.id: row for row in record.rows}
+        changed_rows = [
+            (row.status, row.productive_result_id, row.requires_review, row.id, record.id)
+            for row in materializing.rows
+            if row != previous_rows[row.id]
+        ]
+        for batch in chunked(changed_rows, EXECUTEMANY_IMPORT_ROW_PARAM_SET_CHUNK):
+            cursor_executemany(
+                cur,
+                "UPDATE local_csv_import_rows SET status = ?, productive_result_id = ?, "
+                "requires_review = ? WHERE id = ? AND import_id = ?",
+                batch,
+                operation="local_csv_import_rows.claim",
+                use_fast_executemany=can_fast_bind_parameter_sets(batch),
+            )
         return materializing, False
 
     def finalize_import_confirmation_on_cursor(
@@ -681,7 +697,7 @@ class SqlLocalCsvImportRepository:
             materialization_next_retry_at=None,
             updated_at=now,
         )
-        self._persist(cur, confirmed)
+        self._persist_header(cur, confirmed)
         return confirmed
 
     def finalize_import_confirmation(
@@ -826,7 +842,7 @@ class SqlLocalCsvImportRepository:
             self._persist(cur, record)
         return record
 
-    def _persist(self, cur: SqlCursorLike, record: LocalCsvImport) -> None:
+    def _persist_header(self, cur: SqlCursorLike, record: LocalCsvImport) -> None:
         values = (
             record.export_id,
             record.schema_version,
@@ -905,6 +921,8 @@ class SqlLocalCsvImportRepository:
                     record.updated_at,
                 ),
             )
+    def _persist(self, cur: SqlCursorLike, record: LocalCsvImport) -> None:
+        self._persist_header(cur, record)
         # Upsert rows in place. Never DELETE+re-INSERT after productive results exist:
         # FK_local_csv_productive_row references import_row_id.
         keep_ids = {row.id for row in record.rows}
@@ -991,7 +1009,7 @@ class SqlLocalCsvImportRepository:
                 update_sql,
                 chunk,
                 operation="local_csv_import_rows.update",
-                use_fast_executemany=False,
+                use_fast_executemany=can_fast_bind_parameter_sets(chunk),
             )
 
         cur.execute(
@@ -1008,7 +1026,7 @@ class SqlLocalCsvImportRepository:
                 insert_sql,
                 chunk,
                 operation="local_csv_import_rows.insert",
-                use_fast_executemany=False,
+                use_fast_executemany=can_fast_bind_parameter_sets(chunk),
             )
 
         if keep_ids:

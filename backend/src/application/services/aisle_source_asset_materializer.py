@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,30 @@ class AisleSourceAssetMaterializer:
         ``rollback_delete_key`` is the key passed to ``ArtifactStorage.delete_file`` on best-effort
         cleanup (matches legacy upload semantics).
         """
+        asset = self.write_source_asset_to_storage(
+            aisle_id=aisle_id, uploaded=uploaded, now=now, metadata_json=metadata_json,
+            capture_session_item_id=capture_session_item_id, upload_batch_id=upload_batch_id,
+            upload_client_file_id=upload_client_file_id,
+            ordered_capture_session_id=ordered_capture_session_id,
+            sequence_number=sequence_number, sequence_source=sequence_source,
+        )
+        self.save_stored_source_asset(asset)
+        return asset, asset.storage_key or asset.storage_path
+
+    def write_source_asset_to_storage(
+        self,
+        *,
+        aisle_id: str,
+        uploaded: UploadedFile,
+        now: datetime,
+        metadata_json: dict[str, Any] | None = None,
+        capture_session_item_id: str | None = None,
+        upload_batch_id: str | None = None,
+        upload_client_file_id: str | None = None,
+        ordered_capture_session_id: str | None = None,
+        sequence_number: int | None = None,
+        sequence_source: str | None = None,
+    ) -> SourceAsset:
         asset_type = _detect_asset_type(uploaded.content_type)
         _validate_filename_matches_type(uploaded.original_filename, asset_type)
         asset_id = str(uuid4())
@@ -143,7 +168,7 @@ class AisleSourceAssetMaterializer:
         seq_source = sequence_source
         if session_id and seq is not None and not seq_source:
             seq_source = "CLIENT_ASSIGNED"
-        asset = SourceAsset(
+        return SourceAsset(
             id=asset_id,
             aisle_id=aisle_id,
             type=asset_type,
@@ -165,19 +190,22 @@ class AisleSourceAssetMaterializer:
             sequence_number=seq,
             sequence_source=seq_source,
         )
+
+    def try_save_stored_package_assets(self, assets: Sequence[SourceAsset]) -> dict[str, str] | None:
+        return self._asset_repo.try_save_package_assets(assets)
+
+    def save_stored_source_asset(self, asset: SourceAsset) -> None:
         try:
             self._asset_repo.save(asset)
         except Exception:
-            try:
-                self._artifact_storage.delete_file(delete_key)
-            except Exception as cleanup_e:
-                logger.warning(
-                    "Aisle asset materialize rollback delete failed key=%s: %s",
-                    delete_key,
-                    cleanup_e,
-                )
+            self.discard_stored_source_asset(asset)
             raise
-        return asset, delete_key
+
+    def discard_stored_source_asset(self, asset: SourceAsset) -> None:
+        try:
+            self._artifact_storage.delete_file(asset.storage_key or asset.storage_path)
+        except Exception:
+            logger.warning("Aisle asset materialize rollback delete failed asset_id=%s", asset.id)
 
     def find_by_upload_idempotency_key(
         self,

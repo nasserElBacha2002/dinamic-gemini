@@ -62,7 +62,7 @@ class SqlServerTransaction:
         self._state = TransactionState.COMMITTED
         logger.debug("SqlServerTransaction committed")
 
-    def rollback(self) -> None:
+    def rollback(self, *, expected: bool = False) -> None:
         if self._state in (TransactionState.ROLLED_BACK, TransactionState.COMMITTED):
             return
         if self._state == TransactionState.CLOSED:
@@ -74,7 +74,7 @@ class SqlServerTransaction:
             return
         try:
             self._conn.rollback()
-            logger.warning("SqlServerTransaction rolled back")
+            logger.log(logging.DEBUG if expected else logging.WARNING, "SqlServerTransaction rolled back")
         except Exception:
             logger.exception("SqlServerTransaction rollback failed")
             raise

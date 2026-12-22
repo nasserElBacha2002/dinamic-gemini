@@ -35,7 +35,11 @@ from src.infrastructure.database.position_materialization_sql_errors import (
     SqlFailureKind,
     classify_sql_failure,
 )
-from src.infrastructure.database.sql_transaction import SqlServerTransaction, TransactionState
+from src.infrastructure.database.sql_transaction import (
+    SqlServerTransaction,
+    TransactionState,
+    sql_repository_cursor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,93 +137,23 @@ class SqlPositionMaterializationUnitOfWork:
         request_hash: str,
         now: datetime,
     ) -> MaterializePositionResult:
-        client_id = command.principal.client_id
-        if client_id is None:
-            raise _scope_error("Tenant principal required", "PRINCIPAL_CLIENT_REQUIRED")
+        if (connection := getattr(self._client, "atomic_connection", None)) is not None:
+            try:
+                with sql_repository_cursor(self._client, connection=connection) as cursor:
+                    return self._materialize_on_cursor(cursor, command, request_hash=request_hash, now=now)
+            except pyodbc.ProgrammingError:
+                raise
+            except (pyodbc.DatabaseError, pyodbc.InterfaceError) as exc:  # type: ignore[attr-defined]
+                self._raise_classified_sql_failure(exc)
 
         txn = self._client.begin_transaction()
         txn.__enter__()
         try:
-            cursor = txn.connection.cursor()
-            replay = self._read_replay(cursor, client_id, command.idempotency_key)
-            if replay is not None:
-                result = self._resolve_replay(replay, request_hash)
-                txn.commit()
-                return result
-
-            inventory = self._read_inventory(cursor, command.inventory_id)
-            if (
-                inventory is None
-                or str(inventory.client_id) != client_id
-                or inventory.deleted_at is not None
-            ):
-                raise _scope_error(
-                    "Inventory is outside the principal scope",
-                    "INVENTORY_SCOPE_MISMATCH",
-                )
-
-            aisle = self._read_aisle(cursor, command.aisle_id)
-            if aisle is None or str(aisle.inventory_id) != command.inventory_id:
-                raise _scope_error("Aisle is outside the inventory scope", "AISLE_SCOPE_MISMATCH")
-            if not bool(aisle.is_active):
-                raise _scope_error("Aisle is inactive", "AISLE_INACTIVE")
-            aisle_supplier = aisle.client_supplier_id
-            if aisle_supplier != command.recognition.client_supplier_id:
-                raise _scope_error(
-                    "Recognition supplier does not match aisle supplier",
-                    "SUPPLIER_SCOPE_MISMATCH",
-                )
-            self._validate_profile_scope(cursor, command, client_id)
-            if str(inventory.status).lower() not in _WRITABLE_INVENTORY_STATUSES:
-                raise PositionMaterializationInventoryStateError(
-                    "Inventory does not accept new positions",
-                    code="INVENTORY_NOT_WRITABLE",
-                )
-
-            self._acquire_identity_lock(cursor, command, client_id)
-
-            replay = self._read_replay(cursor, client_id, command.idempotency_key)
-            if replay is not None:
-                result = self._resolve_replay(replay, request_hash)
-                txn.commit()
-                return result
-
-            location = self._read_identity_locations(cursor, command, client_id)
-            if location is None:
-                location_id, public_identifier = self._insert_location(
-                    cursor, command, client_id, now
-                )
-                result_status = PositionMaterializationStatus.MATERIALIZED
-            else:
-                if str(location.status) != "ACTIVE":
-                    raise _conflict(
-                        "An inactive location already owns this canonical identity",
-                        "INACTIVE_POSITION_IDENTITY",
-                    )
-                self._validate_compatible(location, command)
-                location_id = str(location.id)
-                public_identifier = str(location.public_identifier)
-                result_status = PositionMaterializationStatus.REUSED
-
-            request_id = str(uuid.uuid4())
-            self._insert_request(
-                cursor,
-                request_id=request_id,
-                command=command,
-                client_id=client_id,
-                location_id=location_id,
-                request_hash=request_hash,
-                result_status=result_status,
-                now=now,
+            result = self._materialize_on_cursor(
+                txn.connection.cursor(), command, request_hash=request_hash, now=now
             )
             txn.commit()
-            return MaterializePositionResult(
-                status=result_status,
-                idempotent_replay=False,
-                location_id=location_id,
-                public_identifier=public_identifier,
-                request_id=request_id,
-            )
+            return result
         except (
             PositionMaterializationScopeError,
             PositionMaterializationConflictError,
@@ -239,6 +173,98 @@ class SqlPositionMaterializationUnitOfWork:
             raise
         finally:
             txn.close()
+
+    def import_batch(self):
+        return self._client.atomic_cursor_batch()
+
+    def _materialize_on_cursor(
+        self,
+        cursor: pyodbc.Cursor,
+        command: MaterializePositionCommand,
+        *,
+        request_hash: str,
+        now: datetime,
+    ) -> MaterializePositionResult:
+        client_id = command.principal.client_id
+        if client_id is None:
+            raise _scope_error("Tenant principal required", "PRINCIPAL_CLIENT_REQUIRED")
+
+        replay = self._read_replay(cursor, client_id, command.idempotency_key)
+        if replay is not None:
+            result = self._resolve_replay(replay, request_hash)
+            return result
+
+        inventory = self._read_inventory(cursor, command.inventory_id)
+        if (
+            inventory is None
+            or str(inventory.client_id) != client_id
+            or inventory.deleted_at is not None
+        ):
+            raise _scope_error(
+                "Inventory is outside the principal scope",
+                "INVENTORY_SCOPE_MISMATCH",
+            )
+
+        aisle = self._read_aisle(cursor, command.aisle_id)
+        if aisle is None or str(aisle.inventory_id) != command.inventory_id:
+            raise _scope_error("Aisle is outside the inventory scope", "AISLE_SCOPE_MISMATCH")
+        if not bool(aisle.is_active):
+            raise _scope_error("Aisle is inactive", "AISLE_INACTIVE")
+        aisle_supplier = aisle.client_supplier_id
+        if aisle_supplier != command.recognition.client_supplier_id:
+            raise _scope_error(
+                "Recognition supplier does not match aisle supplier",
+                "SUPPLIER_SCOPE_MISMATCH",
+            )
+        self._validate_profile_scope(cursor, command, client_id)
+        if str(inventory.status).lower() not in _WRITABLE_INVENTORY_STATUSES:
+            raise PositionMaterializationInventoryStateError(
+                "Inventory does not accept new positions",
+                code="INVENTORY_NOT_WRITABLE",
+            )
+
+        self._acquire_identity_lock(cursor, command, client_id)
+
+        replay = self._read_replay(cursor, client_id, command.idempotency_key)
+        if replay is not None:
+            result = self._resolve_replay(replay, request_hash)
+            return result
+
+        location = self._read_identity_locations(cursor, command, client_id)
+        if location is None:
+            location_id, public_identifier = self._insert_location(
+                cursor, command, client_id, now
+            )
+            result_status = PositionMaterializationStatus.MATERIALIZED
+        else:
+            if str(location.status) != "ACTIVE":
+                raise _conflict(
+                    "An inactive location already owns this canonical identity",
+                    "INACTIVE_POSITION_IDENTITY",
+                )
+            self._validate_compatible(location, command)
+            location_id = str(location.id)
+            public_identifier = str(location.public_identifier)
+            result_status = PositionMaterializationStatus.REUSED
+
+        request_id = str(uuid.uuid4())
+        self._insert_request(
+            cursor,
+            request_id=request_id,
+            command=command,
+            client_id=client_id,
+            location_id=location_id,
+            request_hash=request_hash,
+            result_status=result_status,
+            now=now,
+        )
+        return MaterializePositionResult(
+            status=result_status,
+            idempotent_replay=False,
+            location_id=location_id,
+            public_identifier=public_identifier,
+            request_id=request_id,
+        )
 
     def complete_association(
         self,

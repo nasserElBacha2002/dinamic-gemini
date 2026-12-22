@@ -19,7 +19,11 @@ from src.domain.local_csv_import.entities import (
     LocalCsvImportRow,
     LocalCsvProductiveResult,
 )
-from src.domain.local_csv_import.errors import CONFLICT_POLICIES
+from src.domain.local_csv_import.errors import (
+    CONFLICT_POLICIES,
+    LOCAL_CSV_LEASE_LOST,
+    LocalCsvImportError,
+)
 from src.domain.local_inventory_package.entities import (
     LocalInventoryPackage,
     LocalInventoryPackagePhoto,
@@ -33,6 +37,7 @@ from src.infrastructure.database.sql_inventory_write_policy import (
     default_require_inventory_writable_on_cursor,
 )
 from src.infrastructure.database.sql_transaction import sql_repository_cursor
+from src.observability.package_confirm import log_confirm_stage
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +311,7 @@ class SqlLocalInventoryPackageRepository:
         planning_record: LocalCsvImport | None = None
         planning_rows: tuple[LocalCsvImportRow, ...] = ()
 
+        plan_started = time.perf_counter()
         # short planning TX — resolve rows under lock, then rollback.
         with self._client.begin_transaction() as planning_txn:  # type: ignore[attr-defined]
             with sql_repository_cursor(
@@ -365,10 +371,14 @@ class SqlLocalInventoryPackageRepository:
                 planning_pkg = pkg
                 planning_record = record
                 planning_rows = rows_to_import
-            # planning_txn __exit__ rolls back (releases locks)
+            planning_txn.rollback(expected=True)
 
         assert planning_pkg is not None and planning_record is not None
 
+        log_confirm_stage(
+            logger, "PLAN", plan_started,
+            package_id=planning_pkg.id, import_id=planning_pkg.csv_import_id,
+        )
         # stage evidence outside SQL locks.
         stage_evidence(planning_pkg, planning_record, planning_rows)
 
@@ -387,9 +397,9 @@ class SqlLocalInventoryPackageRepository:
                 connection=apply_txn.connection,
             )
             apply_txn.commit()
-        logger.info(
-            "local_inventory_package_confirm stage=apply_tx duration_ms=%.1f",
-            (time.perf_counter() - apply_started) * 1000,
+        log_confirm_stage(
+            logger, "APPLY", apply_started,
+            package_id=confirmed.id, import_id=confirmed.csv_import_id,
         )
 
         self._log_confirm_outcome(
@@ -514,6 +524,32 @@ class SqlLocalInventoryPackageRepository:
     def _hydrate_confirmed(self, pkg: LocalInventoryPackage) -> LocalInventoryPackage:
         csv_import = self._csv_import_repo.get_by_id(pkg.csv_import_id)
         return replace(pkg, csv_import=csv_import)
+
+    def check_materialization_batch(
+        self, *, package_id: str, owner: str, fencing_version: int, repairing: bool,
+    ) -> None:
+        """Hold package, import and writable-inventory locks through a scoped batch."""
+        with sql_repository_cursor(self._client) as cur:
+            cur.execute(
+                "SELECT csv_import_id, inventory_id FROM local_inventory_packages "
+                "WITH (UPDLOCK, ROWLOCK) WHERE id = ?", (package_id,),
+            )
+            package = cur.fetchone()
+            if package is None:
+                raise LocalCsvImportError(LOCAL_CSV_LEASE_LOST, "Materialization package is missing")
+            cur.execute(
+                "SELECT status, materialization_owner, fencing_version FROM local_csv_imports "
+                "WITH (UPDLOCK, ROWLOCK) WHERE id = ?", (str(package.csv_import_id),),
+            )
+            lease = cur.fetchone()
+            may_repair = repairing and lease is not None and lease.status == "CONFIRMED"
+            if not may_repair and (
+                lease is None or lease.status != "MATERIALIZING"
+                or lease.materialization_owner != owner
+                or int(lease.fencing_version) != fencing_version
+            ):
+                raise LocalCsvImportError(LOCAL_CSV_LEASE_LOST, "Materialization lease was superseded")
+            default_require_inventory_writable_on_cursor(cur, str(package.inventory_id))
 
     def finalize_package_confirmation(
         self,

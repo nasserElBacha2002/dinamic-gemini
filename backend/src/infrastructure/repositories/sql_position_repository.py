@@ -19,6 +19,7 @@ from src.domain.positions.entities import (
     PositionReviewResolution,
     PositionStatus,
 )
+from src.infrastructure.database.sql_batch import SQL_IN_CHUNK_SIZE, chunked
 from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.infrastructure.repositories.db_row_text import normalize_db_str
 
@@ -237,20 +238,22 @@ class SqlPositionRepository(PositionRepository):
         ids = [str(pid).strip() for pid in position_ids if str(pid).strip()]
         if not ids:
             return []
-        placeholders = ",".join("?" * len(ids))
+        positions: list[Position] = []
         with sql_repository_cursor(self._client, connection=self._connection) as cur:
-            cur.execute(
-                f"""
-                SELECT id, aisle_id, status, review_resolution, confidence, needs_review, primary_evidence_id,
-                       created_at, updated_at, detected_summary_json, corrected_summary_json, corrected_position_code,
-                       job_id, creation_source, merged_into_position_id, merged_at
-                FROM positions
-                WHERE id IN ({placeholders})
-                """,  # nosec B608
-                list(ids),
-            )
-            rows = cur.fetchall()
-        return [_row_to_position(row) for row in rows]
+            for batch in chunked(list(dict.fromkeys(ids)), SQL_IN_CHUNK_SIZE):
+                placeholders = ",".join("?" * len(batch))
+                cur.execute(
+                    f"""
+                    SELECT id, aisle_id, status, review_resolution, confidence, needs_review, primary_evidence_id,
+                           created_at, updated_at, detected_summary_json, corrected_summary_json, corrected_position_code,
+                           job_id, creation_source, merged_into_position_id, merged_at
+                    FROM positions
+                    WHERE id IN ({placeholders})
+                    """,  # nosec B608
+                    list(batch),
+                )
+                positions.extend(_row_to_position(row) for row in cur.fetchall())
+        return positions
 
     def get_by_ids_for_update(self, position_ids: Sequence[str]) -> Sequence[Position]:
         ids = sorted({str(pid).strip() for pid in position_ids if str(pid).strip()})
