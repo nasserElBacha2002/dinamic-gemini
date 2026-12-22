@@ -1111,6 +1111,9 @@
     "name_updated_snackbar": "Inventory name updated.",
     "more_actions": "More actions",
     "import_package": {
+      "upload_progress_label": "ZIP upload",
+      "upload_progress": "Block {{block}} of {{count}} · {{sent}} / {{total}} MB · {{speed}} MB/s",
+      "upload_retry": "Retrying block {{block}}, attempt {{attempt}}",
       "action": "Import ZIP or TXT",
       "title": "Import local file",
       "subtitle": "Import a ZIP (mobile app) or a Dinamic Scanner TXT file.",

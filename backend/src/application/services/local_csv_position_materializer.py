@@ -207,6 +207,7 @@ class LocalCsvPositionMaterializer:
         *,
         now: datetime,
         inventory_client_id: str | None = None,
+        batch_read_positions: bool = False,
     ) -> int:
         """Create or refresh inventory line positions. Returns rows written.
 
@@ -214,13 +215,33 @@ class LocalCsvPositionMaterializer:
         supply ``position_code`` for later product rows and must not appear as items.
         Previously materialized marker rows are retired (status=deleted).
         """
+        existing_positions: dict[str, Position] | None = None
+        if batch_read_positions:
+            position_ids = list(dict.fromkeys(position_id_for_productive(row.id) for row in results))
+            if len(position_ids) == len(results):
+                existing_positions = {}
+                # Keep below SQL Server's 2100 parameter limit.
+                for offset in range(0, len(position_ids), 1000):
+                    existing_positions.update({
+                        position.id: position
+                        for position in self._position_repo.get_by_ids(
+                            position_ids[offset : offset + 1000]
+                        )
+                    })
+
         written = 0
         for result in results:
+            position_id = position_id_for_productive(result.id)
+            existing = (
+                existing_positions.get(position_id)
+                if existing_positions is not None
+                else self._position_repo.get_by_id(position_id)
+            )
             if not is_inventory_line_result(result):
-                self._retire_marker_row(result, now=now)
+                self._retire_marker_row(existing, now=now)
                 continue
-            if self._materialize_one(
-                result, now=now, inventory_client_id=inventory_client_id
+            if self._write_inventory_line(
+                result, existing=existing, now=now, inventory_client_id=inventory_client_id
             ):
                 written += 1
         return written
@@ -240,9 +261,7 @@ class LocalCsvPositionMaterializer:
             return None
         return (inventory.client_id or "").strip() or None
 
-    def _retire_marker_row(self, result: LocalCsvProductiveResult, *, now: datetime) -> None:
-        position_id = position_id_for_productive(result.id)
-        existing = self._position_repo.get_by_id(position_id)
+    def _retire_marker_row(self, existing: Position | None, *, now: datetime) -> None:
         if existing is None:
             return
         if existing.status == PositionStatus.DELETED:
@@ -472,6 +491,21 @@ class LocalCsvPositionMaterializer:
         now: datetime,
         inventory_client_id: str | None = None,
     ) -> bool:
+        return self._write_inventory_line(
+            result,
+            existing=self._position_repo.get_by_id(position_id_for_productive(result.id)),
+            now=now,
+            inventory_client_id=inventory_client_id,
+        )
+
+    def _write_inventory_line(
+        self,
+        result: LocalCsvProductiveResult,
+        *,
+        existing: Position | None,
+        now: datetime,
+        inventory_client_id: str | None,
+    ) -> bool:
         # Invalid positioning payloads must not hide inventory lines from package/CSV
         # imports. Skip enrichment and still materialize the counted row.
         position_payload_ok = self._validate_position_payload(
@@ -505,7 +539,6 @@ class LocalCsvPositionMaterializer:
         label_registry_status: str | None = None
         label_authority: str | None = None
 
-        existing = self._position_repo.get_by_id(position_id)
         created_at = existing.created_at if existing is not None else now
 
         save_product = True

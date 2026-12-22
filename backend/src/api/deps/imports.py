@@ -228,8 +228,11 @@ def get_confirm_local_inventory_package_use_case(
         client_supplier_repo=client_supplier_repo,
         create_aisle=create_aisle,
     )
+    from pathlib import Path
+
     return ConfirmLocalInventoryPackage(
         package_repo=container.get_local_inventory_package_repo(),
+        reuse_cursor_connection=container.reuse_sql_cursor_connection,
         csv_import_repo=container.get_local_csv_import_repo(),
         result_writer=container.get_local_csv_result_writer(),
         materializer=materializer,
@@ -251,6 +254,7 @@ def get_confirm_local_inventory_package_use_case(
         ),
         canonical_position_materializer=_build_import_canonical_position_materializer(container),
         materialization_lease_sec=int(settings.local_csv_import_recovery_lease_sec),
+        staging_root=Path(getattr(settings, "output_dir", "/tmp")) / "local_inventory_packages",
     )
 
 

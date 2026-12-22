@@ -1291,6 +1291,9 @@
     "name_updated_snackbar": "Nombre del inventario actualizado.",
     "more_actions": "Más acciones",
     "import_package": {
+      "upload_progress_label": "Subida del ZIP",
+      "upload_progress": "Bloque {{block}} de {{count}} · {{sent}} / {{total}} MB · {{speed}} MB/s",
+      "upload_retry": "Reintentando bloque {{block}}, intento {{attempt}}",
       "action": "Importar ZIP o TXT",
       "title": "Importar archivo local",
       "subtitle": "Importá un ZIP (app móvil) o un TXT del Dinamic Scanner.",

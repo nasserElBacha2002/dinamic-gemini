@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile
 
 from src.api.dependencies import (
@@ -37,6 +41,16 @@ from src.domain.local_inventory_package.errors import (
     PACKAGE_NOT_FOUND,
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
+)
+
+from .local_inventory_package_uploads import (
+    CHUNK_BYTES,
+    assembled_upload,
+    complete_upload,
+    init_upload,
+    open_upload,
+    read_receipt,
+    upload_error,
 )
 
 router = APIRouter()
@@ -209,6 +223,125 @@ async def preview_local_inventory_package(
         _raise_package_error(exc)
     except LocalInventoryPackageImportError as exc:
         _raise_package_error(exc)
+    raise AssertionError("unreachable")
+
+
+class InitPackageUploadRequest(BaseModel):
+    size_bytes: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
+    filename: str = Field(min_length=1, max_length=255)
+
+
+class InitPackageUploadResponse(BaseModel):
+    upload_id: str
+    chunk_bytes: int
+
+
+def _upload_configuration() -> tuple[Path, int]:
+    settings = load_settings()
+    if not getattr(settings, "server_local_inventory_package_enabled", False):
+        _raise_package_error(LocalInventoryPackageDisabledError())
+    return (
+        Path(getattr(settings, "output_dir", "/tmp")) / "local_inventory_packages" / "uploads",
+        int(getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024)),
+    )
+
+
+@router.post(
+    "/{inventory_id}/local-inventory-packages/uploads/init",
+    response_model=InitPackageUploadResponse,
+)
+def init_local_inventory_package_upload(
+    inventory_id: str,
+    body: InitPackageUploadRequest,
+    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+) -> InitPackageUploadResponse:
+    root, max_bytes = _upload_configuration()
+    if body.size_bytes > max_bytes:
+        raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+    upload_id = init_upload(
+        root,
+        inventory_id,
+        principal,
+        size=body.size_bytes,
+        sha256=body.sha256.lower(),
+        filename=body.filename,
+    )
+    return InitPackageUploadResponse(upload_id=upload_id, chunk_bytes=CHUNK_BYTES)
+
+
+@router.put("/{inventory_id}/local-inventory-packages/uploads/{upload_id}/chunk/{index}")
+async def put_local_inventory_package_chunk(
+    inventory_id: str,
+    upload_id: str,
+    index: int,
+    request: Request,
+    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+) -> dict[str, int]:
+    root, max_bytes = _upload_configuration()
+    with open_upload(root, inventory_id, principal, upload_id) as (directory, size, _):
+        if size > max_bytes:
+            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+        offset = index * CHUNK_BYTES
+        if index < 0 or offset >= size:
+            raise upload_error(422, "INVALID_INDEX", "Chunk index is out of range")
+        expected = min(CHUNK_BYTES, size - offset)
+        destination = directory / f"{index}.chunk"
+        temporary = directory / "chunk.tmp"
+        received = 0
+        digest = hashlib.sha256()
+        try:
+            with temporary.open("wb") as output:
+                async for block in request.stream():
+                    received += len(block)
+                    if received > expected:
+                        raise upload_error(413, "CHUNK_TOO_LARGE", "Chunk exceeds its expected size")
+                    output.write(block)
+                    digest.update(block)
+            if received != expected:
+                raise upload_error(422, "CHUNK_SIZE_MISMATCH", "Chunk size does not match")
+            receipt = read_receipt(directory)
+            if receipt is not None:
+                if receipt.chunk_hashes[index] != digest.hexdigest():
+                    raise upload_error(409, "CHUNK_CONFLICT", "Chunk already has different bytes")
+            elif destination.exists():
+                with destination.open("rb") as stored:
+                    if hashlib.file_digest(stored, "sha256").digest() != digest.digest():
+                        raise upload_error(409, "CHUNK_CONFLICT", "Chunk already has different bytes")
+            else:
+                temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return {"index": index, "size_bytes": received}
+
+
+@router.post(
+    "/{inventory_id}/local-inventory-packages/uploads/{upload_id}/complete",
+    response_model=LocalInventoryPackageResponse,
+)
+def complete_local_inventory_package_upload(
+    inventory_id: str,
+    upload_id: str,
+    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    use_case: PreviewLocalInventoryPackage = Depends(get_preview_local_inventory_package_use_case),
+    get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
+) -> LocalInventoryPackageResponse:
+    root, max_bytes = _upload_configuration()
+    with open_upload(root, inventory_id, principal, upload_id) as (directory, size, sha256):
+        if size > max_bytes:
+            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+        try:
+            receipt = read_receipt(directory)
+            if receipt is not None:
+                return _response(
+                    get_package.execute(inventory_id=inventory_id, package_id=receipt.package_id)
+                )
+            with assembled_upload(directory, size, sha256).open("rb") as content:
+                record = use_case.execute(inventory_id=inventory_id, content=content)
+            complete_upload(directory, package_id=record.id, size=size)
+            return _response(record)
+        except LocalInventoryPackageImportError as exc:
+            _raise_package_error(exc)
     raise AssertionError("unreachable")
 
 
