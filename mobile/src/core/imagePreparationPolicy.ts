@@ -40,6 +40,12 @@ export interface ImagePreparationPolicy {
 
 export const PREPARATION_PROFILE_VERSION = 2;
 
+export const PACKAGE_JPEG_PROFILE = {
+  maxEdge: 1920,
+  quality: 0.82,
+  targetBytes: 350_000,
+} as const;
+
 const PROFILE_CODE_SCAN = {
   profileId: 'code_scan_v1',
   maxEdgeDimension: DEFAULT_MAX_DIMENSION_PX,

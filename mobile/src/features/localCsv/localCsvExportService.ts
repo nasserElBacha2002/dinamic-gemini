@@ -37,6 +37,7 @@ import {
   hashPreparedMetaSha256,
 } from '../localCodeScan/preparedAssetHash';
 import type { LocalCodeScanStrategy } from '../localCodeScan/localCodeScanStrategy';
+import { compressExportPhotos } from '../exportPrep/compressExportPhotos';
 import { writeStoreZipAtomic } from '../exportPrep/streamingZipWriter';
 import { ZipWriteError } from '../exportPrep/boundedZipWriter';
 import { validateOnDiskStoreZip } from '../exportPrep/boundedOnDiskZipValidator';
@@ -233,7 +234,7 @@ function toPackagedMeta(photo: ResolvedExportPhoto): PackagedPhotoMeta {
     sha256: photo.sha256,
     width: photo.width,
     height: photo.height,
-    asset_variant: photo.source === 'VALIDATED_STAGING' ? 'PREPARED' : 'ORIGINAL',
+    asset_variant: photo.reencoded || photo.source === 'VALIDATED_STAGING' ? 'PREPARED' : 'ORIGINAL',
     getBytes: photo.getBytes,
     ...(photo.uri ? { sourceAbsolutePath: photo.uri } : {}),
   };
@@ -367,7 +368,8 @@ export class LocalCsvExportService {
       else external.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    const work = this.exportSessionUnlocked(sessionId, {
+    const temporaryUris = new Set<string>();
+    const work = this.exportSessionUnlocked(sessionId, temporaryUris, {
       ...options,
       signal: controller.signal,
     });
@@ -376,6 +378,9 @@ export class LocalCsvExportService {
     try {
       return await work;
     } finally {
+      for (const uri of temporaryUris) {
+        await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
+      }
       if (external) external.removeEventListener('abort', onExternalAbort);
       this.activeExports.delete(sessionId);
       release();
@@ -387,6 +392,7 @@ export class LocalCsvExportService {
 
   private async exportSessionUnlocked(
     sessionId: string,
+    temporaryUris: Set<string>,
     options?: ExportSessionOptions,
   ): Promise<ExportedLocalCsv> {
     assertZipWritePlatformSupported();
@@ -1132,7 +1138,10 @@ export class LocalCsvExportService {
       },
     });
 
-    const packagedPhotos = packagedResolved.map((photo) => {
+    const compressedPhotos = await compressExportPhotos(
+      packagedResolved, temporaryUris, options?.signal,
+    );
+    const packagedPhotos = compressedPhotos.map((photo) => {
       const meta = toPackagedMeta(photo);
       if (sourcePolicy.mode !== 'staging_required') {
         return meta;

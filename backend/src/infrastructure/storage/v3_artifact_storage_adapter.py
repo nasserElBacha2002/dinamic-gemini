@@ -7,6 +7,7 @@ operations for future S3-first flows.
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,10 +39,14 @@ class V3ArtifactStorageAdapter(ArtifactStorage, ArtifactStore):
     def put_object(self, key: str, file_obj: BinaryIO, content_type: str) -> StoredArtifact:
         full = self._resolve_safe(key)
         full.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        size = 0
         with open(full, "wb") as dest:
-            shutil.copyfileobj(file_obj, dest)
-        size = int(full.stat().st_size)
-        sha256 = self._sha256_file(full)
+            while block := file_obj.read(1024 * 1024):
+                dest.write(block)
+                digest.update(block)
+                size += len(block)
+        sha256 = digest.hexdigest()
         sidecar = full.with_suffix(full.suffix + ".sha256")
         sidecar.write_text(sha256, encoding="utf-8")
         return StoredArtifact(
@@ -52,16 +57,6 @@ class V3ArtifactStorageAdapter(ArtifactStorage, ArtifactStore):
             file_size_bytes=size,
             etag=sha256,
         )
-
-    @staticmethod
-    def _sha256_file(path: Path) -> str:
-        import hashlib
-
-        digest = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
 
     def get_object(self, key: str) -> ArtifactDownload:
         full = self._resolve_safe(key)

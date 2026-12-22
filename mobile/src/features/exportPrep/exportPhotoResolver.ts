@@ -39,6 +39,7 @@ export interface ResolvedExportPhoto {
   readonly width: number;
   readonly height: number;
   readonly clientFileId: string;
+  readonly reencoded?: boolean;
   readonly getBytes: () => Promise<Uint8Array>;
 }
 

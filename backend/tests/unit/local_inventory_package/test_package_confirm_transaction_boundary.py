@@ -159,6 +159,7 @@ def _seed_previewed(tmp_path: Path):
         clock=clock,
         enabled=True,
         position_materializer=position_materializer,
+        staging_root=tmp_path,
     )
     return pkg, confirm, package_repo, csv_repo, writer, assets, aisle_repo, inv_repo, storage
 
@@ -181,6 +182,7 @@ def test_confirm_rollback_when_productive_fails(tmp_path: Path) -> None:
     again = package_repo.get_by_export_id(inventory_id="inventory-1", export_id=pkg.export_id)
     assert again is not None
     assert again.status == "PREVIEWED"
+    assert (tmp_path / pkg.id).is_dir()
     csv = csv_repo.get_by_export_id(inventory_id="inventory-1", export_id=pkg.export_id)
     assert csv is not None
     assert csv.status == "PREVIEWED"
@@ -197,6 +199,7 @@ def test_confirm_idempotent_no_duplicate_productive(tmp_path: Path) -> None:
         confirmed_by_user_id="user-1",
     )
     assert first.status == "CONFIRMED"
+    assert not (tmp_path / pkg.id).exists()
     assert dup1 is False
     results1 = writer.list_for_inventory("inventory-1")
     assets1 = list(assets.list_by_aisle("aisle-1"))

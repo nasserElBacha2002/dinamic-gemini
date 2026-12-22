@@ -50,6 +50,7 @@ module.exports = {
     '<rootDir>/tests/supplierExportSemantics.test.ts',
     '<rootDir>/tests/localCsvExportPreflight.test.ts',
     '<rootDir>/tests/exportPrepCore.test.ts',
+    '<rootDir>/tests/exportPrepCompression.test.ts',
     '<rootDir>/tests/exportPrepFencing.memory.test.ts',
     '<rootDir>/tests/exportPrepBackfill.test.ts',
     '<rootDir>/tests/exportPrepSqlite.real.test.ts',

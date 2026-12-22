@@ -527,6 +527,14 @@ class AppContainer:
             raise RuntimeError("v3 SQL client not available after probe")
         return client
 
+    def reuse_sql_cursor_connection(self):
+        """Scope a SQL connection to sequential repository calls on the current request."""
+        from contextlib import nullcontext
+
+        if self._get_repository_backend_resolution().mode == RepositoryBackendMode.SQL:
+            return self._get_v3_sql_client().reuse_cursor_connection()
+        return nullcontext()
+
     def _get_v3_sql_client_optional(self) -> SqlServerClient | None:
         try:
             return self._get_v3_sql_client()
