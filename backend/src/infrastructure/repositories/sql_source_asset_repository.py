@@ -17,6 +17,11 @@ from src.application.ports.repositories import SourceAssetRepository
 from src.application.ports.rollup_contracts import AisleAssetRollup
 from src.database.sqlserver import SqlServerClient
 from src.domain.assets.entities import SourceAsset, SourceAssetType
+from src.infrastructure.database.sql_batch import (
+    can_fast_bind_parameter_sets,
+    chunked,
+    cursor_executemany,
+)
 from src.infrastructure.repositories.db_row_text import normalize_db_str, optional_nonempty_db_str
 from src.infrastructure.storage.sql_storage_fields import resolved_storage_key_for_row
 
@@ -249,6 +254,64 @@ class SqlSourceAssetRepository(SourceAssetRepository):
                             code="ORDERED_CAPTURE_CLIENT_IMAGE_CONFLICT",
                         ) from exc
                     raise
+
+    def try_save_package_assets(self, assets: Sequence[SourceAsset]) -> dict[str, str] | None:
+        keys = [
+            (asset.id, asset.aisle_id, asset.upload_batch_id, asset.upload_client_file_id)
+            for asset in assets
+        ]
+        if any(not (batch_id and file_id) for _, _, batch_id, file_id in keys):
+            raise ValueError("Package assets require upload idempotency keys")
+        resolved: dict[str, str] = {}
+        try:
+            with self._client.cursor() as cur:
+                for batch in chunked(keys, 70):
+                    values = ", ".join(["(?, ?, ?, ?)"] * len(batch))
+                    cur.execute(
+                        "SELECT candidate.id AS candidate_id, stored.id AS stored_id "
+                        f"FROM (VALUES {values}) AS candidate(id, aisle_id, batch_id, file_id) "
+                        "JOIN source_assets AS stored ON stored.aisle_id = candidate.aisle_id "
+                        "AND stored.upload_batch_id = candidate.batch_id "
+                        "AND stored.upload_client_file_id = candidate.file_id",
+                        tuple(value for key in batch for value in key),
+                    )
+                    resolved.update(
+                        (str(row.candidate_id), str(row.stored_id)) for row in cur.fetchall()
+                    )
+                missing = sorted(
+                    (asset for asset in assets if asset.id not in resolved),
+                    key=lambda asset: (asset.aisle_id, asset.upload_batch_id or "",
+                                       asset.upload_client_file_id or ""),
+                )
+                for insert_batch in chunked(missing, 70):
+                    params = [
+                        (
+                            asset.id, asset.aisle_id, asset.type.value, asset.original_filename,
+                            asset.storage_path, asset.storage_provider, asset.storage_bucket,
+                            asset.storage_key, asset.content_type, asset.file_size_bytes,
+                            asset.etag, asset.mime_type, _ensure_utc(asset.uploaded_at),
+                            json.dumps(asset.metadata_json, ensure_ascii=False)
+                            if asset.metadata_json else None,
+                            asset.capture_session_item_id, asset.upload_batch_id,
+                            asset.upload_client_file_id, asset.ordered_capture_session_id,
+                            asset.sequence_number, asset.sequence_source,
+                        )
+                        for asset in insert_batch
+                    ]
+                    cursor_executemany(
+                        cur,
+                        f"INSERT INTO source_assets ({_ASSET_SELECT_COLS}) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        params,
+                        operation="package_source_assets.insert",
+                        use_fast_executemany=can_fast_bind_parameter_sets(params),
+                    )
+                resolved.update((asset.id, asset.id) for asset in missing)
+        except pyodbc.IntegrityError as exc:
+            if _is_upload_idempotency_key_duplicate(exc):
+                return None
+            raise
+        return resolved
 
     def get_by_id(self, asset_id: str) -> SourceAsset | None:
         with self._client.cursor() as cur:

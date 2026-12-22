@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from src.application.dto.access_principal import AccessPrincipal
@@ -80,6 +80,8 @@ class ImportCanonicalPositionMaterializer:
         *,
         client_id: str,
         actor_id: str | None = None,
+        batch: bool = False,
+        before_batch: Callable[[], None] | None = None,
     ) -> ImportCanonicalMaterializationSummary:
         if not self._enabled:
             return ImportCanonicalMaterializationSummary(0, 0, 0, 0)
@@ -100,6 +102,50 @@ class ImportCanonicalPositionMaterializer:
         last_error_code: str | None = None
         last_detail: str | None = None
 
+        pending: list[tuple[LocalCsvProductiveResult, MaterializePositionCommand]] = []
+
+        def flush() -> bool:
+            nonlocal attempted, created_or_reused, failed, last_status, last_error_code, last_detail
+            if not pending:
+                return True
+            inputs = [command for _, command in pending]
+            outcomes = (
+                self._service.execute_import_batch(inputs, before_batch=before_batch)
+                if batch else [self._service.execute(inputs[0])]
+            )
+            for (result, command), outcome in zip(pending, outcomes, strict=False):
+                attempted += 1
+                if outcome.status in _SUCCESS_STATUSES:
+                    created_or_reused += 1
+                    continue
+                source = command.recognition.source
+                failed += 1
+                last_status = outcome.status.value
+                last_error_code = outcome.error_code
+                last_detail = outcome.detail
+                logger.warning(
+                    "import_canonical_materialization_reject status=%s error_code=%s "
+                    "import_id=%s aisle_id=%s",
+                    outcome.status.value,
+                    outcome.error_code,
+                    result.import_id,
+                    result.aisle_id,
+                )
+                record_position_materialization(
+                    component=PositionMaterializationMetricComponent.SERVICE,
+                    source=(
+                        PositionMaterializationMetricSource.TXT
+                        if source is PositionRecognitionSource.TXT
+                        else PositionMaterializationMetricSource.CSV
+                    ),
+                    mode=PositionMaterializationMetricMode.SUPPLIER,
+                    outcome=PositionMaterializationMetricOutcome.VALIDATION_REJECTED,
+                    reason_code=PositionMaterializationMetricReason.INVALID_REQUEST,
+                )
+                return False
+            pending.clear()
+            return True
+
         for result in results:
             code = (result.position_code or "").strip()
             if not code:
@@ -108,6 +154,8 @@ class ImportCanonicalPositionMaterializer:
             try:
                 normalized = normalize_position_code(code).normalized_code
             except PositionCodeNormalizationError as exc:
+                if not flush():
+                    break
                 failed += 1
                 last_status = PositionMaterializationStatus.REJECTED_VALIDATION.value
                 last_error_code = getattr(exc, "code", None) or "POSITION_CODE_INVALID"
@@ -118,7 +166,6 @@ class ImportCanonicalPositionMaterializer:
                 skipped += 1
                 continue
             seen.add(key)
-            attempted += 1
             source = _source_for(result)
             if result.aisle_id not in supplier_by_aisle:
                 supplier_by_aisle[result.aisle_id] = _aisle_client_supplier_id(
@@ -131,34 +178,11 @@ class ImportCanonicalPositionMaterializer:
                 principal=principal,
                 client_supplier_id=supplier_by_aisle[result.aisle_id],
             )
-            outcome = self._service.execute(command)
-            if outcome.status in _SUCCESS_STATUSES:
-                created_or_reused += 1
-                continue
-            failed += 1
-            last_status = outcome.status.value
-            last_error_code = outcome.error_code
-            last_detail = outcome.detail
-            logger.warning(
-                "import_canonical_materialization_reject status=%s error_code=%s "
-                "import_id=%s aisle_id=%s",
-                outcome.status.value,
-                outcome.error_code,
-                result.import_id,
-                result.aisle_id,
-            )
-            record_position_materialization(
-                component=PositionMaterializationMetricComponent.SERVICE,
-                source=(
-                    PositionMaterializationMetricSource.TXT
-                    if source is PositionRecognitionSource.TXT
-                    else PositionMaterializationMetricSource.CSV
-                ),
-                mode=PositionMaterializationMetricMode.SUPPLIER,
-                outcome=PositionMaterializationMetricOutcome.VALIDATION_REJECTED,
-                reason_code=PositionMaterializationMetricReason.INVALID_REQUEST,
-            )
-            break
+            pending.append((result, command))
+            if len(pending) == (20 if batch else 1) and not flush():
+                break
+        else:
+            flush()
 
         return ImportCanonicalMaterializationSummary(
             attempted=attempted,

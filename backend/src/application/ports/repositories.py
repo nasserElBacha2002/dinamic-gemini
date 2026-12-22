@@ -197,6 +197,10 @@ class SourceAssetRepository(ABC):
     @abstractmethod
     def save(self, asset: SourceAsset) -> None: ...
 
+    def try_save_package_assets(self, assets: Sequence[SourceAsset]) -> dict[str, str] | None:
+        """Resolve candidates in one transaction. None requests per-asset reconciliation."""
+        return None
+
     @abstractmethod
     def get_by_id(self, asset_id: str) -> SourceAsset | None: ...
 

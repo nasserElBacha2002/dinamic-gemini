@@ -66,6 +66,7 @@ from src.jobs.worker_runtime import get_embedded_worker_runtime
 from src.observability.metrics.registry import get_metrics_registry
 from src.observability.metrics_auth import metrics_access_allowed
 from src.observability.middleware import ObservabilityMiddleware
+from src.observability.package_confirm import configure_package_confirm_logging
 from src.observability.runtime_wiring import (
     configure_metrics_registry_limits,
     refresh_operational_gauges_for_scrape,
@@ -80,6 +81,8 @@ from src.observability.runtime_wiring import (
 from src.runtime.container.runtime_environment import resolve_runtime_environment
 
 logger = logging.getLogger(__name__)
+
+configure_package_confirm_logging()
 
 app = FastAPI(title="Inventory Engine API", version="2.0.0")
 

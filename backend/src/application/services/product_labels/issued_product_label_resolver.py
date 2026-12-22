@@ -5,9 +5,13 @@ Parser remains I/O-free; this service owns registry lookups and client/payload m
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from src.application.ports.issued_product_label_repository import IssuedProductLabelRepository
+from src.application.ports.issued_product_label_repository import (
+    IssuedProductLabel,
+    IssuedProductLabelRepository,
+)
 from src.domain.product_labels.format import (
     ParsedProductLabelPayload,
     ProductLabelValidationStatus,
@@ -31,6 +35,17 @@ class IssuedProductLabelResolver:
     def __init__(self, *, issued_repo: IssuedProductLabelRepository) -> None:
         self._issued = issued_repo
 
+    def preload(self, label_ids: Iterable[str]) -> dict[str, IssuedProductLabel]:
+        ids = list(dict.fromkeys(label_ids))
+        batch = getattr(self._issued, "get_by_label_ids", None)
+        if batch is not None:
+            return dict(batch(ids))
+        return {
+            label_id: label
+            for label_id in ids
+            if (label := self._issued.get_by_label_id(label_id)) is not None
+        }
+
     def resolve_parsed(
         self,
         *,
@@ -39,6 +54,7 @@ class IssuedProductLabelResolver:
         selected_detection_index: int | None = None,
         duplicate_detection_count: int = 1,
         symbology: str | None = None,
+        preloaded: Mapping[str, IssuedProductLabel] | None = None,
     ) -> IssuedProductLabelResolveResult:
         if parsed.status is ProductLabelValidationStatus.CHECKSUM_FAILED:
             return IssuedProductLabelResolveResult(
@@ -83,7 +99,7 @@ class IssuedProductLabelResolver:
                 detail="missing label_id or client_id",
             )
 
-        issued = self._issued.get_by_label_id(label_id)
+        issued = preloaded.get(label_id) if preloaded is not None else self._issued.get_by_label_id(label_id)
         if issued is None:
             return IssuedProductLabelResolveResult(
                 status=ProductLabelOutcomeStatus.UNKNOWN_LABEL,

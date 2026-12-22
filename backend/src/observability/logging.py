@@ -61,6 +61,7 @@ def log_structured(
     outcome: str | None = None,
     duration_ms: float | None = None,
     reason_code: str | None = None,
+    target_logger: logging.Logger | None = None,
     **fields: Any,
 ) -> None:
     """Emit one JSON log object (single line)."""
@@ -78,7 +79,7 @@ def log_structured(
     if reason_code is not None:
         payload["reason_code"] = _sanitize_value(reason_code)
     payload.update(_sanitize_fields({**ctx, **fields}))
-    logger.log(level, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
+    (target_logger or logger).log(level, json.dumps(payload, ensure_ascii=True, separators=(",", ":")))
 
 
 def log_event(

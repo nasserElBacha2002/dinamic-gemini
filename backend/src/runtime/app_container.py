@@ -535,6 +535,13 @@ class AppContainer:
             return self._get_v3_sql_client().reuse_cursor_connection()
         return nullcontext()
 
+    def atomic_import_position_batch(self):
+        from contextlib import nullcontext
+
+        if self._get_repository_backend_resolution().mode == RepositoryBackendMode.SQL:
+            return self._get_v3_sql_client().atomic_cursor_batch()
+        return nullcontext()
+
     def _get_v3_sql_client_optional(self) -> SqlServerClient | None:
         try:
             return self._get_v3_sql_client()

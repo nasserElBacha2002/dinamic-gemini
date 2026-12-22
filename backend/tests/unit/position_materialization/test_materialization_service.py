@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -638,3 +639,32 @@ def test_repository_refresh_observes_active_to_inactive_and_field_changes() -> N
     assert second.error_code == "INACTIVE_POSITION_IDENTITY"
     assert uow.locations["repository-location"].status == "INACTIVE"
     assert uow.locations["repository-location"].code == "UPDATED DISPLAY"
+
+def test_import_batch_locks_in_stable_order_and_returns_results_in_input_order(monkeypatch):
+    uow = _uow()
+    processed = []
+    scopes = []
+    original = uow.materialize
+
+    @contextmanager
+    def batch():
+        scopes.append("begin")
+        yield
+        scopes.append("commit")
+
+    def materialize(command, **kwargs):
+        processed.append(command.recognition.normalized_code)
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(uow, "import_batch", batch, raising=False)
+    monkeypatch.setattr(uow, "materialize", materialize)
+    commands = [
+        _command(key=code, recognition=_recognition(raw_code=code, normalized_code=code))
+        for code in ("RACK-Z/01", "RACK-A/01")
+    ]
+    results = _service(uow).execute_import_batch(commands)
+    assert [result.status for result in results] == [PositionMaterializationStatus.MATERIALIZED] * 2
+    assert scopes == ["begin", "commit"]
+    assert processed == ["RACK-A/01", "RACK-Z/01"]
+    for command, result in zip(commands, results, strict=True):
+        assert _service(uow).execute(command).location_id == result.location_id
