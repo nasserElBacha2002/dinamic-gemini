@@ -12,7 +12,9 @@ runs:
     - name: Verify container exception policy
       if: ${{ !cancelled() && steps.python.outcome == 'success' }}
       shell: bash
-      run: python -m unittest discover -s scripts/audit/tests -p test_trivy_image_gate.py
+      run: |
+        python -m unittest discover -s scripts/audit/tests -p test_trivy_image_gate.py
+        python -m unittest discover -s scripts/audit/tests -p test_pip_requirements_gate.py
 
     - name: Install Python scanners
       id: python-scanners
@@ -23,7 +25,7 @@ runs:
     - name: pip-audit (backend image requirements)
       if: ${{ !cancelled() && steps.python-scanners.outcome == 'success' }}
       shell: bash
-      run: python -m pip_audit -r backend/requirements.txt --strict
+      run: python scripts/audit/run_pip_audit_gate.py
 
     - name: Bandit (Python source, high severity)
       if: ${{ !cancelled() && steps.python-scanners.outcome == 'success' }}
