@@ -382,6 +382,35 @@ class SessionPackageUploadTests(unittest.TestCase):
         self.assertEqual(record.package_id, "pkg-1")
         self.assertIsNotNone(record.confirmed_at)
 
+    def test_reexport_reconciles_orphan_zip_without_upload_record(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        first = ensure_session_package_exported(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+            upload_store=self.upload_store,
+        )
+        record_path = self.upload_store._path_for_session(session_id)
+        if record_path.is_file():
+            record_path.unlink()
+        self.assertIsNone(self.upload_store.load(session_id))
+        second = ensure_session_package_exported(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+            upload_store=self.upload_store,
+        )
+        self.assertTrue(second.reused_existing_zip)
+        self.assertEqual(first.export_id, second.export_id)
+        self.assertEqual(first.zip_path, second.zip_path)
+        reconciled = self.upload_store.load(session_id)
+        assert reconciled is not None
+        self.assertEqual(reconciled.export_id, first.export_id)
+
     def test_reexport_reuses_zip_and_export_id(self) -> None:
         _, store, photos_root, session_id = build_finished_session(self.root)
         first = ensure_session_package_exported(

@@ -7,16 +7,20 @@ import json
 import os
 import sys
 import tempfile
+import zipfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
 from app import make_handler
+from camera import FakeCamera
 from capture import CaptureError, CaptureService
 from capture_session_store import CaptureSessionStore
+from package_upload_store import PackageUploadStore
 
 from config.capture_binding import release_capture_freeze_if_terminal
 from config.inventory_catalog import (
@@ -35,6 +39,9 @@ from config.snapshot_revision_archive import (
     SnapshotRevisionArchive,
     SnapshotRevisionArchiveConflict,
 )
+from test_session_package_export import item_reading, position_reading
+
+from src.domain.product_labels.format import build_product_label_payload
 from inventory_context import (
     InventoryContextError,
     InventoryOperationalConfig,
@@ -50,6 +57,10 @@ from inventory_context import (
     sync_inventory_context_from_backend,
 )
 from recognition import RecognitionService, SelectionError
+from scanner_test_isolation import (
+    cleanup_all_registered_scanner_stacks,
+    register_scanner_test_stack,
+)
 
 
 def _revision_a_snapshot() -> RecognitionSnapshot:
@@ -598,10 +609,15 @@ class Din737HttpIntegrationTests(unittest.TestCase):
         )
         catalog.save(doc)
         self.store = CaptureSessionStore(self.root / "sessions")
+        self.photos_root = self.root / "photos"
+        self.packages = self.root / "packages"
+        self.upload_store = PackageUploadStore(self.root / "upload-state")
         self.capture = CaptureService(
             self.recognition,
             self.root / "exports",
+            camera=FakeCamera(),
             session_store=self.store,
+            photos_root=self.photos_root,
         )
         self.session = _StoppedScannerSession()
         self.handler_class = make_handler(
@@ -611,10 +627,19 @@ class Din737HttpIntegrationTests(unittest.TestCase):
             self.capture,
             self.root / "exports",
             package_session_store=self.store,
+            package_photos_root=self.photos_root,
+            package_export_directory=self.packages,
+            package_upload_store=self.upload_store,
         )
+        register_scanner_test_stack(self.capture, self.session)
 
     def tearDown(self) -> None:
+        cleanup_all_registered_scanner_stacks()
         clear_frozen_operational_context()
+        try:
+            self.recognition.end_capture_freeze()
+        except Exception:
+            pass
         os.environ.pop("DINAMIC_EXPORT_DIRECTORY", None)
 
     def _request(
@@ -654,6 +679,43 @@ class Din737HttpIntegrationTests(unittest.TestCase):
         begin_frozen_operational_context(operational)
         self.recognition.begin_capture_freeze(inventory_id="inv-1")
         self.capture.start("A1", inventory_id="inv-1")
+
+    def test_http_capture_start_freeze_in_exported_manifest(self) -> None:
+        status, start = self._request(
+            "POST",
+            "/api/capture/start",
+            {"aisle_code": "A1", "inventory_id": "inv-1"},
+        )
+        self.assertEqual(status, 200)
+        session_id = str(start.get("capture_session_id"))
+        stored = self.store.load_session(session_id)
+        assert stored is not None
+        selection = stored.selection
+        self.assertEqual(selection.get("capture_bundle_revision"), "revision-a")
+        freeze_revision = selection.get("capture_inventory_context_revision")
+        self.assertTrue(isinstance(freeze_revision, str) and freeze_revision.strip())
+        generation = selection.get("capture_freeze_generation")
+        self.assertIsInstance(generation, int)
+        assert isinstance(generation, int)
+        self.assertGreaterEqual(generation, 1)
+
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=1
+        )
+        self.capture.record(position_reading(1))
+        self.capture.record(item_reading(2, valid))
+        self.capture.wait_for_photo_pipeline_idle()
+
+        finish_status, finish = self._request("POST", "/api/capture/finish")
+        self.assertEqual(finish_status, 200)
+        zip_name = finish.get("package_filename") or finish.get("filename")
+        assert isinstance(zip_name, str)
+        zip_path = self.packages / zip_name
+        self.assertTrue(zip_path.is_file())
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest.get("freeze_id"), freeze_revision)
+        self.assertEqual(manifest.get("freeze_generation"), generation)
 
     def test_http_finish_failure_keeps_freeze_and_process_uses_revision_a(self) -> None:
         self._begin_active_frozen_capture()

@@ -23,6 +23,10 @@ from scanner_service import (
     ScannerSession,
     SerialTransportError,
 )
+from scanner_test_isolation import (
+    cleanup_all_registered_scanner_stacks,
+    register_scanner_test_stack,
+)
 
 def _scan_lines(*payloads: bytes | str) -> list[RawScanLine]:
     now = time.time()
@@ -141,6 +145,7 @@ def build_integrated_stack(
         reading_listener=capture.record,
         listener_error_handler=capture.report_listener_error,
     )
+    register_scanner_test_stack(capture, session)
     return capture, session, raw_store, reader
 
 
@@ -153,8 +158,23 @@ class RawCaptureDin734Tests(unittest.TestCase):
             time.sleep(0.01)
         self.fail("condition not met")
 
+    def wait_for_raw_count(
+        self,
+        raw_store: RawCaptureEventStore,
+        session_id: str,
+        expected: int,
+        timeout: float = 3.0,
+    ) -> None:
+        self.wait_for(
+            lambda: raw_store.count_all_receptions(session_id) == expected,
+            timeout=timeout,
+        )
+
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        cleanup_all_registered_scanner_stacks()
 
     def test_valid_duplicate_and_rejected_reads_all_persisted(self) -> None:
         capture, session, raw_store, reader = build_integrated_stack(self.root)
@@ -189,6 +209,7 @@ class RawCaptureDin734Tests(unittest.TestCase):
         session_id = str(capture.snapshot()["capture_session_id"])
         session.start()
         reader.put(_scan_lines("SKU-3"))
+        self.wait_for_raw_count(raw_store, session_id, 1)
         self.wait_for(lambda: session.snapshot()["count"] == 1)
         self.assertEqual(raw_store.count_all_receptions(session_id), 1)
 
@@ -248,6 +269,7 @@ class RawCaptureDin734Tests(unittest.TestCase):
         session_id = str(capture.snapshot()["capture_session_id"])
         session.start()
         reader.put(_scan_lines("ONCE"))
+        self.wait_for_raw_count(raw_store, session_id, 1)
         self.wait_for(lambda: session.snapshot()["count"] == 1)
         self.assertEqual(raw_store.count_all_receptions(session_id), 1)
 
@@ -428,9 +450,11 @@ class RawCaptureDin734Tests(unittest.TestCase):
         session_id = str(capture.snapshot()["capture_session_id"])
         session.start()
         reader.put(_scan_lines("SKU-ok"))
+        self.wait_for_raw_count(raw_store, session_id, 1)
         self.wait_for(lambda: session.snapshot()["count"] == 1)
         capture.mark_export_failed("export boom")
         before = raw_store.count_all_receptions(session_id)
+        self.assertEqual(before, 1)
         reader.put(_scan_lines("SKU-late"))
         self.wait_for(lambda: session.snapshot().get("acquisition_halted"))
         self.assertEqual(raw_store.count_all_receptions(session_id), before)

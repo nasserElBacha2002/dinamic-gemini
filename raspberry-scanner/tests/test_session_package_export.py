@@ -353,6 +353,45 @@ class SessionPackageExportTests(unittest.TestCase):
                 context=self.context,
             )
         self.assertEqual(ctx.exception.code, "EXPORT_PHOTO_SHA_MISMATCH")
+
+    def test_manifest_includes_frozen_session_binding(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.selection = {
+            **session.selection,
+            "capture_bundle_revision": "revision-a",
+            "capture_inventory_context_revision": "inv-context-rev-1",
+            "capture_freeze_generation": 1,
+        }
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        with zipfile.ZipFile(result.zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest["freeze_id"], "inv-context-rev-1")
+        self.assertEqual(manifest["freeze_generation"], 1)
+
+    def test_export_failed_session_state_is_exportable(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.state = "EXPORT_FAILED"
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        self.assertTrue(result.zip_path.is_file())
+
     def test_active_session_not_exported(self) -> None:
         install_test_inventory_context(self.root)
         store = CaptureSessionStore(self.root / "sessions")

@@ -642,7 +642,7 @@ def make_handler(
 
         def _export_package_after_finish(self) -> dict[str, object]:
             snapshot = capture_service.snapshot()
-            if snapshot.get("state") != "FINISHED":
+            if snapshot.get("state") not in {"FINISHED", "EXPORT_FAILED"}:
                 return self._public_capture_snapshot()
             if not self._package_export_configured():
                 if snapshot.get("accepted_count"):
@@ -653,7 +653,13 @@ def make_handler(
                 return snapshot
             if not snapshot.get("physical_count"):
                 return self._public_capture_snapshot()
-            self._export_finished_session_package()
+            outcome = self._export_finished_session_package()
+            if not outcome.zip_path.is_file():
+                raise PackageUploadError(
+                    "PACKAGE_ZIP_MISSING",
+                    "session package export did not produce a ZIP file",
+                )
+            capture_service.mark_package_export_succeeded()
             return self._public_capture_snapshot()
 
         def _handle_capture_export(self) -> None:
@@ -668,10 +674,22 @@ def make_handler(
                 return
             try:
                 outcome = self._export_finished_session_package()
+                if not outcome.zip_path.is_file():
+                    raise PackageUploadError(
+                        "PACKAGE_ZIP_MISSING",
+                        "session package export did not produce a ZIP file",
+                    )
+                capture_service.mark_package_export_succeeded()
             except PackageUploadError as exc:
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {"error": exc.code, "message": str(exc)},
+                )
+                return
+            except CaptureError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": str(exc)},
                 )
                 return
             self._send_json(
@@ -748,7 +766,7 @@ def make_handler(
 
         def _require_finished_capture_session_id(self) -> str | None:
             snapshot = capture_service.snapshot()
-            if snapshot.get("state") != "FINISHED":
+            if snapshot.get("state") not in {"FINISHED", "EXPORT_FAILED"}:
                 self._send_json(
                     HTTPStatus.CONFLICT,
                     {"error": "capture_not_finished"},

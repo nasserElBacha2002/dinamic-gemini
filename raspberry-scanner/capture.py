@@ -574,6 +574,12 @@ class CaptureService:
             return self._snapshot_locked()
 
     def mark_export_failed(self, error: str) -> dict[str, object]:
+        """Mark capture export failure.
+
+        When TXT export already finished (state FINISHED), only the package/ZIP
+        pointer (``filename``) is cleared. ``archived_filename`` and ``finished_at``
+        remain so operators can still recover the legacy TXT artifact.
+        """
         with self._lock:
             if self._state not in {"ACTIVE", "FINISHED", "EXPORT_FAILED"}:
                 raise CaptureError("capture_not_active")
@@ -587,6 +593,36 @@ class CaptureService:
     def wait_for_photo_pipeline_idle(self, timeout: float | None = 5.0) -> None:
         """Block until queued/in-flight photo captures finish (tests and finish())."""
         self._wait_for_photo_pipeline_idle(timeout=timeout)
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Stop the photo worker thread (tests and graceful teardown)."""
+        if self._photo_queue is None or self._photo_worker is None:
+            return
+        try:
+            self.wait_for_photo_pipeline_idle(timeout=timeout)
+        except Exception:
+            pass
+        try:
+            self._photo_queue.put_nowait(None)
+        except queue.Full:
+            self._photo_queue.put(None, timeout=timeout)
+        worker = self._photo_worker
+        if worker.is_alive():
+            worker.join(timeout=timeout)
+
+    def mark_package_export_succeeded(self) -> dict[str, object]:
+        """Clear package export failure and return capture to FINISHED when recoverable."""
+        with self._lock:
+            if self._state == "FINISHED" and not self._error:
+                return self._snapshot_locked()
+            if self._state != "EXPORT_FAILED":
+                raise CaptureError("capture_export_recovery_not_available")
+            if not self._records and not self._photo_records:
+                raise CaptureError("capture_export_recovery_empty")
+            self._state = "FINISHED"
+            self._error = None
+            self._persist_session_locked()
+            return self._snapshot_locked()
 
     def photo_pipeline_telemetry(self) -> dict[str, object]:
         with self._lock:
