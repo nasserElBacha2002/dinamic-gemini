@@ -1130,6 +1130,7 @@ def build_session(
     raw_transport_handler: Callable[..., None] | None = None,
     reading_listener: Callable[[Reading], None] | None = None,
     listener_error_handler: Callable[[Exception], None] | None = None,
+    capture_telemetry_provider: Callable[[], dict[str, object]] | None = None,
 ) -> ScannerSession:
     factory: Callable[[], SerialLineReader] | None = None
 
@@ -1149,6 +1150,7 @@ def build_session(
         raw_transport_handler=raw_transport_handler,
         reading_listener=reading_listener,
         listener_error_handler=listener_error_handler,
+        capture_telemetry_provider=capture_telemetry_provider,
     )
 
 
@@ -1368,6 +1370,7 @@ def main() -> None:
         capture_service.report_serial_transport_error,
         capture_service.record,
         capture_service.report_listener_error,
+        capture_service.photo_pipeline_telemetry,
     )
 
     sync_stop_event = threading.Event()

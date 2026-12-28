@@ -11,12 +11,23 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from camera import Camera, CameraError
+from camera import Camera, CameraError, CaptureJpegResult
 from capture_session_store import (
+    PHOTO_ASSOCIATION_CAMERA_DISABLED,
+    PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE,
+    PHOTO_ASSOCIATION_CAPTURING,
+    PHOTO_ASSOCIATION_COMPLETE,
+    PHOTO_ASSOCIATION_FAILED,
+    PHOTO_ASSOCIATION_INTERRUPTED,
+    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    PHOTO_ASSOCIATION_PERSIST_FAILED,
+    PHOTO_ASSOCIATION_QUEUE_SATURATED,
     CaptureSessionState,
     CaptureSessionStore,
     PhotoCaptureRecord,
@@ -59,11 +70,50 @@ class _PhotoCaptureJob:
     export_line: str
     file_name: str
     session_id: str
-    captured_at: str
+    event_id: str | None
+    frame_received_at_utc: str
+    frame_received_at_monotonic: float | None
+    enqueued_at_monotonic: float
+
+
+@dataclass(frozen=True)
+class _PhotoReservation:
+    capture_photo_id: str | None
+    job: _PhotoCaptureJob | None
+    reserved_inflight: bool
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _photo_pipeline_config_from_environment() -> tuple[int, float, float]:
+    try:
+        max_pending = int(os.environ.get("DINAMIC_PHOTO_QUEUE_MAX_PENDING", "32"))
+        late_ms = float(os.environ.get("DINAMIC_PHOTO_LATE_ASSOCIATION_THRESHOLD_MS", "500"))
+        finish_timeout = float(
+            os.environ.get("DINAMIC_PHOTO_PIPELINE_FINISH_TIMEOUT_SEC", "120")
+        )
+    except (TypeError, ValueError) as exc:
+        raise CaptureError("photo_pipeline_configuration_invalid") from exc
+    return max(1, max_pending), max(0.0, late_ms), max(5.0, finish_timeout)
+
+
+def _ms_between(start: float, end: float) -> float:
+    return max(0.0, (end - start) * 1000.0)
+
+
+def _percentile(samples: list[float], pct: float) -> float | None:
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (len(ordered) - 1) * (pct / 100.0)
+    lower = int(rank)
+    upper = min(lower + 1, len(ordered) - 1)
+    weight = rank - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
 class CaptureService:
@@ -79,6 +129,9 @@ class CaptureService:
         raw_event_store: RawCaptureEventStore | None = None,
         photos_root: Path | None = None,
         bind_inventory_context: bool = True,
+        photo_queue_max_pending: int | None = None,
+        photo_late_association_threshold_ms: float | None = None,
+        photo_pipeline_finish_timeout_sec: float | None = None,
     ) -> None:
         self._recognition = recognition
         self._export_directory = export_directory
@@ -115,8 +168,25 @@ class CaptureService:
         self._pipeline_inflight = 0
         self._pipeline_fatal_error: str | None = None
         self._event_id_to_photo_id: dict[str, str] = {}
-        if self._camera is not None and self._session_store is not None:
-            self._photo_queue = queue.Queue()
+        env_max, env_late_ms, env_finish = _photo_pipeline_config_from_environment()
+        self._photo_queue_max_pending = photo_queue_max_pending or env_max
+        self._photo_late_threshold_ms = (
+            photo_late_association_threshold_ms
+            if photo_late_association_threshold_ms is not None
+            else env_late_ms
+        )
+        self._photo_pipeline_finish_timeout = (
+            photo_pipeline_finish_timeout_sec
+            if photo_pipeline_finish_timeout_sec is not None
+            else env_finish
+        )
+        self._photo_queue_saturation_count = 0
+        self._photo_worker_degradation: str | None = None
+        self._photo_last_total_latency_ms: float | None = None
+        self._photo_total_latency_samples: deque[float] = deque(maxlen=2000)
+        self._camera_state = "enabled" if self._camera is not None else "disabled"
+        if self._session_store is not None and self._camera is not None:
+            self._photo_queue = queue.Queue(maxsize=self._photo_queue_max_pending)
             self._photo_worker = threading.Thread(
                 target=self._photo_worker_loop,
                 name="capture-photo-worker",
@@ -171,6 +241,11 @@ class CaptureService:
             self._error = None
             self._listener_error = None
             self._event_id_to_photo_id = {}
+            self._photo_queue_saturation_count = 0
+            self._photo_worker_degradation = None
+            self._photo_last_total_latency_ms = None
+            self._photo_total_latency_samples.clear()
+            self._pipeline_inflight = 0
             if self._raw_event_store is not None:
                 self._raw_event_store.end_session()
             self._begin_raw_session_locked(selection)
@@ -251,121 +326,186 @@ class CaptureService:
     def record(self, reading: Reading) -> None:
         job_to_enqueue: _PhotoCaptureJob | None = None
         enrichment_photo_id: str | None = None
-        raw_enriched = False
         with self._lock:
             self._raise_if_pipeline_fatal()
             if self._state != "ACTIVE" or not self._accepting_records:
                 return
             self._physical_count += 1
             decision = reading.decision or {}
-            if decision.get("accepted") is not True:
-                self._rejected_count += 1
-                self._append_audit_scan_locked(reading, decision)
-                self._persist_session_locked()
-                self._enrich_raw_locked(reading, enrichment_photo_id)
-                raw_enriched = True
-                return
-            self._f2_accepted_count += 1
-            line = _export_line(reading.value, decision)
-            if line is None:
-                self._not_exportable_count += 1
-                self._append_audit_scan_locked(reading, decision)
-                self._persist_session_locked()
-                self._enrich_raw_locked(reading, enrichment_photo_id)
-                raw_enriched = True
-                return
-            semantics = build_scan_semantics(
-                reading.value,
-                decision,
-                export_line=line,
-            )
-            semantics_dict = semantics.to_dict() if semantics is not None else None
-            self._accepted_count += 1
-            self._records.append(ExportRecord(reading.sequence, line))
-            if (
-                self._camera is not None
-                and self._session_store is not None
-                and self._capture_session_id is not None
-            ):
-                captured_at = _utc_now_iso()
-                capture_photo_id = str(uuid.uuid4())
-                sequence_number = self._next_sequence_number
-                self._next_sequence_number += 1
-                file_name = _photo_file_name(capture_photo_id, sequence_number)
-                self._photo_records.append(
-                    PhotoCaptureRecord(
-                        capture_photo_id=capture_photo_id,
-                        sequence_number=sequence_number,
-                        scanner_sequence=reading.sequence,
+            semantics_dict: dict[str, Any] | None = None
+            export_line = reading.value
+            if decision.get("accepted") is True:
+                self._f2_accepted_count += 1
+                line = _export_line(reading.value, decision)
+                if line is None:
+                    self._not_exportable_count += 1
+                    semantics = build_audit_scan_semantics(reading.value, decision)
+                    semantics_dict = semantics.to_dict()
+                else:
+                    semantics = build_scan_semantics(
+                        reading.value,
+                        decision,
                         export_line=line,
-                        status="CAPTURING",
-                        captured_at=captured_at,
-                        file_name=file_name,
-                        scan_semantics=semantics_dict,
                     )
-                )
-                job_to_enqueue = _PhotoCaptureJob(
-                    capture_photo_id=capture_photo_id,
-                    sequence_number=sequence_number,
-                    scanner_sequence=reading.sequence,
-                    export_line=line,
-                    file_name=file_name,
-                    session_id=self._capture_session_id,
-                    captured_at=captured_at,
-                )
-                if reading.event_id:
-                    self._event_id_to_photo_id[reading.event_id] = capture_photo_id
-                enrichment_photo_id = capture_photo_id
-                self._enrich_raw_locked(reading, enrichment_photo_id)
-                raw_enriched = True
+                    semantics_dict = semantics.to_dict() if semantics is not None else None
+                    self._accepted_count += 1
+                    self._records.append(ExportRecord(reading.sequence, line))
+                    export_line = line
+            else:
+                self._rejected_count += 1
+                semantics = build_audit_scan_semantics(reading.value, decision)
+                semantics_dict = semantics.to_dict()
+
+            reservation = self._reserve_photo_association_locked(
+                reading,
+                export_line=export_line,
+                scan_semantics=semantics_dict,
+            )
+            enrichment_photo_id = reservation.capture_photo_id
+            job_to_enqueue = reservation.job
+            if reservation.reserved_inflight:
                 with self._pipeline_cond:
                     self._pipeline_inflight += 1
-                try:
-                    self._persist_session_locked()
-                except Exception as exc:
-                    self._photo_records.pop()
-                    self._next_sequence_number -= 1
+            try:
+                self._persist_session_locked()
+            except Exception as exc:
+                if reservation.capture_photo_id is not None:
+                    self._photo_records = [
+                        p
+                        for p in self._photo_records
+                        if p.capture_photo_id != reservation.capture_photo_id
+                    ]
+                    if reading.event_id:
+                        self._event_id_to_photo_id.pop(reading.event_id, None)
+                if reservation.reserved_inflight:
                     with self._pipeline_cond:
                         self._pipeline_inflight -= 1
                         self._pipeline_cond.notify_all()
-                    message = f"{type(exc).__name__}: {exc}"
-                    self._pipeline_fatal_error = (
-                        f"capture_metadata_persistence_failed: {message}"
-                    )
-                    self._accepting_records = False
-                    self._error = self._pipeline_fatal_error
-                    job_to_enqueue = None
-                    raise CaptureError(self._pipeline_fatal_error) from exc
-        if not raw_enriched:
-            with self._lock:
-                if self._state == "ACTIVE":
-                    self._enrich_raw_locked(reading, enrichment_photo_id)
-        if job_to_enqueue is not None:
-            assert self._photo_queue is not None
-            self._photo_queue.put(job_to_enqueue)
+                message = f"{type(exc).__name__}: {exc}"
+                self._pipeline_fatal_error = (
+                    f"capture_metadata_persistence_failed: {message}"
+                )
+                self._accepting_records = False
+                self._error = self._pipeline_fatal_error
+                job_to_enqueue = None
+                raise CaptureError(self._pipeline_fatal_error) from exc
+            self._enrich_raw_locked(reading, enrichment_photo_id)
+            if job_to_enqueue is not None:
+                self._enqueue_photo_job_locked(job_to_enqueue)
 
-    def _append_audit_scan_locked(self, reading: Reading, decision: dict[str, object]) -> None:
+    def _reserve_photo_association_locked(
+        self,
+        reading: Reading,
+        *,
+        export_line: str,
+        scan_semantics: dict[str, Any] | None,
+    ) -> _PhotoReservation:
         if self._session_store is None or self._capture_session_id is None:
-            return
-        semantics = build_audit_scan_semantics(reading.value, decision)
-        classification = str(decision.get("classification") or "REJECTED")
+            return _PhotoReservation(None, None, False)
+        received_at_monotonic = reading.received_at_monotonic
+        frame_utc = (
+            datetime.fromtimestamp(reading.received_at, tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+            if reading.received_at
+            else _utc_now_iso()
+        )
+        timing_base: dict[str, Any] = {
+            "frame_received_at_utc": frame_utc,
+            "frame_latency_comparable": received_at_monotonic is not None,
+            "timestamp_precision": "measured"
+            if received_at_monotonic is not None
+            else "estimated",
+        }
+        if received_at_monotonic is not None:
+            timing_base["frame_received_at_monotonic"] = received_at_monotonic
+        else:
+            timing_base["latency_note"] = "serial_received_at_monotonic_missing"
+        capture_photo_id = str(uuid.uuid4())
         sequence_number = self._next_sequence_number
         self._next_sequence_number += 1
+        if reading.event_id:
+            self._event_id_to_photo_id[reading.event_id] = capture_photo_id
+
+        if self._camera is None:
+            self._photo_records.append(
+                PhotoCaptureRecord(
+                    capture_photo_id=capture_photo_id,
+                    sequence_number=sequence_number,
+                    scanner_sequence=reading.sequence,
+                    export_line=export_line,
+                    status="PHOTO_FAILED",
+                    captured_at=_utc_now_iso(),
+                    file_name=None,
+                    error="camera_disabled",
+                    scan_semantics=scan_semantics,
+                    event_id=reading.event_id,
+                    association_state=PHOTO_ASSOCIATION_CAMERA_DISABLED,
+                    photo_timing=timing_base,
+                )
+            )
+            return _PhotoReservation(capture_photo_id, None, False)
+
+        file_name = _photo_file_name(capture_photo_id, sequence_number)
+        reserved_at = _utc_now_iso()
         self._photo_records.append(
             PhotoCaptureRecord(
-                capture_photo_id=str(uuid.uuid4()),
+                capture_photo_id=capture_photo_id,
                 sequence_number=sequence_number,
                 scanner_sequence=reading.sequence,
-                export_line=reading.value,
-                status="PHOTO_FAILED",
-                captured_at=_utc_now_iso(),
-                file_name=None,
-                photo_sha256=None,
-                photo_size_bytes=None,
-                error=f"scan_{classification.lower()}",
-                scan_semantics=semantics.to_dict(),
+                export_line=export_line,
+                status="CAPTURING",
+                captured_at=reserved_at,
+                file_name=file_name,
+                scan_semantics=scan_semantics,
+                event_id=reading.event_id,
+                association_state=PHOTO_ASSOCIATION_CAPTURING,
+                photo_timing={**timing_base, "reserved_at_utc": reserved_at},
             )
         )
+        job = _PhotoCaptureJob(
+            capture_photo_id=capture_photo_id,
+            sequence_number=sequence_number,
+            scanner_sequence=reading.sequence,
+            export_line=export_line,
+            file_name=file_name,
+            session_id=self._capture_session_id,
+            event_id=reading.event_id,
+            frame_received_at_utc=frame_utc,
+            frame_received_at_monotonic=received_at_monotonic,
+            enqueued_at_monotonic=time.monotonic(),
+        )
+        return _PhotoReservation(capture_photo_id, job, True)
+
+    def _enqueue_photo_job_locked(self, job: _PhotoCaptureJob) -> None:
+        """Enqueue a reserved job; ``record()`` must hold ``self._lock``."""
+        assert self._photo_queue is not None
+        try:
+            self._photo_queue.put(job, block=False)
+        except queue.Full:
+            self._photo_queue_saturation_count += 1
+            self._photo_worker_degradation = "photo_queue_saturated"
+            LOGGER.warning(
+                "photo queue saturated session=%s photo=%s depth=%s",
+                job.session_id,
+                job.capture_photo_id,
+                self._photo_queue.qsize(),
+            )
+            self._update_photo_record(
+                job.capture_photo_id,
+                status="PHOTO_FAILED",
+                photo_sha256=None,
+                photo_size_bytes=None,
+                error="photo_queue_saturated",
+                association_state=PHOTO_ASSOCIATION_QUEUE_SATURATED,
+                photo_timing_patch={
+                    "enqueued_at_monotonic": job.enqueued_at_monotonic,
+                    "queue_wait_ms": 0.0,
+                },
+            )
+            with self._pipeline_cond:
+                self._pipeline_inflight -= 1
+                self._pipeline_cond.notify_all()
 
     def report_listener_error(self, exc: Exception) -> None:
         with self._lock:
@@ -382,7 +522,7 @@ class CaptureService:
             if self._state not in {"ACTIVE", "EXPORT_FAILED"}:
                 raise CaptureError("capture_not_active")
             self._accepting_records = False
-        self._wait_for_photo_pipeline_idle()
+        self._wait_for_photo_pipeline_idle(timeout=self._photo_pipeline_finish_timeout)
         self._raise_if_pipeline_fatal()
         with self._lock:
             if self._state not in {"ACTIVE", "EXPORT_FAILED"}:
@@ -448,6 +588,10 @@ class CaptureService:
         """Block until queued/in-flight photo captures finish (tests and finish())."""
         self._wait_for_photo_pipeline_idle(timeout=timeout)
 
+    def photo_pipeline_telemetry(self) -> dict[str, object]:
+        with self._lock:
+            return self._photo_pipeline_metrics_locked()
+
     def load_finished_session(self, capture_session_id: str) -> dict[str, object] | None:
         if self._session_store is None:
             return None
@@ -462,20 +606,7 @@ class CaptureService:
 
     def _snapshot_locked(self) -> dict[str, object]:
         selection = self._selection or {}
-        photos = [
-            {
-                "capture_photo_id": record.capture_photo_id,
-                "sequence_number": record.sequence_number,
-                "scanner_sequence": record.scanner_sequence,
-                "status": record.status,
-                "captured_at": record.captured_at,
-                "file_name": record.file_name,
-                "photo_sha256": record.photo_sha256,
-                "photo_size_bytes": record.photo_size_bytes,
-                "error": record.error,
-            }
-            for record in self._photo_records
-        ]
+        photos = [_photo_record_snapshot_dict(record) for record in self._photo_records]
         return {
             "state": self._state,
             "aisle_code": self._aisle_code,
@@ -497,6 +628,7 @@ class CaptureService:
             "raw_persistence_fatal": is_raw_acquisition_fatal_error(self._error),
             "photos": photos,
             "next_sequence_number": self._next_sequence_number,
+            "photo_pipeline": self._photo_pipeline_metrics_locked(),
         }
 
     def _photo_worker_loop(self) -> None:
@@ -509,7 +641,8 @@ class CaptureService:
             try:
                 self._execute_photo_job(job)
             except Exception as exc:
-                self._fail_pipeline_fatal(exc)
+                LOGGER.exception("unexpected photo worker error: %s", exc)
+                self._mark_photo_job_interrupted(job, exc)
             finally:
                 with self._pipeline_cond:
                     self._pipeline_inflight -= 1
@@ -521,20 +654,88 @@ class CaptureService:
         photos_dir = self._session_photos_dir(job.session_id)
         photos_dir.mkdir(parents=True, exist_ok=True)
         final_path = photos_dir / job.file_name
+        work_started = time.monotonic()
+        with self._lock:
+            self._patch_photo_timing(
+                job.capture_photo_id,
+                {
+                    "enqueued_at_monotonic": job.enqueued_at_monotonic,
+                    "work_started_at_monotonic": work_started,
+                    "queue_wait_ms": _ms_between(
+                        job.enqueued_at_monotonic, work_started
+                    ),
+                },
+            )
         try:
-            jpeg = self._camera.capture_jpeg()
+            capture_result = _capture_jpeg_timed(self._camera)
+            jpeg = capture_result.jpeg
             if not jpeg:
                 raise CameraError("empty_jpeg")
             _write_jpeg_atomic(final_path, jpeg)
+            persisted_at = time.monotonic()
             digest = hashlib.sha256(jpeg).hexdigest()
+            capture_latency_ms = _ms_between(
+                capture_result.capture_started_monotonic,
+                capture_result.capture_finished_monotonic,
+            )
+            frame_latency_comparable = False
+            total_latency_ms: float | None = None
             with self._lock:
+                frame_latency_comparable = self._photo_frame_latency_comparable_locked(
+                    job.capture_photo_id
+                )
+            if frame_latency_comparable and job.frame_received_at_monotonic is not None:
+                total_latency_ms = _ms_between(
+                    job.frame_received_at_monotonic, persisted_at
+                )
+            association_state = PHOTO_ASSOCIATION_COMPLETE
+            late_error: str | None = None
+            if (
+                frame_latency_comparable
+                and total_latency_ms is not None
+                and self._photo_late_threshold_ms > 0
+                and total_latency_ms > self._photo_late_threshold_ms
+            ):
+                association_state = PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT
+                late_error = (
+                    f"late_association_ms={total_latency_ms:.2f};"
+                    f"threshold_ms={self._photo_late_threshold_ms:.2f}"
+                )
+            timing_patch: dict[str, Any] = {
+                "capture_started_at_monotonic": capture_result.capture_started_monotonic,
+                "capture_finished_at_monotonic": capture_result.capture_finished_monotonic,
+                "persisted_at_monotonic": persisted_at,
+                "capture_latency_ms": capture_latency_ms,
+                "timestamp_source": capture_result.timestamp_source,
+                "timestamp_precision": capture_result.timestamp_precision,
+            }
+            if total_latency_ms is not None:
+                timing_patch["total_latency_ms"] = total_latency_ms
+            else:
+                timing_patch["total_latency_ms_unavailable"] = True
+            with self._lock:
+                if total_latency_ms is not None:
+                    self._photo_last_total_latency_ms = total_latency_ms
+                    self._photo_total_latency_samples.append(total_latency_ms)
+                self._camera_state = "enabled"
                 self._update_photo_record(
                     job.capture_photo_id,
                     status="COMPLETE",
                     photo_sha256=digest,
                     photo_size_bytes=len(jpeg),
-                    error=None,
+                    error=late_error,
+                    association_state=association_state,
+                    photo_timing_patch=timing_patch,
+                    persist=False,
                 )
+            try:
+                with self._lock:
+                    self._persist_session_locked()
+            except OSError as exc:
+                with self._lock:
+                    self._record_capture_persist_failure_locked(
+                        job, digest, len(jpeg), final_path, exc
+                    )
         except _CAMERA_OPERATION_ERRORS as exc:
             LOGGER.warning(
                 "photo capture failed session=%s photo=%s error=%s",
@@ -543,27 +744,126 @@ class CaptureService:
                 exc,
             )
             _safe_unlink(final_path)
+            failed_at = time.monotonic()
             with self._lock:
+                association = (
+                    PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE
+                    if isinstance(exc, CameraError) and exc.code == "camera_not_found"
+                    else PHOTO_ASSOCIATION_FAILED
+                )
+                if association == PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE:
+                    self._camera_state = "unavailable"
+                fail_timing: dict[str, Any] = {
+                    "capture_finished_at_monotonic": failed_at,
+                }
+                if (
+                    self._photo_frame_latency_comparable_locked(job.capture_photo_id)
+                    and job.frame_received_at_monotonic is not None
+                ):
+                    fail_timing["total_latency_ms"] = _ms_between(
+                        job.frame_received_at_monotonic, failed_at
+                    )
+                else:
+                    fail_timing["total_latency_ms_unavailable"] = True
                 self._update_photo_record(
                     job.capture_photo_id,
                     status="PHOTO_FAILED",
                     photo_sha256=None,
                     photo_size_bytes=None,
                     error=f"{type(exc).__name__}: {exc}",
+                    association_state=association,
+                    photo_timing_patch=fail_timing,
                 )
+
+    def _photo_frame_latency_comparable_locked(self, capture_photo_id: str) -> bool:
+        for record in self._photo_records:
+            if record.capture_photo_id == capture_photo_id:
+                timing = record.photo_timing or {}
+                return bool(timing.get("frame_latency_comparable", False))
+        return False
+
+    def _record_capture_persist_failure_locked(
+        self,
+        job: _PhotoCaptureJob,
+        digest: str,
+        size_bytes: int,
+        final_path: Path,
+        exc: OSError,
+    ) -> None:
+        message = (
+            f"metadata_persist_failed: {type(exc).__name__}: {exc};"
+            f"path={final_path};sha256={digest}"
+        )
+        self._update_photo_record(
+            job.capture_photo_id,
+            status="PHOTO_FAILED",
+            photo_sha256=digest,
+            photo_size_bytes=size_bytes,
+            error=message,
+            association_state=PHOTO_ASSOCIATION_PERSIST_FAILED,
+            persist=False,
+        )
+        try:
+            self._persist_session_locked()
+        except OSError as persist_exc:
+            LOGGER.exception(
+                "photo metadata persist failure could not be saved session=%s photo=%s",
+                job.session_id,
+                job.capture_photo_id,
+            )
+            durable_record: PhotoCaptureRecord | None = None
+            for record in self._photo_records:
+                if record.capture_photo_id == job.capture_photo_id:
+                    durable_record = record
+                    break
+            if durable_record is not None and self._session_store is not None:
+                try:
+                    self._session_store.save_photo_record_override(
+                        job.session_id, durable_record
+                    )
+                except OSError:
+                    LOGGER.exception(
+                        "photo metadata override could not be saved session=%s photo=%s",
+                        job.session_id,
+                        job.capture_photo_id,
+                    )
+                    self._photo_worker_degradation = (
+                        f"metadata_persist_failed_unrecoverable:"
+                        f"{type(persist_exc).__name__}"
+                    )
+                else:
+                    self._photo_worker_degradation = "metadata_persist_failed_with_override"
+
+    def _mark_photo_job_interrupted(
+        self, job: _PhotoCaptureJob, exc: BaseException
+    ) -> None:
+        with self._lock:
+            for record in self._photo_records:
+                if record.capture_photo_id != job.capture_photo_id:
+                    continue
+                if record.photo_sha256:
+                    return
+                if record.association_state in {
+                    PHOTO_ASSOCIATION_PERSIST_FAILED,
+                    PHOTO_ASSOCIATION_COMPLETE,
+                    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+                }:
+                    return
+                break
+            self._photo_worker_degradation = f"worker_error:{type(exc).__name__}"
+            self._update_photo_record(
+                job.capture_photo_id,
+                status="PHOTO_FAILED",
+                photo_sha256=None,
+                photo_size_bytes=None,
+                error=f"{type(exc).__name__}: {exc}",
+                association_state=PHOTO_ASSOCIATION_INTERRUPTED,
+                photo_timing_patch={"worker_failed_at_monotonic": time.monotonic()},
+            )
 
     def _raise_if_pipeline_fatal(self) -> None:
         if self._pipeline_fatal_error:
             raise CaptureError(f"capture_pipeline_fatal: {self._pipeline_fatal_error}")
-
-    def _fail_pipeline_fatal(self, exc: BaseException) -> None:
-        message = f"{type(exc).__name__}: {exc}"
-        LOGGER.exception("capture photo worker failed: %s", message)
-        with self._lock:
-            self._accepting_records = False
-            self._pipeline_fatal_error = message
-        with self._pipeline_cond:
-            self._pipeline_cond.notify_all()
 
     def _wait_for_photo_pipeline_idle(self, timeout: float | None = None) -> None:
         if self._photo_queue is None:
@@ -585,6 +885,36 @@ class CaptureService:
                     raise CaptureError("capture_photo_pipeline_timeout")
                 self._pipeline_cond.wait(timeout=remaining)
 
+    def _patch_photo_timing(
+        self, capture_photo_id: str, patch: dict[str, Any]
+    ) -> None:
+        updated: list[PhotoCaptureRecord] = []
+        for record in self._photo_records:
+            if record.capture_photo_id != capture_photo_id:
+                updated.append(record)
+                continue
+            timing = dict(record.photo_timing or {})
+            timing.update(patch)
+            updated.append(
+                PhotoCaptureRecord(
+                    capture_photo_id=record.capture_photo_id,
+                    sequence_number=record.sequence_number,
+                    scanner_sequence=record.scanner_sequence,
+                    export_line=record.export_line,
+                    status=record.status,
+                    captured_at=record.captured_at,
+                    file_name=record.file_name,
+                    photo_sha256=record.photo_sha256,
+                    photo_size_bytes=record.photo_size_bytes,
+                    error=record.error,
+                    scan_semantics=record.scan_semantics,
+                    event_id=record.event_id,
+                    association_state=record.association_state,
+                    photo_timing=timing,
+                )
+            )
+        self._photo_records = updated
+
     def _update_photo_record(
         self,
         capture_photo_id: str,
@@ -593,29 +923,75 @@ class CaptureService:
         photo_sha256: str | None,
         photo_size_bytes: int | None,
         error: str | None,
+        association_state: str | None = None,
+        photo_timing_patch: dict[str, Any] | None = None,
+        persist: bool = True,
     ) -> None:
         updated: list[PhotoCaptureRecord] = []
         for record in self._photo_records:
             if record.capture_photo_id != capture_photo_id:
                 updated.append(record)
                 continue
+            timing = dict(record.photo_timing or {})
+            if photo_timing_patch:
+                timing.update(photo_timing_patch)
+            association = association_state or record.association_state
+            if status == "COMPLETE" and association == PHOTO_ASSOCIATION_CAPTURING:
+                association = PHOTO_ASSOCIATION_COMPLETE
             updated.append(
                 PhotoCaptureRecord(
                     capture_photo_id=record.capture_photo_id,
                     sequence_number=record.sequence_number,
                     scanner_sequence=record.scanner_sequence,
                     export_line=record.export_line,
-                    status=status,
+                    status=status,  # type: ignore[arg-type]
                     captured_at=record.captured_at,
                     file_name=record.file_name,
                     photo_sha256=photo_sha256,
                     photo_size_bytes=photo_size_bytes,
                     error=error,
                     scan_semantics=record.scan_semantics,
+                    event_id=record.event_id,
+                    association_state=association,
+                    photo_timing=timing or None,
                 )
             )
         self._photo_records = updated
-        self._persist_session_locked()
+        if persist:
+            self._persist_session_locked()
+
+    def _photo_pipeline_metrics_locked(self) -> dict[str, object]:
+        completed = sum(1 for p in self._photo_records if p.status == "COMPLETE")
+        failed = sum(1 for p in self._photo_records if p.status == "PHOTO_FAILED")
+        pending = sum(1 for p in self._photo_records if p.status == "CAPTURING")
+        late = sum(
+            1
+            for p in self._photo_records
+            if p.association_state == PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT
+        )
+        queue_depth = self._photo_queue.qsize() if self._photo_queue is not None else 0
+        samples = list(self._photo_total_latency_samples)
+        return {
+            "physical_events": self._physical_count,
+            "photos_completed": completed,
+            "photos_failed": failed,
+            "photos_pending": pending,
+            "photos_late_association": late,
+            "pipeline_inflight": self._pipeline_inflight,
+            "queue_depth": queue_depth,
+            "queue_max_pending": self._photo_queue_max_pending,
+            "queue_saturation_count": self._photo_queue_saturation_count,
+            "camera_state": self._camera_state,
+            "last_total_latency_ms": self._photo_last_total_latency_ms,
+            "latency_ms": {
+                "sample_count": len(samples),
+                "p50": _percentile(samples, 50),
+                "p95": _percentile(samples, 95),
+                "p99": _percentile(samples, 99),
+            },
+            "degradation": self._photo_worker_degradation,
+            "late_association_threshold_ms": self._photo_late_threshold_ms,
+        }
 
     def _session_photos_dir(self, session_id: str) -> Path:
         return self._photos_root / session_id
@@ -676,6 +1052,9 @@ class CaptureService:
                             photo_size_bytes=None,
                             error="crash_recovery_incomplete_capture",
                             scan_semantics=photo.scan_semantics,
+                            event_id=photo.event_id,
+                            association_state=PHOTO_ASSOCIATION_INTERRUPTED,
+                            photo_timing=photo.photo_timing,
                         )
                     )
                     continue
@@ -695,6 +1074,9 @@ class CaptureService:
                                 photo_size_bytes=None,
                                 error="missing_photo_file_after_restart",
                                 scan_semantics=photo.scan_semantics,
+                                event_id=photo.event_id,
+                                association_state=PHOTO_ASSOCIATION_FAILED,
+                                photo_timing=photo.photo_timing,
                             )
                         )
                         continue
@@ -825,21 +1207,43 @@ class CaptureService:
         self._photo_records = list(stored.photos)
 
 
+def _capture_jpeg_timed(camera: Camera) -> CaptureJpegResult:
+    timed = getattr(camera, "capture_jpeg_timed", None)
+    if callable(timed):
+        return timed()
+    started = time.monotonic()
+    jpeg = camera.capture_jpeg()
+    finished = time.monotonic()
+    return CaptureJpegResult(
+        jpeg=jpeg,
+        capture_started_monotonic=started,
+        capture_finished_monotonic=finished,
+        timestamp_source="process_interval",
+        timestamp_precision="measured",
+    )
+
+
+def _photo_record_snapshot_dict(record: PhotoCaptureRecord) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "capture_photo_id": record.capture_photo_id,
+        "sequence_number": record.sequence_number,
+        "scanner_sequence": record.scanner_sequence,
+        "status": record.status,
+        "captured_at": record.captured_at,
+        "file_name": record.file_name,
+        "photo_sha256": record.photo_sha256,
+        "photo_size_bytes": record.photo_size_bytes,
+        "error": record.error,
+        "event_id": record.event_id,
+        "association_state": record.association_state,
+    }
+    if record.photo_timing is not None:
+        payload["photo_timing"] = record.photo_timing
+    return payload
+
+
 def _snapshot_from_state(stored: CaptureSessionState) -> dict[str, object]:
-    photos = [
-        {
-            "capture_photo_id": record.capture_photo_id,
-            "sequence_number": record.sequence_number,
-            "scanner_sequence": record.scanner_sequence,
-            "status": record.status,
-            "captured_at": record.captured_at,
-            "file_name": record.file_name,
-            "photo_sha256": record.photo_sha256,
-            "photo_size_bytes": record.photo_size_bytes,
-            "error": record.error,
-        }
-        for record in stored.photos
-    ]
+    photos = [_photo_record_snapshot_dict(record) for record in stored.photos]
     selection = stored.selection or {}
     return {
         "state": stored.state,

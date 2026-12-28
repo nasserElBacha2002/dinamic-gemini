@@ -13,6 +13,17 @@ from durable_io import fsync_directory
 
 PhotoStatus = Literal["CAPTURING", "COMPLETE", "PHOTO_FAILED"]
 
+PHOTO_ASSOCIATION_PENDING = "PENDING"
+PHOTO_ASSOCIATION_CAPTURING = "CAPTURING"
+PHOTO_ASSOCIATION_COMPLETE = "COMPLETE"
+PHOTO_ASSOCIATION_FAILED = "FAILED"
+PHOTO_ASSOCIATION_CAMERA_DISABLED = "CAMERA_DISABLED"
+PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE = "CAMERA_UNAVAILABLE"
+PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT = "LATE_POTENTIALLY_INCORRECT"
+PHOTO_ASSOCIATION_QUEUE_SATURATED = "QUEUE_SATURATED"
+PHOTO_ASSOCIATION_INTERRUPTED = "INTERRUPTED_UNKNOWN"
+PHOTO_ASSOCIATION_PERSIST_FAILED = "PERSIST_FAILED"
+
 _ACTIVE_FILE = "_active.json"
 
 
@@ -29,6 +40,9 @@ class PhotoCaptureRecord:
     photo_size_bytes: int | None = None
     error: str | None = None
     scan_semantics: dict[str, Any] | None = None
+    event_id: str | None = None
+    association_state: str = PHOTO_ASSOCIATION_PENDING
+    photo_timing: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -42,20 +56,28 @@ class PhotoCaptureRecord:
             "photo_sha256": self.photo_sha256,
             "photo_size_bytes": self.photo_size_bytes,
             "error": self.error,
+            "event_id": self.event_id,
+            "association_state": self.association_state,
         }
         if self.scan_semantics is not None:
             payload["scan_semantics"] = self.scan_semantics
+        if self.photo_timing is not None:
+            payload["photo_timing"] = self.photo_timing
         return payload
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PhotoCaptureRecord:
         semantics = raw.get("scan_semantics")
+        timing = raw.get("photo_timing")
+        status = str(raw["status"])
+        if status not in {"CAPTURING", "COMPLETE", "PHOTO_FAILED"}:
+            status = "PHOTO_FAILED"
         return cls(
             capture_photo_id=str(raw["capture_photo_id"]),
             sequence_number=int(raw["sequence_number"]),
             scanner_sequence=int(raw["scanner_sequence"]),
             export_line=str(raw["export_line"]),
-            status=str(raw["status"]),
+            status=status,  # type: ignore[assignment]
             captured_at=str(raw.get("captured_at") or ""),
             file_name=raw.get("file_name"),
             photo_sha256=raw.get("photo_sha256"),
@@ -66,6 +88,11 @@ class PhotoCaptureRecord:
             ),
             error=raw.get("error"),
             scan_semantics=dict(semantics) if isinstance(semantics, dict) else None,
+            event_id=str(raw["event_id"]).strip() if raw.get("event_id") else None,
+            association_state=str(
+                raw.get("association_state") or PHOTO_ASSOCIATION_PENDING
+            ),
+            photo_timing=dict(timing) if isinstance(timing, dict) else None,
         )
 
 
@@ -168,6 +195,60 @@ class CaptureSessionStore:
     def _active_path(self) -> Path:
         return self._root / _ACTIVE_FILE
 
+    def _photo_override_path(self, capture_session_id: str, capture_photo_id: str) -> Path:
+        return (
+            self._root
+            / capture_session_id
+            / "photo-overrides"
+            / f"{capture_photo_id}.json"
+        )
+
+    def save_photo_record_override(
+        self, capture_session_id: str, photo: PhotoCaptureRecord
+    ) -> None:
+        """Durable terminal photo row when full session ``save`` is unavailable."""
+        path = self._photo_override_path(capture_session_id, photo.capture_photo_id)
+        self._write_json(path, photo.to_dict())
+
+    def _apply_photo_overrides(self, state: CaptureSessionState) -> CaptureSessionState:
+        overrides_dir = self._root / state.capture_session_id / "photo-overrides"
+        if not overrides_dir.is_dir():
+            return state
+        override_paths = sorted(overrides_dir.glob("*.json"))
+        if not override_paths:
+            return state
+        by_id = {p.capture_photo_id: p for p in state.photos}
+        for path in override_paths:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            photo = PhotoCaptureRecord.from_dict(raw)
+            by_id[photo.capture_photo_id] = photo
+        merged = sorted(by_id.values(), key=lambda p: p.sequence_number)
+        return CaptureSessionState(
+            capture_session_id=state.capture_session_id,
+            aisle_code=state.aisle_code,
+            state=state.state,
+            selection=state.selection,
+            started_at=state.started_at,
+            inventory_id=state.inventory_id,
+            aisle_id=state.aisle_id,
+            finished_at=state.finished_at,
+            next_sequence_number=state.next_sequence_number,
+            export_records=list(state.export_records),
+            photos=merged,
+            physical_count=state.physical_count,
+            f2_accepted_count=state.f2_accepted_count,
+            rejected_count=state.rejected_count,
+            not_exportable_count=state.not_exportable_count,
+            accepted_count=state.accepted_count,
+            filename=state.filename,
+            archived_filename=state.archived_filename,
+        )
+
     def load_session(self, capture_session_id: str) -> CaptureSessionState | None:
         path = self._session_path(capture_session_id)
         try:
@@ -177,7 +258,8 @@ class CaptureSessionStore:
         data = json.loads(raw)
         if not isinstance(data, dict):
             return None
-        return CaptureSessionState.from_dict(data)
+        state = CaptureSessionState.from_dict(data)
+        return self._apply_photo_overrides(state)
 
     def load_active(self) -> CaptureSessionState | None:
         try:
