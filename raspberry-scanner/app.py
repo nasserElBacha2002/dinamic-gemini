@@ -30,11 +30,16 @@ from config.inventory_catalog import (
     InventoryCatalogError,
     InventoryCatalogRepository,
     default_catalog_path,
+    merge_inventory_list_items,
 )
+from config.coordination import CONFIG_CATALOG_LOCK
 from config.offline_package import OfflinePackageError, OfflinePackageImporter
 from inventory_context import (
     InventoryContextError,
+    begin_frozen_operational_context,
+    clear_frozen_operational_context,
     inventory_context_status,
+    operational_config_for_capture_start,
     peek_inventory_operational_config,
     sync_or_load_inventory_context,
 )
@@ -136,7 +141,11 @@ def make_handler(
             if path == "/api/state":
                 state = session.snapshot()
                 state["config"] = config_service.status()
-                state["recognition"] = recognition_service.selection()
+                recognition_payload = recognition_service.selection()
+                recognition_payload["capture_binding"] = (
+                    recognition_service.capture_binding_status()
+                )
+                state["recognition"] = recognition_payload
                 state["capture"] = self._public_capture_snapshot()
                 state["inventory_context"] = inventory_context_status()
                 self._send_json(
@@ -354,9 +363,10 @@ def make_handler(
                             default_catalog_path,
                         )
 
-                        entry = InventoryCatalogRepository(
-                            default_catalog_path()
-                        ).register_local_inventory(client_id=client_id, name=name)
+                        with CONFIG_CATALOG_LOCK:
+                            entry = InventoryCatalogRepository(
+                                default_catalog_path()
+                            ).register_local_inventory(client_id=client_id, name=name)
                 except InventoryCatalogError as exc:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST,
@@ -418,6 +428,7 @@ def make_handler(
                 return
 
             if path == "/api/capture/start":
+                frozen_started = False
                 try:
                     payload = self._read_json_body()
                     with selection_operation_lock:
@@ -426,6 +437,28 @@ def make_handler(
                             raise CaptureError("scanner_not_configured")
                         if session_before["scanning"]:
                             raise CaptureError("scanner_already_active")
+                        selection = recognition_service.selection()
+                        client_id = str(selection.get("client_id") or "").strip() or None
+                        requested_inventory = payload.get("inventory_id")
+                        inventory_arg = (
+                            requested_inventory.strip()
+                            if isinstance(requested_inventory, str)
+                            else None
+                        )
+                        try:
+                            operational = operational_config_for_capture_start(
+                                inventory_id=inventory_arg,
+                                client_id=client_id,
+                            )
+                            begin_frozen_operational_context(operational)
+                            recognition_service.begin_capture_freeze(
+                                inventory_id=operational.inventory_id,
+                            )
+                            frozen_started = True
+                        except SelectionError as exc:
+                            raise CaptureError(str(exc)) from exc
+                        except InventoryContextError as exc:
+                            raise CaptureError(exc.code) from exc
                         capture = capture_service.start(
                             payload.get("aisle_code"),
                             inventory_id=payload.get("inventory_id"),
@@ -433,9 +466,15 @@ def make_handler(
                         scanner_state = session.start()
                         if not scanner_state["scanning"]:
                             capture_service.abort_start("scanner_not_started")
+                            recognition_service.end_capture_freeze()
+                            clear_frozen_operational_context()
+                            frozen_started = False
                             LOGGER.error("scanner start failed during capture start")
                             raise CaptureError("scanner_not_started")
                 except CaptureError as exc:
+                    if frozen_started:
+                        recognition_service.end_capture_freeze()
+                        clear_frozen_operational_context()
                     body: dict[str, object] = {"error": str(exc)}
                     cause = exc.__cause__
                     if isinstance(cause, InventoryContextError):
@@ -487,6 +526,9 @@ def make_handler(
                         },
                     )
                     return
+                finally:
+                    recognition_service.end_capture_freeze()
+                    clear_frozen_operational_context()
                 self._send_json(HTTPStatus.OK, capture)
                 return
 
@@ -850,19 +892,24 @@ def make_handler(
                     entries = InventoryContextBackendClient(
                         base_url, device_token
                     ).list_inventories(client_id=client_id)
+                    remote_items = [
+                        {
+                            "id": entry.inventory_id,
+                            "name": entry.name,
+                            "client_id": entry.client_id,
+                            "status": entry.status,
+                        }
+                        for entry in entries
+                    ]
+                    merged_items = merge_inventory_list_items(
+                        catalog_items=catalog_entries,
+                        remote_items=remote_items,
+                    )
                     self._send_json(
                         HTTPStatus.OK,
                         {
-                            "source": "backend",
-                            "items": [
-                                {
-                                    "id": entry.inventory_id,
-                                    "name": entry.name,
-                                    "client_id": entry.client_id,
-                                    "status": entry.status,
-                                }
-                                for entry in entries
-                            ],
+                            "source": "merged",
+                            "items": merged_items,
                         },
                     )
                     return
@@ -1081,6 +1128,7 @@ def build_session(
 
 def run_config_auto_sync(
     config_service: ConfigService,
+    recognition_service: RecognitionService,
     stop_event: threading.Event,
     interval_seconds: int,
     initial_delay_seconds: int,
@@ -1099,12 +1147,26 @@ def run_config_auto_sync(
         try:
             from inventory_context import (
                 InventoryContextError,
+                auto_sync_inventory_context_targets,
                 sync_inventory_context_from_backend,
             )
 
-            sync_inventory_context_from_backend()
+            inventory_id, context_client_id = auto_sync_inventory_context_targets()
+            client_id = (
+                recognition_service.operational_client_id_for_auto_sync()
+                or context_client_id
+            )
+            if inventory_id and client_id:
+                sync_inventory_context_from_backend(
+                    inventory_id=inventory_id,
+                    expected_client_id=client_id,
+                )
         except InventoryContextError as exc:
-            if exc.code != "INVENTORY_CONTEXT_SYNC_NOT_CONFIGURED":
+            if exc.code not in {
+                "INVENTORY_CONTEXT_SYNC_NOT_CONFIGURED",
+                "INVENTORY_CLIENT_REQUIRED",
+                "INVENTORY_SELECTION_REQUIRED",
+            }:
                 print(f"Inventory context auto-sync failed: {exc}")
         except Exception as exc:
             print(f"Inventory context auto-sync failed: {exc}")
@@ -1251,6 +1313,25 @@ def main() -> None:
         raw_event_store=raw_event_store,
         photos_root=photos_root,
     )
+    restored = capture_service.snapshot()
+    if restored.get("state") == "ACTIVE":
+        selection_payload = restored.get("selection")
+        if isinstance(selection_payload, dict):
+            recognition_service.restore_capture_freeze_from_session(selection_payload)
+            inventory_id = selection_payload.get("capture_inventory_id") or restored.get(
+                "inventory_id"
+            )
+            client_raw = selection_payload.get("client_id")
+            client_id = str(client_raw).strip() if client_raw else None
+            if isinstance(inventory_id, str) and inventory_id.strip():
+                try:
+                    operational = operational_config_for_capture_start(
+                        inventory_id=inventory_id.strip(),
+                        client_id=client_id,
+                    )
+                    begin_frozen_operational_context(operational)
+                except InventoryContextError:
+                    pass
     from session_package_upload import (
         package_export_directory_from_environment,
         package_upload_store_from_environment,
@@ -1275,6 +1356,7 @@ def main() -> None:
         target=run_config_auto_sync,
         args=(
             config_service,
+            recognition_service,
             sync_stop_event,
             sync_interval_seconds,
             sync_initial_delay_seconds,

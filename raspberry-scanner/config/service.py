@@ -8,6 +8,10 @@ from typing import Any
 
 from .models import RecognitionSnapshot
 from .repository import SnapshotRepository
+from .snapshot_revision_archive import (
+    SnapshotRevisionArchive,
+    default_revision_archive_directory,
+)
 from .sync import BackendSnapshotClient
 
 
@@ -16,9 +20,14 @@ class ConfigService:
         self,
         repository: SnapshotRepository,
         backend_client: BackendSnapshotClient | None,
+        *,
+        revision_archive: SnapshotRevisionArchive | None = None,
     ) -> None:
         self._repository = repository
         self._backend_client = backend_client
+        self._revision_archive = revision_archive or SnapshotRevisionArchive(
+            default_revision_archive_directory(repository.path)
+        )
 
         self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
@@ -31,6 +40,8 @@ class ConfigService:
 
         try:
             self._snapshot = repository.load()
+            if self._snapshot is not None:
+                self._revision_archive.remember(self._snapshot)
         except Exception as exc:
             self._load_error = f"{type(exc).__name__}: {exc}"
 
@@ -66,6 +77,7 @@ class ConfigService:
                     != candidate.bundle_revision
                 ):
                     self._repository.save(candidate)
+                    self._revision_archive.remember(candidate)
 
                     with self._lock:
                         self._snapshot = candidate
@@ -100,9 +112,24 @@ class ConfigService:
         with self._lock:
             try:
                 self._snapshot = self._repository.load()
+                if self._snapshot is not None:
+                    self._revision_archive.remember(self._snapshot)
                 self._load_error = None
             except Exception as exc:
                 self._load_error = f"{type(exc).__name__}: {exc}"
+
+    def snapshot_for_revision(self, bundle_revision: str) -> RecognitionSnapshot | None:
+        restored = self._revision_archive.load(bundle_revision)
+        if restored is not None:
+            return restored
+        with self._lock:
+            current = self._snapshot
+        if current is not None and current.bundle_revision == bundle_revision:
+            return current
+        return None
+
+    def remember_snapshot_revision(self, snapshot: RecognitionSnapshot) -> None:
+        self._revision_archive.remember(snapshot)
 
     def clients(self) -> list[dict[str, str]]:
         with self._lock:
@@ -228,9 +255,11 @@ class ConfigService:
                 for client in snapshot.clients
             )
 
+        latest_revision = snapshot.bundle_revision if snapshot else None
         return {
             "config_state": config_state,
             "available_offline": snapshot is not None,
+            "latest_bundle_revision": latest_revision,
             "bundle_schema_version": (
                 snapshot.bundle_schema_version
                 if snapshot

@@ -48,6 +48,9 @@ class FakeRecognition:
     def selection(self):
         return {"selection_mode": "ALL", "client_id": "client-a", "supplier_id": None}
 
+    def capture_binding_status(self):
+        return {"capture_active": False}
+
     def select(self, client_id, supplier_id, *, scanning):
         return self.selection()
 
@@ -199,7 +202,7 @@ class InventorySelectionApiTests(unittest.TestCase):
         with patch("urllib.request.urlopen", fake_urlopen):
             status, payload = self._request("GET", "/api/inventories?client_id=client-a")
         self.assertEqual(status, 200)
-        self.assertEqual(payload["source"], "backend")
+        self.assertEqual(payload["source"], "merged")
         self.assertEqual(payload["items"][0]["id"], "inv-a")
         self.assertIn("/api/v3/raspberry/inventories", str(seen["url"]))
         self.assertIn("client_id=client-a", str(seen["url"]))
@@ -259,7 +262,7 @@ class InventorySelectionApiTests(unittest.TestCase):
         with patch("app.InventoryContextBackendClient", return_value=client):
             status, payload = self._request("GET", "/api/inventories?client_id=client-a")
         self.assertEqual(status, 200)
-        self.assertEqual(payload["source"], "backend")
+        self.assertEqual(payload["source"], "merged")
         self.assertEqual(payload["items"], [])
         self.assertEqual(client.client_id, "client-a")
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,27 @@ class InventoryOperationalConfig:
             "AISLE_NOT_IN_INVENTORY_CONTEXT",
             f"aisle_code {target!r} is not configured for inventory {self.inventory_id}",
         )
+
+
+_CAPTURE_CONTEXT_LOCK = threading.Lock()
+_FROZEN_OPERATIONAL_CONTEXT: InventoryOperationalConfig | None = None
+
+
+def begin_frozen_operational_context(config: InventoryOperationalConfig) -> None:
+    with _CAPTURE_CONTEXT_LOCK:
+        global _FROZEN_OPERATIONAL_CONTEXT
+        _FROZEN_OPERATIONAL_CONTEXT = config
+
+
+def clear_frozen_operational_context() -> None:
+    with _CAPTURE_CONTEXT_LOCK:
+        global _FROZEN_OPERATIONAL_CONTEXT
+        _FROZEN_OPERATIONAL_CONTEXT = None
+
+
+def peek_frozen_operational_context() -> InventoryOperationalConfig | None:
+    with _CAPTURE_CONTEXT_LOCK:
+        return _FROZEN_OPERATIONAL_CONTEXT
 
 
 def default_export_directory() -> Path:
@@ -199,6 +221,7 @@ def peek_inventory_operational_config(
 
 
 def inventory_context_status() -> dict[str, object]:
+    frozen = peek_frozen_operational_context()
     try:
         cached = peek_inventory_operational_config()
     except InventoryContextError as exc:
@@ -209,6 +232,8 @@ def inventory_context_status() -> dict[str, object]:
             "aisle_count": 0,
             "error": exc.code,
             "message": str(exc),
+            "capture_context_frozen": frozen is not None,
+            "capture_inventory_id": frozen.inventory_id if frozen else None,
         }
     if cached is None:
         return {
@@ -216,13 +241,67 @@ def inventory_context_status() -> dict[str, object]:
             "inventory_id": None,
             "client_id": None,
             "aisle_count": 0,
+            "capture_context_frozen": frozen is not None,
+            "capture_inventory_id": frozen.inventory_id if frozen else None,
         }
     return {
         "available": True,
         "inventory_id": cached.inventory_id,
         "client_id": cached.client_id,
         "aisle_count": len(cached.aisles),
+        "source": "active_pointer",
+        "capture_context_frozen": frozen is not None,
+        "capture_inventory_id": frozen.inventory_id if frozen else None,
     }
+
+
+def operational_config_for_capture_start(
+    *,
+    inventory_id: str | None,
+    client_id: str | None,
+) -> InventoryOperationalConfig:
+    """Resolve inventory context offline-first without blocking on remote sync."""
+    target_inventory = (inventory_id or "").strip() or None
+    target_client = (client_id or "").strip() or None
+    if target_inventory:
+        try:
+            return sync_or_load_inventory_context(
+                target_inventory,
+                expected_client_id=target_client,
+            )
+        except InventoryContextError as exc:
+            if exc.code not in {
+                "INVENTORY_CONTEXT_UNAVAILABLE_OFFLINE",
+                "INVENTORY_CONTEXT_SYNC_NOT_CONFIGURED",
+                "INVENTORY_CONTEXT_SYNC_FAILED",
+            }:
+                raise
+            return activate_inventory_context_from_catalog(
+                target_inventory,
+                expected_client_id=target_client,
+            )
+    cached = peek_inventory_operational_config()
+    if _cached_config_usable(cached, inventory_id=None, client_id=target_client):
+        assert cached is not None
+        return cached
+    raise InventoryContextError(
+        "INVENTORY_SELECTION_REQUIRED",
+        "seleccioná un inventario antes de iniciar captura",
+    )
+
+
+def auto_sync_inventory_context_targets() -> tuple[str | None, str | None]:
+    """Return (inventory_id, client_id) for background inventory-context sync."""
+    frozen = peek_frozen_operational_context()
+    if frozen is not None:
+        return frozen.inventory_id, frozen.client_id
+    try:
+        cached = peek_inventory_operational_config()
+    except InventoryContextError:
+        cached = None
+    if cached is not None:
+        return cached.inventory_id, cached.client_id
+    return _optional_env_inventory_id(), None
 
 
 def load_inventory_operational_config(
@@ -317,6 +396,16 @@ def resolve_or_provision_aisle_for_capture(
 ) -> ResolvedInventoryAisle:
     """Bind aisle by context or provision a pending local aisle for later import."""
     from provisional_ids import PENDING_AISLE_ID
+
+    frozen = peek_frozen_operational_context()
+    if config is None and frozen is not None:
+        target_inventory = (inventory_id or "").strip() or None
+        if target_inventory and frozen.inventory_id != target_inventory:
+            raise InventoryContextError(
+                "INVENTORY_CONTEXT_MISMATCH",
+                "el contexto congelado de captura no coincide con el inventario solicitado",
+            )
+        config = frozen
 
     if config is not None:
         try:
@@ -483,13 +572,36 @@ def sync_inventory_context_from_backend(
             "INVENTORY_CONTEXT_SYNC_NOT_CONFIGURED",
             "inventory_id is required to sync inventory context",
         )
+    resolved_client = (expected_client_id or "").strip()
+    if not resolved_client:
+        cached = peek_inventory_operational_config()
+        if cached is not None and cached.client_id:
+            resolved_client = cached.client_id
+    if not resolved_client:
+        raise InventoryContextError(
+            "INVENTORY_CLIENT_REQUIRED",
+            "client_id is required to sync inventory context",
+        )
     client = InventoryContextBackendClient(base_url, device_token)
     try:
         config = client.fetch_operational_config(
             target,
-            client_id=(expected_client_id or "").strip() or None,
+            client_id=resolved_client,
         )
     except InventoryContextSyncError as exc:
+        if exc.code in {
+            "INVENTORY_CONTEXT_AUTH_FAILED",
+            "INVENTORY_CONTEXT_FORBIDDEN",
+            "INVENTORY_CLIENT_MISMATCH",
+            "INVENTORY_NOT_FOUND",
+        }:
+            raise InventoryContextError(
+                exc.code or "INVENTORY_CONTEXT_SYNC_FAILED",
+                str(exc),
+            ) from exc
+        cached = peek_inventory_operational_config()
+        if cached is not None and cached.inventory_id == target:
+            return cached
         raise InventoryContextError(
             exc.code or "INVENTORY_CONTEXT_SYNC_FAILED",
             str(exc),

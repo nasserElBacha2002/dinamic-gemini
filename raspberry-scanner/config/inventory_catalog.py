@@ -257,6 +257,40 @@ class InventoryCatalogRepository:
         return entry
 
 
+def merge_inventory_list_items(
+    *,
+    catalog_items: list[dict[str, str | None]],
+    remote_items: list[dict[str, str | None]],
+) -> list[dict[str, str | None]]:
+    """Merge catalog and backend inventory rows by stable inventory id."""
+    merged: dict[str, dict[str, str | None]] = {}
+    for row in catalog_items:
+        inventory_id = str(row.get("id") or "").strip()
+        if inventory_id:
+            merged[inventory_id] = dict(row)
+    for row in remote_items:
+        inventory_id = str(row.get("id") or "").strip()
+        if not inventory_id:
+            continue
+        existing = merged.get(inventory_id)
+        if existing is None:
+            merged[inventory_id] = dict(row)
+            continue
+        provisional = existing.get("status") == "local_provisional"
+        if provisional:
+            merged[inventory_id] = {
+                **dict(row),
+                "status": "local_provisional",
+                "name": existing.get("name") or row.get("name"),
+            }
+        else:
+            merged[inventory_id] = dict(row)
+    return [
+        merged[key]
+        for key in sorted(merged.keys(), key=lambda value: (merged[value].get("name") or value).casefold())
+    ]
+
+
 def merge_catalog_documents(
     base: InventoryCatalogDocument,
     incoming: InventoryCatalogDocument,
@@ -270,6 +304,16 @@ def merge_catalog_documents(
         "contexts_updated": 0,
     }
     for entry in incoming.inventories.values():
+        existing = inventories.get(entry.inventory_id)
+        if existing is not None and existing.status == "local_provisional":
+            stats["inventories_updated"] += 1
+            inventories[entry.inventory_id] = InventoryCatalogEntry(
+                inventory_id=entry.inventory_id,
+                name=existing.name or entry.name,
+                client_id=existing.client_id,
+                status="local_provisional",
+            )
+            continue
         if entry.inventory_id in inventories:
             stats["inventories_updated"] += 1
         else:
