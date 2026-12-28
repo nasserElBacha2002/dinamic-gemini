@@ -11,6 +11,14 @@ Internal contract for DIN-735 (ZIP lossless export):
 - Consumers merge PHYSICAL + optional ENRICHMENT by ``event_id``.
 
 Events are never deduplicated, updated in place, or removed by the scanner.
+
+Commit protocol (sequence integrity):
+- On session open (``begin_session`` / ``resume_session``), ``next_sequence`` is synced from
+  ``events.jsonl`` (``1 + max(sequence)`` among PHYSICAL/TRANSPORT rows) when the log exists.
+- On append, the store **write-aheads**: persist ``meta.next_sequence`` (reserved) before
+  appending the JSONL line. A crash may leave a sequence gap but never a duplicate ``sequence``.
+- If ``meta.json`` is missing but ``events.jsonl`` exists, ``begin_session`` rebuilds meta from
+  caller context and syncs ``next_sequence`` from the log.
 """
 
 from __future__ import annotations
@@ -38,6 +46,19 @@ TransportKind = Literal[
 
 class RawCapturePersistenceError(OSError):
     """RAW event could not be written durably."""
+
+
+RAW_PERSISTENCE_ERROR_PREFIX = "raw_capture_persistence_failed:"
+RAW_CAPTURE_NOT_ACTIVE_PREFIX = "raw_capture_session_not_active:"
+
+
+def is_raw_acquisition_fatal_error(message: str | None) -> bool:
+    """True when UART acquisition must halt (see also ``acquisition_halted``)."""
+    if not message:
+        return False
+    return message.startswith(RAW_PERSISTENCE_ERROR_PREFIX) or message.startswith(
+        RAW_CAPTURE_NOT_ACTIVE_PREFIX
+    )
 
 
 def _utc_now_iso() -> str:
@@ -153,11 +174,23 @@ class RawCaptureEventStore:
         with self._lock:
             if self._active_meta is not None:
                 if self._active_meta.capture_session_id == capture_session_id:
+                    self._sync_meta_next_sequence_locked(self._active_meta)
                     return
                 raise RawCapturePersistenceError("raw_capture_session_already_active")
             existing = self.load_meta(capture_session_id)
             if existing is not None:
                 meta = existing
+            elif self._events_path(capture_session_id).is_file():
+                meta = RawCaptureSessionMeta(
+                    capture_session_id=capture_session_id,
+                    device_id=self._device_id,
+                    aisle_code=aisle_code,
+                    started_at=started_at or _utc_now_iso(),
+                    inventory_id=inventory_id,
+                    aisle_id=aisle_id,
+                    client_id=client_id,
+                    supplier_id=supplier_id,
+                )
             else:
                 meta = RawCaptureSessionMeta(
                     capture_session_id=capture_session_id,
@@ -169,14 +202,26 @@ class RawCaptureEventStore:
                     client_id=client_id,
                     supplier_id=supplier_id,
                 )
+            previous_next = meta.next_sequence
+            self._sync_meta_next_sequence_locked(meta)
+            if existing is None or meta.next_sequence != previous_next:
                 self._write_meta_locked(meta)
             self._active_meta = meta
 
     def resume_session(self, capture_session_id: str) -> None:
+        with self._lock:
+            if self._active_meta is not None:
+                if self._active_meta.capture_session_id == capture_session_id:
+                    self._sync_meta_next_sequence_locked(self._active_meta)
+                    self._write_meta_locked(self._active_meta)
+                    return
+                raise RawCapturePersistenceError("raw_capture_session_already_active")
         meta = self.load_meta(capture_session_id)
         if meta is None:
             raise RawCapturePersistenceError("raw_capture_meta_missing")
         with self._lock:
+            self._sync_meta_next_sequence_locked(meta)
+            self._write_meta_locked(meta)
             self._active_meta = meta
 
     def end_session(self, capture_session_id: str | None = None) -> None:
@@ -230,8 +275,8 @@ class RawCaptureEventStore:
                 **_lossless_payload_fields(payload),
             }
             try:
-                self._append_jsonl_locked(session_id, body)
                 self._write_meta_locked(meta)
+                self._append_jsonl_locked(session_id, body)
             except OSError as exc:
                 raise RawCapturePersistenceError(str(exc)) from exc
         return event_id
@@ -266,8 +311,8 @@ class RawCaptureEventStore:
                 **_lossless_payload_fields(payload),
             }
             try:
-                self._append_jsonl_locked(session_id, body)
                 self._write_meta_locked(meta)
+                self._append_jsonl_locked(session_id, body)
             except OSError as exc:
                 raise RawCapturePersistenceError(str(exc)) from exc
         return event_id
@@ -377,6 +422,30 @@ class RawCaptureEventStore:
         other = RawCaptureEventStore(self._root, self._device_id)
         other.resume_session(capture_session_id)
         return other
+
+    def _max_event_sequence_in_log(self, capture_session_id: str) -> int:
+        path = self._events_path(capture_session_id)
+        if not path.is_file():
+            return 0
+        maximum = 0
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            if row.get("record_type") not in {"PHYSICAL", "TRANSPORT"}:
+                continue
+            try:
+                maximum = max(maximum, int(row["sequence"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return maximum
+
+    def _sync_meta_next_sequence_locked(self, meta: RawCaptureSessionMeta) -> None:
+        floor = self._max_event_sequence_in_log(meta.capture_session_id)
+        if meta.next_sequence <= floor:
+            meta.next_sequence = floor + 1
 
     def _require_active_meta(self) -> RawCaptureSessionMeta:
         if self._active_meta is None:

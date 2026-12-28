@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from camera import FakeCamera
 from capture import CaptureError, CaptureService
 from capture_session_store import CaptureSessionStore
 from inventory_context_fixture import install_test_inventory_context
@@ -311,6 +313,128 @@ class RawCaptureDin734Tests(unittest.TestCase):
             self.assertEqual(event.payload_bytes, expected)
         sequences = [event.sequence for event in merged]
         self.assertEqual(sequences, list(range(1, 1001)))
+
+    def test_enrichment_persistence_failure_halts_and_subsequent_scan_not_silent_loss(
+        self,
+    ) -> None:
+        capture, session, raw_store, reader = build_integrated_stack(self.root)
+        capture.start("A1")
+        session_id = str(capture.snapshot()["capture_session_id"])
+        session.start()
+        calls = 0
+        original_append = RawCaptureEventStore.append_enrichment
+
+        def flaky_enrich(store, event_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                raise RawCapturePersistenceError("enrich disk full")
+            return original_append(store, event_id, **kwargs)
+
+        with patch.object(RawCaptureEventStore, "append_enrichment", flaky_enrich):
+            reader.put(_scan_lines("SKU-first", "SKU-second"))
+            self.wait_for(lambda: session.snapshot()["count"] == 2)
+            self.wait_for(
+                lambda: bool(
+                    capture.snapshot().get("raw_persistence_fatal")
+                    or session.snapshot().get("acquisition_halted")
+                )
+            )
+        self.assertTrue(session.snapshot().get("acquisition_halted"))
+        self.assertEqual(raw_store.count_all_receptions(session_id), 2)
+        reader.put(_scan_lines("SKU-third"))
+        time.sleep(0.25)
+        self.assertEqual(raw_store.count_all_receptions(session_id), 2)
+        self.assertTrue(capture.snapshot().get("raw_persistence_fatal"))
+
+    def test_crash_recovery_next_sequence_from_jsonl(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        raw_store = RawCaptureEventStore(root / "raw", "dev")
+        session_id = "sess-crash"
+        raw_store.begin_session(
+            capture_session_id=session_id,
+            aisle_code="A1",
+            started_at="2020-01-01T00:00:00Z",
+            inventory_id=None,
+            aisle_id=None,
+            client_id="c",
+            supplier_id=None,
+        )
+        event_id = raw_store.append_physical_event(
+            scanner_sequence=1,
+            payload=b"one",
+            received_at_utc="2020-01-01T00:00:00Z",
+            received_at_monotonic=1.0,
+        )
+        self.assertTrue(event_id)
+        meta_path = raw_store._meta_path(session_id)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["next_sequence"] = 1
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        raw_store.end_session(session_id)
+        raw_store.begin_session(
+            capture_session_id=session_id,
+            aisle_code="A1",
+            started_at="2020-01-01T00:00:00Z",
+            inventory_id=None,
+            aisle_id=None,
+            client_id="c",
+            supplier_id=None,
+        )
+        raw_store.append_physical_event(
+            scanner_sequence=2,
+            payload=b"two",
+            received_at_utc="2020-01-01T00:00:01Z",
+            received_at_monotonic=2.0,
+        )
+        sequences = [event.sequence for event in raw_store.merged_events(session_id)]
+        self.assertEqual(sequences, [1, 2])
+
+    def test_missing_meta_rebuild_from_jsonl(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        raw_store = RawCaptureEventStore(root / "raw", "dev")
+        session_id = "sess-rebuild"
+        raw_store.begin_session(
+            capture_session_id=session_id,
+            aisle_code="A1",
+            started_at="2020-01-01T00:00:00Z",
+            inventory_id=None,
+            aisle_id=None,
+            client_id="c",
+            supplier_id=None,
+        )
+        raw_store.append_physical_event(
+            scanner_sequence=1,
+            payload=b"keep",
+            received_at_utc="2020-01-01T00:00:00Z",
+            received_at_monotonic=1.0,
+        )
+        raw_store._meta_path(session_id).unlink()
+        raw_store.end_session(session_id)
+        raw_store.begin_session(
+            capture_session_id=session_id,
+            aisle_code="A1",
+            started_at="2020-01-01T00:00:00Z",
+            inventory_id=None,
+            aisle_id=None,
+            client_id="c",
+            supplier_id=None,
+        )
+        self.assertEqual(raw_store.load_meta(session_id).next_sequence, 2)
+
+    def test_export_failed_scan_policy(self) -> None:
+        capture, session, raw_store, reader = build_integrated_stack(self.root)
+        capture.start("A1")
+        session_id = str(capture.snapshot()["capture_session_id"])
+        session.start()
+        reader.put(_scan_lines("SKU-ok"))
+        self.wait_for(lambda: session.snapshot()["count"] == 1)
+        capture.mark_export_failed("export boom")
+        before = raw_store.count_all_receptions(session_id)
+        reader.put(_scan_lines("SKU-late"))
+        self.wait_for(lambda: session.snapshot().get("acquisition_halted"))
+        self.assertEqual(raw_store.count_all_receptions(session_id), before)
+        self.assertTrue(session.snapshot().get("acquisition_halted"))
 
 
 if __name__ == "__main__":

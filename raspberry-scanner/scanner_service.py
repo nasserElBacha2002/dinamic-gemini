@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-from raw_capture_store import decode_payload_for_recognition
+from raw_capture_store import decode_payload_for_recognition, is_raw_acquisition_fatal_error
 
 LOGGER = logging.getLogger(__name__)
 
@@ -299,7 +299,7 @@ class ScannerSession:
         with self._lock:
             if not self._requested or self._generation != reader_generation:
                 return
-            scanner_sequence: int | None = None
+            scanner_sequence = self._sequence
         try:
             self._raw_transport_handler(exc, scanner_sequence)
         except Exception as handler_exc:
@@ -328,7 +328,8 @@ class ScannerSession:
                 try:
                     event_id = self._raw_capture_handler(line, sequence)
                 except Exception as exc:
-                    self._halt_acquisition(f"{type(exc).__name__}: {exc}")
+                    message = f"{type(exc).__name__}: {exc}"
+                    self._halt_acquisition(message)
                     LOGGER.error("raw capture handler failed: %s", exc)
                     if self._listener_error_handler is not None:
                         try:
@@ -366,7 +367,10 @@ class ScannerSession:
                 try:
                     self._reading_listener(reading)
                 except Exception as exc:
-                    self._listener_error = f"{type(exc).__name__}: {exc}"
+                    message = f"{type(exc).__name__}: {exc}"
+                    if is_raw_acquisition_fatal_error(str(exc)):
+                        self._halt_acquisition(message)
+                    self._listener_error = message
                     LOGGER.error("scanner reading listener failed: %s", self._listener_error)
                     if self._listener_error_handler is not None:
                         try:
