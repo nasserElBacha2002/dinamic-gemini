@@ -51,9 +51,12 @@ def main() -> None:
         t2 = time.perf_counter()
         recent = store.recent_merged_physical(session_id, limit=5)
         t3 = time.perf_counter()
+        total, page = store.merged_physical_page(session_id, offset=0, limit=25)
+        t4 = time.perf_counter()
         print(
             f"count={count} physical={physical} write_s={write_s:.3f} "
-            f"count_s={t2 - t1:.3f} recent5_s={t3 - t2:.3f} recent={len(recent)}"
+            f"count_s={t2 - t1:.3f} recent5_s={t3 - t2:.3f} page25_s={t4 - t3:.3f} "
+            f"recent={len(recent)} page_items={len(page)} total={total}"
         )
 
 

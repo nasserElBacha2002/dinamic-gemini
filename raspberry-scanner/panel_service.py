@@ -471,10 +471,51 @@ class ScannerPanelService:
         photos = self._photos_by_event(
             self._session_photos(sid, active_snapshot=capture)
         )
-        merged = self._deps.raw_event_store.merged_events(sid)
+        store = self._deps.raw_event_store
         q = (query or "").strip().lower()
         cf = (classification_filter or "").strip()
         pf = (photo_filter or "").strip()
+        use_window = not q and not cf and not pf
+        if use_window:
+            total_physical, window_events = store.merged_physical_page(
+                sid, offset=offset, limit=limit
+            )
+            items = []
+            for event in window_events:
+                label, reason = _classification_from_enrichment(event.enrichment)
+                photo = photos.get(event.event_id)
+                photo_state = _photo_ui_state(photo)
+                display = _payload_display(event)
+                position = _position_label(event, event.enrichment)
+                products = _product_fields(event, event.enrichment)
+                items.append(
+                    {
+                        "event_id": event.event_id,
+                        "sequence": event.sequence,
+                        "received_at": event.received_at_utc,
+                        "classification": label,
+                        "rejection_reason": reason,
+                        "position": position,
+                        "photo_state": photo_state,
+                        "capture_photo_id": photo.capture_photo_id if photo else None,
+                        "latency_ms": (
+                            (photo.photo_timing or {}).get("total_latency_ms")
+                            if photo and photo.photo_timing
+                            else None
+                        ),
+                        **display,
+                        **products,
+                    }
+                )
+            return {
+                "capture_session_id": sid,
+                "total": total_physical,
+                "total_raw": total_physical,
+                "offset": offset,
+                "limit": limit,
+                "items": items,
+            }
+        merged = store.merged_events(sid)
         filtered: list[dict[str, object]] = []
         for event in merged:
             label, reason = _classification_from_enrichment(event.enrichment)
@@ -526,30 +567,30 @@ class ScannerPanelService:
         sid = self._resolve_session_id(session_id)
         if not sid or self._deps.raw_event_store is None:
             raise PanelSecurityError("session_unavailable")
-        for event in self._deps.raw_event_store.merged_events(sid):
-            if event.event_id == event_id:
-                capture = self._deps.capture_snapshot()
-                photos = self._photos_by_event(
-                    self._session_photos(sid, active_snapshot=capture)
-                )
-                photo = photos.get(event_id)
-                label, reason = _classification_from_enrichment(event.enrichment)
-                return {
-                    "event_id": event.event_id,
-                    "sequence": event.sequence,
-                    "scanner_sequence": event.scanner_sequence,
-                    "received_at": event.received_at_utc,
-                    "transport_kind": event.transport_kind,
-                    "transport_detail": event.transport_detail,
-                    "classification": label,
-                    "rejection_reason": reason,
-                    "enrichment": event.enrichment,
-                    "photo": photo.to_dict() if photo else None,
-                    **_payload_display(event),
-                    "position": _position_label(event, event.enrichment),
-                    **_product_fields(event, event.enrichment),
-                }
-        raise PanelSecurityError("event_not_found")
+        event = self._deps.raw_event_store.lookup_merged_event(sid, event_id)
+        if event is None:
+            raise PanelSecurityError("event_not_found")
+        capture = self._deps.capture_snapshot()
+        photos = self._photos_by_event(
+            self._session_photos(sid, active_snapshot=capture)
+        )
+        photo = photos.get(event_id)
+        label, reason = _classification_from_enrichment(event.enrichment)
+        return {
+            "event_id": event.event_id,
+            "sequence": event.sequence,
+            "scanner_sequence": event.scanner_sequence,
+            "received_at": event.received_at_utc,
+            "transport_kind": event.transport_kind,
+            "transport_detail": event.transport_detail,
+            "classification": label,
+            "rejection_reason": reason,
+            "enrichment": event.enrichment,
+            "photo": photo.to_dict() if photo else None,
+            **_payload_display(event),
+            "position": _position_label(event, event.enrichment),
+            **_product_fields(event, event.enrichment),
+        }
 
     def photos_page(
         self,

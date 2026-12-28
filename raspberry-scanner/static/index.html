@@ -207,6 +207,18 @@
           <div class="bar"><span class="muted" id="offline-status">—</span><button type="button" id="import-config">Importar</button></div>
         </div>
         <div class="panel">
+          <h3>Acceso al panel</h3>
+          <div class="field">
+            <label for="panel-token">Token local del panel</label>
+            <input id="panel-token" type="password" autocomplete="off" placeholder="DINAMIC_PANEL_TOKEN en la placa">
+            <p class="muted">Separado del token del backend. Se guarda solo en este navegador.</p>
+          </div>
+          <div class="bar">
+            <button type="button" id="panel-token-save">Guardar token</button>
+            <button type="button" id="panel-token-clear" class="small">Borrar</button>
+          </div>
+        </div>
+        <div class="panel">
           <h3>Preferencias visuales</h3>
           <div class="list-item">
             <div><b>Apariencia</b><div class="muted">Modo claro u oscuro.</div></div>

@@ -28,12 +28,82 @@
   let pollInFlight = null;
   let finishInFlight = false;
   const PANEL_TOKEN_KEY = "dinamic_panel_token";
+  const imageObjectUrls = new Map();
+  let authBlockedUntil = 0;
 
   function panelAuthHeaders() {
     const token = sessionStorage.getItem(PANEL_TOKEN_KEY) || "";
     const headers = {};
     if (token) headers["X-Dinamic-Panel-Token"] = token;
     return headers;
+  }
+
+  function ensurePanelTokenField() {
+    const field = $("panel-token");
+    if (!field) return;
+    const saved = sessionStorage.getItem(PANEL_TOKEN_KEY) || "";
+    if (!field.value && saved) field.value = saved;
+  }
+
+  function savePanelToken() {
+    const value = ($("panel-token")?.value || "").trim();
+    if (value) sessionStorage.setItem(PANEL_TOKEN_KEY, value);
+    else sessionStorage.removeItem(PANEL_TOKEN_KEY);
+    toast(value ? "Token guardado" : "Token borrado");
+    authBlockedUntil = 0;
+  }
+
+  async function authFetch(path, options) {
+    options = options || {};
+    const headers = { ...panelAuthHeaders(), ...(options.headers || {}) };
+    return fetch(path, { ...options, headers });
+  }
+
+  async function setAuthenticatedImage(imgEl, url, cacheKey) {
+    if (!imgEl || !url) {
+      if (imgEl) {
+        imgEl.hidden = true;
+        imgEl.removeAttribute("src");
+      }
+      return;
+    }
+    const key = cacheKey || url;
+    if (imageObjectUrls.has(key)) {
+      imgEl.hidden = false;
+      imgEl.src = imageObjectUrls.get(key);
+      return;
+    }
+    try {
+      const response = await authFetch(url);
+      if (response.status === 401) {
+        toast("Token del panel requerido o inválido");
+        authBlockedUntil = Date.now() + 8000;
+        return;
+      }
+      if (!response.ok) return;
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      imageObjectUrls.set(key, objectUrl);
+      imgEl.hidden = false;
+      imgEl.src = objectUrl;
+    } catch (_) {
+      /* connection errors handled elsewhere */
+    }
+  }
+
+  async function downloadAuthenticated(path, filename) {
+    const response = await authFetch(path);
+    if (response.status === 401) {
+      toast("Token del panel requerido");
+      throw new Error("panel_unauthorized");
+    }
+    if (!response.ok) throw new Error("download_failed");
+    const blob = await response.blob();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename || "";
+    link.rel = "noopener";
+    link.click();
   }
 
   function toast(t) {
@@ -55,6 +125,10 @@
       data = await response.json();
     } catch (_) {
       data = {};
+    }
+    if (response.status === 401) {
+      authBlockedUntil = Date.now() + 8000;
+      throw new Error("panel_unauthorized");
     }
     if (!response.ok) throw new Error(data.message || data.error || "request_failed");
     return data;
@@ -161,9 +235,9 @@
     const lp = data.latest_photo;
     const img = $("latest-photo");
     if (lp && lp.image_url) {
-      img.hidden = false;
-      img.src = lp.image_url + "?t=" + encodeURIComponent(lp.captured_at || "");
       img.alt = "Fotografía evento " + (lp.event_id || "");
+      const cacheKey = (lp.capture_photo_id || lp.event_id || "") + "|" + (lp.captured_at || "");
+      setAuthenticatedImage(img, lp.image_url, cacheKey);
       $("photo-tag").textContent = "Evento · " + esc(lp.event_id || "");
       $("photo-code").textContent = esc(lp.code || "—");
       $("photo-time").textContent =
@@ -227,6 +301,7 @@
   }
 
   async function pollCore() {
+    if (Date.now() < authBlockedUntil) return;
     if (pollInFlight) return pollInFlight;
     const controller = new AbortController();
     pollInFlight = (async () => {
@@ -310,8 +385,10 @@
       (data.items || [])
         .map((e) => {
           const inner =
-            e.image_url && e.photo_state === "Completa"
-              ? `<img loading="lazy" src="${esc(e.image_url)}" alt="Foto #${e.sequence}">`
+            e.image_url
+              ? `<img loading="lazy" data-auth-src="${esc(e.image_url)}" data-auth-key="${esc(
+                  (e.capture_photo_id || e.event_id || "") + "|" + (e.captured_at || "")
+                )}" alt="Foto #${e.sequence}">`
               : `<div class="missing">Foto ${esc(e.photo_state).toLowerCase()}</div>`;
           return (
             `<button type="button" class="panel tile" data-event="${esc(e.event_id || "")}">` +
@@ -321,6 +398,11 @@
           );
         })
         .join("") || '<p class="muted">No hay fotografías en este estado.</p>';
+    $("gallery")
+      .querySelectorAll("img[data-auth-src]")
+      .forEach((node) =>
+        setAuthenticatedImage(node, node.getAttribute("data-auth-src"), node.getAttribute("data-auth-key"))
+      );
     $("gallery-page").textContent = "Página " + (galleryPage + 1) + " de " + pages;
     $("gallery-prev").disabled = galleryPage === 0;
     $("gallery-next").disabled = galleryPage >= pages - 1;
@@ -478,15 +560,13 @@
       lastState?.capture?.capture_session_id ||
       "";
     const e = await json("/api/panel/raw-events/" + encodeURIComponent(eventId) + params);
-    const img =
+    const photoUrl =
       e.photo && e.photo.file_name
-        ? `<img src="/api/media/photos/${encodeURIComponent(sid)}/${encodeURIComponent(
-            e.photo.file_name
-          )}" alt="Foto">`
-        : `<div class="notice">Fotografía no disponible</div>`;
+        ? `/api/media/photos/${encodeURIComponent(sid)}/${encodeURIComponent(e.photo.file_name)}`
+        : "";
     $("dialog-title").textContent = "Evento RAW #" + e.sequence;
     $("dialog-content").innerHTML =
-      img +
+      (photoUrl ? `<img id="dialog-photo" alt="Foto">` : `<div class="notice">Fotografía no disponible</div>`) +
       `<div class="details">` +
       [
         ["Código", e.payload_text || e.payload_bytes_b64],
@@ -502,6 +582,7 @@
         )
         .join("") +
       "</div>";
+    if (photoUrl) setAuthenticatedImage($("dialog-photo"), photoUrl, photoUrl);
     if (!$("dialog").open) $("dialog").showModal();
   }
 
@@ -601,13 +682,27 @@
     if (!file) return toast("Seleccioná un archivo JSON");
     const form = new FormData();
     form.append("file", file, file.name);
-    const response = await fetch("/api/config/import", { method: "POST", body: form });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.message || data.error);
-    $("offline-status").textContent = "Importación completada";
-    await loadClients(currentClient);
-    toast("Configuración importada");
+    try {
+      const response = await authFetch("/api/config/import", { method: "POST", body: form });
+      const data = await response.json();
+      if (response.status === 401) throw new Error("panel_unauthorized");
+      if (!response.ok) throw new Error(data.message || data.error);
+      $("offline-status").textContent = "Importación completada";
+      await loadClients(currentClient);
+      toast("Configuración importada");
+    } catch (e) {
+      toast(String(e.message || e));
+    }
   };
+
+  if ($("panel-token-save")) $("panel-token-save").onclick = () => savePanelToken();
+  if ($("panel-token-clear"))
+    $("panel-token-clear").onclick = () => {
+      sessionStorage.removeItem(PANEL_TOKEN_KEY);
+      if ($("panel-token")) $("panel-token").value = "";
+      toast("Token borrado");
+    };
+  ensurePanelTokenField();
 
   $("capture-start").onclick = async () => {
     const aisle = $("aisle").value.trim();
@@ -652,8 +747,12 @@
     };
   };
 
-  $("capture-download").onclick = () => {
-    window.location.href = "/api/capture/download";
+  $("capture-download").onclick = async () => {
+    try {
+      await downloadAuthenticated("/api/capture/download", "capture-package.zip");
+    } catch (e) {
+      toast(String(e.message || e));
+    }
   };
   $("capture-export-retry").onclick = async () => {
     await json("/api/capture/export", { method: "POST" });
