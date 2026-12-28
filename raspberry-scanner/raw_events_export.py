@@ -1,7 +1,7 @@
 """Build lossless ``raw_events.jsonl`` from the DIN-734 RAW capture store.
 
-Copies ``events.jsonl`` bytes without rewriting lines. Manifest statistics are
-derived from the public ``merged_events`` / JSONL record types — never invented.
+Copies ``events.jsonl`` bytes without rewriting lines when the log is clean.
+Recovered sessions emit only valid JSONL lines (manifest marks integrity recovery).
 """
 
 from __future__ import annotations
@@ -40,6 +40,8 @@ class RawEventsExport:
     photo_failed_event_count: int
     photo_absent_event_count: int
     merged_events: tuple[MergedRawEvent, ...]
+    integrity_recovered: bool = False
+    source_parse_error_count: int = 0
 
 
 def raw_events_path(store: RawCaptureEventStore, capture_session_id: str) -> Path:
@@ -56,7 +58,9 @@ def load_raw_events_export(
     path = raw_events_path(store, capture_session_id)
     if not path.is_file():
         return None
-    jsonl_bytes = path.read_bytes()
+    jsonl_bytes, recovered, parse_errors = store.build_export_jsonl_bytes(
+        capture_session_id
+    )
     if not jsonl_bytes.strip():
         return None
     physical_count, record_count = _count_jsonl_records(jsonl_bytes)
@@ -98,6 +102,8 @@ def load_raw_events_export(
         photo_failed_event_count=photo_failed,
         photo_absent_event_count=photo_absent,
         merged_events=merged,
+        integrity_recovered=recovered,
+        source_parse_error_count=parse_errors,
     )
 
 
@@ -106,7 +112,7 @@ def raw_events_manifest_section(
     *,
     productive_row_count: int,
 ) -> dict[str, Any]:
-    return {
+    section: dict[str, Any] = {
         "schema_version": RAW_EVENTS_SCHEMA_VERSION,
         "file_name": RAW_EVENTS_FILENAME,
         "checksum_sha256": export.checksum_sha256,
@@ -119,6 +125,10 @@ def raw_events_manifest_section(
         "photo_absent_event_count": export.photo_absent_event_count,
         "productive_row_count": productive_row_count,
     }
+    if export.integrity_recovered:
+        section["integrity_recovered"] = True
+        section["source_parse_error_count"] = export.source_parse_error_count
+    return section
 
 
 def _count_jsonl_records(jsonl_bytes: bytes) -> tuple[int, int]:

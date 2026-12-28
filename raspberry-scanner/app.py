@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -56,6 +57,19 @@ from session_package_upload import (
     export_context_for_session,
     upload_session_package,
 )
+from camera_session import wrap_camera_for_session
+from diagnostics_service import collect_diagnostics
+from panel_security import (
+    PanelSecurityError,
+    authorize_panel_request,
+    clamp_pagination,
+    panel_token_from_environment,
+    redact_secret,
+    resolve_photo_file,
+    safe_static_filename,
+    validate_capture_session_id,
+)
+from panel_service import PanelDeps, ScannerPanelService
 
 
 ROOT = Path(__file__).resolve().parent
@@ -126,8 +140,76 @@ def make_handler(
     package_export_directory: Path | None = None,
     package_upload_store: PackageUploadStore | None = None,
     offline_package_importer: OfflinePackageImporter | None = None,
+    raw_event_store: RawCaptureEventStore | None = None,
+    panel_storage_root: Path | None = None,
+    server_started_at_monotonic: float | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     selection_operation_lock = threading.Lock()
+    started_mono = server_started_at_monotonic or time.monotonic()
+    storage_root = panel_storage_root or export_directory or ROOT
+    photos_root = package_photos_root
+    backend_probe_lock = threading.Lock()
+    backend_probe: dict[str, object] = {
+        "reachable": None,
+        "checked_at": None,
+    }
+
+    def _probe_backend_reachability() -> None:
+        base = (os.environ.get("DINAMIC_BACKEND_URL") or "").strip().rstrip("/")
+        if not base:
+            return
+        reachable = False
+        try:
+            import urllib.error
+            import urllib.request
+
+            request = urllib.request.Request(base + "/", method="HEAD")
+            with urllib.request.urlopen(request, timeout=3) as response:
+                reachable = 200 <= int(response.status) < 500
+        except (urllib.error.URLError, OSError, ValueError):
+            reachable = False
+        with backend_probe_lock:
+            backend_probe["reachable"] = reachable
+            backend_probe["checked_at"] = _utc_now_iso_panel()
+
+    def _utc_now_iso_panel() -> str:
+        from datetime import datetime, timezone
+
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _panel_config_status() -> dict[str, object]:
+        with backend_probe_lock:
+            if backend_probe.get("checked_at") is None:
+                threading.Thread(
+                    target=_probe_backend_reachability,
+                    name="backend-probe",
+                    daemon=True,
+                ).start()
+            probe = dict(backend_probe)
+        return {
+            "backend_configured": bool(
+                (os.environ.get("DINAMIC_BACKEND_URL") or "").strip()
+                and (os.environ.get("DINAMIC_DEVICE_TOKEN") or "").strip()
+            ),
+            "backend_reachable": probe.get("reachable"),
+            "backend_checked_at": probe.get("checked_at"),
+            "panel_auth_required": panel_token_from_environment() is not None,
+            **config_service.status(),
+        }
+
+    panel_service = ScannerPanelService(
+        PanelDeps(
+            capture_snapshot=capture_service.snapshot,
+            session_snapshot=session.snapshot,
+            inventory_context=inventory_context_status,
+            config_status=_panel_config_status,
+            session_store=package_session_store,
+            raw_event_store=raw_event_store,
+            photos_root=photos_root,
+            package_upload_store=package_upload_store,
+            storage_root=storage_root,
+        )
+    )
 
     def _release_capture_freeze_if_terminal() -> None:
         release_capture_freeze_if_terminal(
@@ -145,6 +227,16 @@ def make_handler(
         return body
 
     class RequestHandler(BaseHTTPRequestHandler):
+        def _panel_authorized(self) -> bool:
+            headers = getattr(self, "headers", {})
+            if authorize_panel_request(headers):
+                return True
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": "panel_unauthorized"},
+            )
+            return False
+
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             path = self.path.split("?", 1)[0]
 
@@ -153,6 +245,163 @@ def make_handler(
                     ROOT / "static" / "index.html",
                     "text/html; charset=utf-8",
                 )
+                return
+
+            if path.startswith("/static/"):
+                static_name = safe_static_filename(path.removeprefix("/static/"))
+                if static_name is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                    return
+                content_types = {
+                    "panel.css": "text/css; charset=utf-8",
+                    "panel.js": "application/javascript; charset=utf-8",
+                    "index.html": "text/html; charset=utf-8",
+                }
+                self._send_file(
+                    ROOT / "static" / static_name,
+                    content_types.get(static_name, "application/octet-stream"),
+                )
+                return
+
+            if path.startswith("/api/") and not self._panel_authorized():
+                return
+
+            if path == "/api/panel/home":
+                self._send_json(HTTPStatus.OK, panel_service.home_payload())
+                return
+
+            if path == "/api/panel/raw-export":
+                query = parse_qs(urlparse(self.path).query)
+                session_param = self._query_param(query, "session_id") or ""
+                if raw_event_store is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "raw_store_unavailable"},
+                    )
+                    return
+                try:
+                    session_id = validate_capture_session_id(session_param)
+                except PanelSecurityError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "invalid_capture_session_id"},
+                    )
+                    return
+                payload = raw_event_store.export_jsonl_bytes(session_id)
+                filename = f"raw-{session_id}.jsonl"
+                self._send_capture_file(
+                    None,
+                    filename,
+                    "application/x-ndjson",
+                    content=payload,
+                )
+                return
+
+            if path == "/api/panel/raw-events":
+                query = parse_qs(urlparse(self.path).query)
+                offset, limit = clamp_pagination(
+                    self._query_param(query, "offset") or "0",
+                    self._query_param(query, "limit") or "18",
+                    max_limit=100,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    panel_service.raw_events_page(
+                        session_id=self._query_param(query, "session_id") or None,
+                        offset=offset,
+                        limit=limit,
+                        query=self._query_param(query, "q") or "",
+                        classification_filter=self._query_param(query, "classification")
+                        or "",
+                        photo_filter=self._query_param(query, "photo") or "",
+                    ),
+                )
+                return
+
+            if path.startswith("/api/panel/raw-events/"):
+                event_id = unquote(path.removeprefix("/api/panel/raw-events/")).strip()
+                query = parse_qs(urlparse(self.path).query)
+                try:
+                    detail = panel_service.raw_event_detail(
+                        event_id,
+                        session_id=self._query_param(query, "session_id") or None,
+                    )
+                except PanelSecurityError as exc:
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": str(exc)},
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, detail)
+                return
+
+            if path == "/api/panel/photos":
+                query = parse_qs(urlparse(self.path).query)
+                offset, limit = clamp_pagination(
+                    self._query_param(query, "offset") or "0",
+                    self._query_param(query, "limit") or "9",
+                    max_limit=60,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    panel_service.photos_page(
+                        session_id=self._query_param(query, "session_id") or None,
+                        offset=offset,
+                        limit=limit,
+                        photo_filter=self._query_param(query, "photo") or "",
+                    ),
+                )
+                return
+
+            if path == "/api/panel/sessions":
+                self._send_json(HTTPStatus.OK, panel_service.list_sessions())
+                return
+
+            if path == "/api/panel/diagnostics":
+                _probe_backend_reachability()
+                capture = capture_service.snapshot()
+                session_snap = session.snapshot()
+                metrics = collect_diagnostics(
+                    storage_path=storage_root,
+                    started_at_monotonic=started_mono,
+                )
+                pipeline = capture.get("photo_pipeline")
+                pipeline_dict = pipeline if isinstance(pipeline, dict) else {}
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "metrics": metrics,
+                        "components": {
+                            "scanner_state": session_snap.get("scanner_state"),
+                            "scanning": session_snap.get("scanning"),
+                            "acquisition_halted": session_snap.get("acquisition_halted"),
+                            "camera_state": pipeline_dict.get("camera_state"),
+                            "camera_available": pipeline_dict.get("camera_state")
+                            not in {None, "disabled", "unavailable"},
+                            "raw_persistence_fatal": capture.get("raw_persistence_fatal"),
+                            "capture_state": capture.get("state"),
+                            "photo_queue_depth": pipeline_dict.get("queue_depth"),
+                            "photo_queue_saturated": pipeline_dict.get("queue_saturated"),
+                            "photo_queue_saturation_count": pipeline_dict.get(
+                                "queue_saturation_count"
+                            ),
+                        },
+                        "backend": _panel_config_status(),
+                        "recent_errors": [
+                            entry
+                            for entry in (
+                                capture.get("error"),
+                                capture.get("listener_error"),
+                                session_snap.get("error"),
+                            )
+                            if entry
+                        ],
+                    },
+                )
+                return
+
+            if path.startswith("/api/media/photos/"):
+                self._send_photo_media(path)
                 return
 
             if path == "/api/state":
@@ -303,6 +552,9 @@ def make_handler(
 
         def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             path = self.path.split("?", 1)[0]
+
+            if path.startswith("/api/") and not self._panel_authorized():
+                return
 
             if path == "/api/scanning/start":
                 # Serialize start against selection updates so one session never
@@ -781,6 +1033,42 @@ def make_handler(
                 return None
             return session_id.strip()
 
+        def _query_param(self, query: dict[str, list[str]], name: str) -> str:
+            raw = query.get(name, [""])[0]
+            return raw.strip() if isinstance(raw, str) else ""
+
+        def _send_photo_media(self, path: str) -> None:
+            if photos_root is None:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "photos_unavailable"},
+                )
+                return
+            remainder = path.removeprefix("/api/media/photos/").strip("/")
+            parts = remainder.split("/", 1)
+            if len(parts) != 2:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_photo_path"})
+                return
+            session_part, file_part = parts
+            try:
+                session_id = validate_capture_session_id(unquote(session_part))
+                file_path = resolve_photo_file(
+                    photos_root,
+                    session_id,
+                    unquote(file_part),
+                )
+            except PanelSecurityError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not file_path.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "photo_not_found"})
+                return
+            self._send_capture_file(
+                file_path,
+                file_path.name,
+                "image/jpeg",
+            )
+
         def _send_file(
             self,
             path: Path,
@@ -865,24 +1153,34 @@ def make_handler(
 
         def _send_capture_file(
             self,
-            file_path: Path,
+            file_path: Path | None,
             filename: str,
             content_type: str,
+            *,
+            content: bytes | None = None,
         ) -> None:
-            try:
-                content = file_path.read_bytes()
-            except OSError as exc:
-                LOGGER.warning(
-                    "capture download unavailable filename=%r reason=%s: %s",
-                    filename,
-                    type(exc).__name__,
-                    exc,
-                )
-                self._send_json(
-                    HTTPStatus.NOT_FOUND,
-                    {"error": "capture_download_unavailable"},
-                )
-                return
+            if content is None:
+                if file_path is None:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "download_unavailable"},
+                    )
+                    return
+                try:
+                    content = file_path.read_bytes()
+                except OSError as exc:
+                    LOGGER.warning(
+                        "capture download unavailable filename=%r reason=%s: %s",
+                        filename,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._send_json(
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "capture_download_unavailable"},
+                    )
+                    return
+            assert content is not None
             escaped_filename = filename.replace("\\", "\\\\").replace('"', '\\"')
             disposition = (
                 f'attachment; filename="{escaped_filename}"; '
@@ -1337,7 +1635,7 @@ def main() -> None:
         )
     )
     try:
-        camera = build_camera_from_environment()
+        camera = wrap_camera_for_session(build_camera_from_environment())
     except CameraConfigurationError as exc:
         raise SystemExit(f"Camera configuration error: {exc}") from exc
     session_store = CaptureSessionStore(sessions_directory)
@@ -1407,6 +1705,7 @@ def main() -> None:
         daemon=True,
     )
 
+    server_started = time.monotonic()
     server = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(
@@ -1420,6 +1719,9 @@ def main() -> None:
             package_export_directory=package_export_directory,
             package_upload_store=package_upload_store,
             offline_package_importer=offline_package_importer,
+            raw_event_store=raw_event_store,
+            panel_storage_root=export_directory.parent,
+            server_started_at_monotonic=server_started,
         ),
     )
 

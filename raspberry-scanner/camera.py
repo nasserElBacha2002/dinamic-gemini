@@ -101,6 +101,68 @@ class FakeCamera:
         )
 
 
+class Picamera2PersistentCamera:
+    """Keep Picamera2 initialized for the capture session (no per-shot subprocess)."""
+
+    def __init__(self) -> None:
+        from picamera2 import Picamera2
+
+        self._lock = __import__("threading").RLock()
+        self._picam: Picamera2 | None = None
+        self._session_open = False
+
+    def open_capture_session(self) -> None:
+        with self._lock:
+            if self._session_open:
+                return
+            from picamera2 import Picamera2
+
+            picam = Picamera2()
+            picam.configure(picam.create_still_configuration())
+            picam.start()
+            self._picam = picam
+            self._session_open = True
+
+    def close_capture_session(self) -> None:
+        with self._lock:
+            if not self._session_open:
+                return
+            if self._picam is not None:
+                try:
+                    self._picam.stop()
+                finally:
+                    self._picam.close()
+            self._picam = None
+            self._session_open = False
+
+    def capture_jpeg_timed(self) -> CaptureJpegResult:
+        import time
+
+        with self._lock:
+            if self._picam is None:
+                self.open_capture_session()
+            assert self._picam is not None
+            import io
+
+            started = time.monotonic()
+            stream = io.BytesIO()
+            self._picam.capture_file(stream, format="jpeg")
+            finished = time.monotonic()
+            jpeg = stream.getvalue()
+            if len(jpeg) < 4 or not jpeg.startswith(b"\xff\xd8"):
+                raise CameraError("camera_capture_invalid_jpeg")
+            return CaptureJpegResult(
+                jpeg=jpeg,
+                capture_started_monotonic=started,
+                capture_finished_monotonic=finished,
+                timestamp_source="picamera2",
+                timestamp_precision="measured",
+            )
+
+    def capture_jpeg(self) -> bytes:
+        return self.capture_jpeg_timed().jpeg
+
+
 class RpicamStillCamera:
     """Capture JPEG via ``rpicam-still`` (libcamera) on Raspberry Pi OS."""
 
@@ -190,6 +252,14 @@ def build_camera_from_environment() -> Camera | None:
         return None
     if mode == "fake":
         return FakeCamera()
+    if mode == "picamera2":
+        try:
+            from picamera2 import Picamera2  # noqa: F401
+        except ImportError as exc:
+            raise CameraConfigurationError(
+                "picamera2 is not installed; install on Raspberry Pi OS or use DINAMIC_CAMERA_MODE=rpicam"
+            ) from exc
+        return Picamera2PersistentCamera()
     if mode in {"rpicam", "libcamera", "enabled", "on"}:
         width_raw = (os.environ.get("DINAMIC_CAMERA_WIDTH") or "").strip()
         height_raw = (os.environ.get("DINAMIC_CAMERA_HEIGHT") or "").strip()
