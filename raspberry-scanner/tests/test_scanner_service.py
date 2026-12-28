@@ -8,12 +8,22 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from scanner_service import ScannerSession, SerialLineReader
+from scanner_service import RawScanLine, ScannerSession, SerialLineReader, SerialTransportError
+
+
+def _scan_lines(*payloads: bytes | str) -> list[RawScanLine]:
+    now = time.time()
+    mono = time.monotonic()
+    lines: list[RawScanLine] = []
+    for item in payloads:
+        payload = item if isinstance(item, bytes) else item.encode("utf-8")
+        lines.append(RawScanLine(payload=payload, received_at=now, received_at_monotonic=mono))
+    return lines
 
 
 class FakeReader:
     def __init__(self) -> None:
-        self.values: queue.Queue[list[str] | Exception] = queue.Queue()
+        self.values: queue.Queue[list[RawScanLine] | Exception] = queue.Queue()
         self.closed = threading.Event()
 
     def read(self, timeout_seconds: float) -> list[str]:
@@ -38,7 +48,7 @@ class BlockingReader(FakeReader):
     def read(self, timeout_seconds: float) -> list[str]:
         self.read_entered.set()
         self.release.wait(timeout=1)
-        return ["stale reading"]
+        return _scan_lines("stale reading")
 
 
 class ScannerSessionTests(unittest.TestCase):
@@ -91,7 +101,7 @@ class ScannerSessionTests(unittest.TestCase):
         first.release.set()
         self.wait_for(lambda: session.snapshot()["scanner_state"] == "connected")
         self.assertEqual(session.snapshot()["count"], 0)
-        second.values.put(["new reading"])
+        second.values.put(_scan_lines("new reading"))
         self.wait_for(lambda: session.snapshot()["count"] == 1)
         self.assertEqual(session.snapshot()["readings"][0]["value"], "new reading")
         session.stop()
@@ -100,7 +110,7 @@ class ScannerSessionTests(unittest.TestCase):
         reader = FakeReader()
         session = ScannerSession(lambda: reader, max_readings=2)
         session.start()
-        reader.values.put(["ABC123", " POSITION ", "D1-raw"])
+        reader.values.put(_scan_lines("ABC123", " POSITION ", "D1-raw"))
         self.wait_for(lambda: session.snapshot()["count"] == 3)
         state = session.snapshot()
         self.assertEqual([item["value"] for item in state["readings"]], ["D1-raw", " POSITION "])
@@ -117,7 +127,7 @@ class ScannerSessionTests(unittest.TestCase):
             },
         )
         session.start()
-        reader.values.put(["accepted", "raw rejected"])
+        reader.values.put(_scan_lines("accepted", "raw rejected"))
         self.wait_for(lambda: session.snapshot()["count"] == 2)
         readings = session.snapshot()["readings"]
         self.assertEqual(readings[0]["value"], "raw rejected")
@@ -138,7 +148,7 @@ class ScannerSessionTests(unittest.TestCase):
 
         session = ScannerSession(lambda: reader, reading_policy=policy)
         session.start()
-        reader.values.put(["bad", "good"])
+        reader.values.put(_scan_lines("bad", "good"))
         self.wait_for(lambda: session.snapshot()["count"] == 2)
         readings = session.snapshot()["readings"]
         self.assertEqual(readings[1]["classification"], "TECHNICAL_ERROR")
@@ -160,7 +170,7 @@ class ScannerSessionTests(unittest.TestCase):
             listener_error_handler=lambda exc: observed.append(str(exc)),
         )
         session.start()
-        reader.values.put(["one", "two"])
+        reader.values.put(_scan_lines("one", "two"))
         self.wait_for(lambda: session.snapshot()["count"] == 2)
         self.assertIn("RuntimeError: capture unavailable", session.snapshot()["listener_error"])
         self.assertEqual(observed, ["capture unavailable", "capture unavailable"])
@@ -176,7 +186,7 @@ class ScannerSessionTests(unittest.TestCase):
         first.values.put(OSError("device disconnected"))
         self.wait_for(lambda: first.closed.is_set())
         self.wait_for(lambda: session.snapshot()["scanner_state"] == "connected")
-        second.values.put(["reconnected raw"])
+        second.values.put(_scan_lines("reconnected raw"))
         self.wait_for(lambda: session.snapshot()["count"] == 1)
         self.assertEqual(session.snapshot()["readings"][0]["value"], "reconnected raw")
         session.stop()
@@ -200,24 +210,32 @@ class SerialLineReaderTests(unittest.TestCase):
         reader._buffer = bytearray()
         return reader
 
-    def read_chunks(self, *chunks: bytes) -> list[list[str]]:
+    def read_chunks(self, *chunks: bytes) -> list[list[RawScanLine]]:
         reader = self.reader()
         with patch("scanner_service.select.select", return_value=([123], [], [])), patch(
             "scanner_service.os.read", side_effect=chunks
         ):
             return [reader.read(0) for _ in chunks]
 
+    def payloads(self, readings: list[RawScanLine]) -> list[bytes]:
+        return [line.payload for line in readings]
+
     def test_lf_cr_and_crlf_delimiters(self) -> None:
-        self.assertEqual(self.read_chunks(b"one\ntwo\n")[0], ["one", "two"])
-        self.assertEqual(self.read_chunks(b"one\rtwo\r")[0], ["one", "two"])
-        self.assertEqual(self.read_chunks(b"one\r\ntwo\r\n")[0], ["one", "two"])
+        self.assertEqual(self.payloads(self.read_chunks(b"one\ntwo\n")[0]), [b"one", b"two"])
+        self.assertEqual(self.payloads(self.read_chunks(b"one\rtwo\r")[0]), [b"one", b"two"])
+        self.assertEqual(
+            self.payloads(self.read_chunks(b"one\r\ntwo\r\n")[0]),
+            [b"one", b"two"],
+        )
 
     def test_multiple_and_fragmented_chunks_preserve_raw_content(self) -> None:
         readings = self.read_chunks(b" first ", b" value\rsecond\nthird", b"\r\n")
-        self.assertEqual(readings, [[], [" first  value", "second"], ["third"]])
+        self.assertEqual(self.payloads(readings[0]), [])
+        self.assertEqual(self.payloads(readings[1]), [b" first  value", b"second"])
+        self.assertEqual(self.payloads(readings[2]), [b"third"])
 
-    def test_invalid_utf8_uses_replacement_character(self) -> None:
-        self.assertEqual(self.read_chunks(b"raw-\xff\n")[0], ["raw-\ufffd"])
+    def test_invalid_utf8_payload_preserved_as_bytes(self) -> None:
+        self.assertEqual(self.payloads(self.read_chunks(b"raw-\xff\n")[0]), [b"raw-\xff"])
 
     def test_eof_is_reported_as_disconnect(self) -> None:
         reader = self.reader()
@@ -227,13 +245,14 @@ class SerialLineReaderTests(unittest.TestCase):
             with self.assertRaisesRegex(ConnectionError, "reached EOF"):
                 reader.read(0)
 
-    def test_buffer_limit_clears_partial_data(self) -> None:
+    def test_buffer_limit_raises_transport_error_with_partial_payload(self) -> None:
         reader = self.reader()
         with patch("scanner_service.select.select", return_value=([123], [], [])), patch(
             "scanner_service.os.read", return_value=b"x" * 8193
         ):
-            with self.assertRaisesRegex(ValueError, "exceeds 8192"):
+            with self.assertRaises(SerialTransportError) as ctx:
                 reader.read(0)
+        self.assertEqual(len(ctx.exception.partial_payload), 8193)
         self.assertEqual(reader._buffer, bytearray())
 
 

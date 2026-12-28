@@ -40,6 +40,7 @@ from inventory_context import (
 )
 from package_upload_store import PackageUploadStore
 from recognition import RecognitionService, SelectionError
+from raw_capture_store import RawCaptureEventStore
 from scanner_service import Reading, ScannerSession, SerialLineReader
 from session_package_upload import (
     PackageUploadError,
@@ -1052,6 +1053,8 @@ def build_session(
     baud_rate: int,
     max_readings: int,
     reading_policy: Callable[[str], dict[str, object]] | None = None,
+    raw_capture_handler: Callable[..., str] | None = None,
+    raw_transport_handler: Callable[..., None] | None = None,
     reading_listener: Callable[[Reading], None] | None = None,
     listener_error_handler: Callable[[Exception], None] | None = None,
 ) -> ScannerSession:
@@ -1069,6 +1072,8 @@ def build_session(
         factory,
         max_readings=max_readings,
         reading_policy=reading_policy,
+        raw_capture_handler=raw_capture_handler,
+        raw_transport_handler=raw_transport_handler,
         reading_listener=reading_listener,
         listener_error_handler=listener_error_handler,
     )
@@ -1228,11 +1233,22 @@ def main() -> None:
     except CameraConfigurationError as exc:
         raise SystemExit(f"Camera configuration error: {exc}") from exc
     session_store = CaptureSessionStore(sessions_directory)
+    raw_events_directory = Path(
+        os.environ.get(
+            "DINAMIC_RAW_CAPTURE_DIRECTORY",
+            str(export_directory.parent / "raw-capture-events"),
+        )
+    )
+    device_id = (
+        os.environ.get("DINAMIC_DEVICE_ID") or "raspberry-scanner"
+    ).strip()
+    raw_event_store = RawCaptureEventStore(raw_events_directory, device_id)
     capture_service = CaptureService(
         recognition_service,
         export_directory,
         camera=camera,
         session_store=session_store,
+        raw_event_store=raw_event_store,
         photos_root=photos_root,
     )
     from session_package_upload import (
@@ -1247,6 +1263,8 @@ def main() -> None:
         args.baud_rate,
         args.max_readings,
         recognition_service.process,
+        capture_service.ingest_serial_line,
+        capture_service.report_serial_transport_error,
         capture_service.record,
         capture_service.report_listener_error,
     )

@@ -16,6 +16,8 @@ def install_test_inventory_context(
     os.environ.pop("DINAMIC_INVENTORY_CONTEXT_PATH", None)
     os.environ.pop("DINAMIC_INVENTORY_CONFIG_PATH", None)
     os.environ.pop("DINAMIC_INVENTORY_ID", None)
+    os.environ.pop("DINAMIC_BACKEND_URL", None)
+    os.environ.pop("DINAMIC_DEVICE_TOKEN", None)
     path = root / "inventory-context.json"
     aisles = [{"aisle_id": aisle_id, "aisle_code": aisle_code}]
     for code, row_id in extra_aisles or []:
