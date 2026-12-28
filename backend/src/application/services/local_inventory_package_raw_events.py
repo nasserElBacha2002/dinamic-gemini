@@ -261,7 +261,7 @@ def parse_raw_events_jsonl(
     photo_absent = 0
     for event_id in order:
         row = physical[event_id]
-        enrichment = enrichments.get(event_id)
+        enrichment_row = enrichments.get(event_id)
         payload, payload_b64 = _payload_bytes_from_row(row)
         payload_text = row.get("payload_text")
         payload_utf8_valid = _payload_utf8_valid_from_row(row)
@@ -270,20 +270,20 @@ def parse_raw_events_jsonl(
         accepted: bool | None = None
         recognition_error = None
         recognition = None
-        if enrichment is not None:
-            capture_photo_id = str(enrichment.get("capture_photo_id") or "").strip() or None
-            classification_raw = enrichment.get("classification")
+        if enrichment_row is not None:
+            capture_photo_id = str(enrichment_row.get("capture_photo_id") or "").strip() or None
+            classification_raw = enrichment_row.get("classification")
             classification = (
                 str(classification_raw).strip() if classification_raw is not None else None
             ) or None
-            accepted_raw = enrichment.get("accepted")
+            accepted_raw = enrichment_row.get("accepted")
             if isinstance(accepted_raw, bool):
                 accepted = accepted_raw
-            recognition_error_raw = enrichment.get("recognition_error")
+            recognition_error_raw = enrichment_row.get("recognition_error")
             recognition_error = (
                 str(recognition_error_raw) if recognition_error_raw is not None else None
             )
-            rec = enrichment.get("recognition")
+            rec = enrichment_row.get("recognition")
             recognition = rec if isinstance(rec, dict) else None
         if classification:
             classification_counts[classification] += 1
