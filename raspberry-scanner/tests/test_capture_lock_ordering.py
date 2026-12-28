@@ -73,5 +73,45 @@ class CaptureLockOrderingTests(unittest.TestCase):
         self.assertFalse(finisher.is_alive())
 
 
+class OwnershipCamera:
+    def __init__(self) -> None:
+        self.open_started = threading.Event()
+        self.release_first_open = threading.Event()
+        self.close_calls = 0
+        self.open_calls = 0
+        self._open = False
+
+    def open_capture_session(self) -> None:
+        self.open_calls += 1
+        self.open_started.set()
+        if self.open_calls == 1:
+            self.release_first_open.wait(timeout=3.0)
+        self._open = True
+
+    def close_capture_session(self) -> None:
+        self.close_calls += 1
+        self._open = False
+
+    def capture_jpeg_timed(self):
+        raise RuntimeError("not used")
+
+
+class CaptureStaleOpenTests(unittest.TestCase):
+    def test_stale_open_does_not_close_new_session_camera(self) -> None:
+        camera = OwnershipCamera()
+        export_dir = Path(__file__).resolve().parents[1] / "_exports_stale_open"
+        capture = CaptureService(FakeRecognition(), export_dir, camera=camera)
+        capture.start("A1")
+        self.assertTrue(camera.open_started.wait(timeout=3.0))
+        capture.finish()
+        closes_after_a = camera.close_calls
+        capture.start("B2")
+        camera.release_first_open.set()
+        threading.Event().wait(0.5)
+        self.assertEqual(camera.close_calls, closes_after_a)
+        self.assertTrue(camera._open)
+        capture.finish()
+
+
 if __name__ == "__main__":
     unittest.main()

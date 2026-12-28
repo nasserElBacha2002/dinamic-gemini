@@ -1,40 +1,32 @@
-# DIN-740–748 — Corrections round 5 (P0/P1 closure)
+# DIN-740–748 — Cierre ronda 6 (tres correcciones finales)
 
 | ID | Tema | Causa raíz | Solución | Tests | Resultado |
 |----|------|------------|----------|-------|-----------|
-| P0-01 | Fragmentos RAW grandes | `_recover_jsonl_tail_locked` / `_complete_prefix_byte_length_locked` limitaban la búsqueda del último `\n` a 256 KiB; si no había salto en la ventana, `prefix_len=0` truncaba todo el archivo | Escaneo hacia atrás por bloques (`_find_last_newline_offset_locked`), sufijo incompleto completo (`_read_incomplete_suffix_locked`), forense atómica antes de truncar | `test_raw_large_tail_recovery.py`, `test_raw_crash_safe_recovery.py` | Ejecutado OK |
-| P0-02 | UTF-8/JSON intermedio | Decodificación UTF-8 del archivo o del rango entero devolvía conjunto vacío / delta cero | Parsing JSONL por línea en bytes (`_split_complete_jsonl_lines`, `_parse_jsonl_line_bytes`), conteo de errores + blobs forenses por línea; índice incremental alineado a límites de línea | `test_raw_utf8_corruption_parse.py`, `test_raw_index_failure_chain.py` | Ejecutado OK |
-| P1-01 | Inversión de locks cámara | `finish()` cerraba cámara bajo `_lock`; apertura async tomaba `_camera_io_lock` luego `_lock` | Cierre fuera de `_lock`; epoch bajo `_lock` y I/O solo bajo `_camera_io_lock`; cierre obsoleto sin invertir orden | `test_capture_lock_ordering.py`, `test_capture_camera_epoch.py` | Ejecutado OK |
-| P1-02 | JSONL entre bloques | Lectura inversa por bloques decodificaba cada chunk por separado | Iterador común `_iter_jsonl_line_bytes_backward_locked` con carry entre bloques | `test_raw_block_boundary_reader.py` | Ejecutado OK |
+| C01 | Paginación RAW | `_rows_from_backward_lines_locked` invertía el orden (más antiguo primero) y `scan_budget` truncaba líneas | Lista en orden descendente (monitor); paginación por `offset/limit` sin techo artificial de líneas | `test_raw_pagination.py` | OK |
+| C02 | Ciclo de vida cámara | Apertura obsoleta podía `close` la cámara de una sesión nueva | Tras abrir: reclamar solo si epoch vigente; cierre tardío solo si no hay `owner` más nuevo | `test_capture_lock_ordering.py`, `test_capture_camera_epoch.py` | OK |
+| C03 | Exportación recuperada | `_count_jsonl_records` sobre bytes crudos + forense no idempotente | `build_export_jsonl_bytes` (válidos solamente); manifest `integrity_recovered`; forense por offset+hash | `test_raw_recovered_export.py` | OK |
 
-Baseline auditado (inicio ronda 5): `bb2ec389758d625821d680540255d63196805ea8`.
+Baseline ronda 6: `7600b06fb5a3e989cb9d614d27f627439dbb77b1`.
 
-## Validaciones de software (ejecutadas)
+## Validaciones ejecutadas
 
 ```bash
 python3 -m compileall raspberry-scanner -q
 python3 -m unittest discover -s raspberry-scanner/tests -q
-# 284 ran, OK (2 skipped)
+# 293 OK (2 skipped)
+DINAMIC_E2E_PHYSICAL_COUNT=1000 python3 -m unittest raspberry-scanner.tests.test_raw_e2e_circuit -q
 ```
 
-## Benchmarks
+## Pendiente externo / físico
 
-No re-ejecutados en esta ronda (sin regresión de IO de append en tests de presupuesto existentes). Referencia previa: `review/din-740-748-round3-benchmarks.txt`.
-
-## CI
-
-Consultar GitHub Actions del PR #272 tras push de esta ronda.
-
-## Pendiente externo
-
-- SQL Server: migraciones 0116/0117, importación/persistencia real
+- Raspberry Pi 4 + GM65-S + Camera v2 (DIN-748)
+- SQL Server 0116/0117, importación real
 - Playwright multi-resolución
-- Raspberry Pi 4 + GM65-S + Camera Module v2 (protocolo físico DIN-748)
 
-## Veredicto ronda 5
+## Veredicto
 
-**CODE READY — PHYSICAL/EXTERNAL VALIDATION PENDING** (sin defectos P0/P1 conocidos en el alcance tras suite local).
+**CODE READY — PHYSICAL/EXTERNAL VALIDATION PENDING**
 
 ---
 
-Histórico: ronda 4 (`bb2ec389`), ronda 3 (`a758e018`), ver secciones anteriores en git.
+Histórico: ronda 5 (`7600b06f`), ronda 4 (`bb2ec389`), ver git.

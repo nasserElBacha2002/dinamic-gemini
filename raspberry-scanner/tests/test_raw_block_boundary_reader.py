@@ -81,7 +81,7 @@ class RawBlockBoundaryReaderTests(unittest.TestCase):
         canonical = _canonical_physical_ids(store, _SESSION)
         merged = store.recent_merged_physical(_SESSION, limit=len(canonical))
         seen = [m.event_id for m in merged]
-        self.assertEqual(seen, canonical)
+        self.assertEqual(seen, list(reversed(canonical)))
         self.assertIn("split", seen)
 
     def test_utf8_multibyte_split_across_blocks(self) -> None:
