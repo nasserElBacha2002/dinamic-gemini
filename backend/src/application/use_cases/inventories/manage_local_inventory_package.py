@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import shutil
 import tempfile
@@ -50,6 +49,9 @@ from src.application.services.local_inventory_package_parser import (
     ParsedLocalInventoryPackage,
     parse_local_inventory_package,
 )
+from src.application.services.local_inventory_package_raw_events import (
+    ParsedRawPhysicalEvent,
+)
 from src.application.services.local_inventory_package_row_gate import assert_package_csv_rows_ready
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
 from src.domain.assets.entities import SourceAsset
@@ -74,6 +76,7 @@ from src.domain.local_inventory_package.entities import (
     LocalInventoryPackage,
     LocalInventoryPackagePhoto,
     LocalInventoryPackageRawEvent,
+    package_replay_identity,
 )
 from src.domain.local_inventory_package.errors import (
     PACKAGE_INVENTORY_MISMATCH,
@@ -154,8 +157,12 @@ class PreviewLocalInventoryPackage:
             inventory_id=inventory_id, export_id=parsed.export_id
         )
         if existing is not None:
-            existing_fp = existing.package_checksum_sha256 or existing.csv_checksum_sha256
-            new_fp = parsed.package_checksum_sha256 or parsed.csv_checksum_sha256
+            existing_fp = package_replay_identity(
+                existing.package_checksum_sha256, existing.csv_checksum_sha256
+            )
+            new_fp = package_replay_identity(
+                parsed.package_checksum_sha256, parsed.csv_checksum_sha256
+            )
             if existing_fp != new_fp:
                 raise LocalInventoryPackageImportError(
                     "LOCAL_INVENTORY_PACKAGE_EXPORT_CONFLICT",
@@ -236,6 +243,7 @@ class PreviewLocalInventoryPackage:
             csv_import=csv_record,
             raw_event_count=len(parsed.raw_events),
             raw_events_checksum_sha256=parsed.raw_events_checksum_sha256,
+            raw_events_jsonl=parsed.raw_events_bytes,
             raw_events=_raw_events_from_parsed(package_id, parsed),
         )
         if parsed.raw_events_bytes:
@@ -1062,41 +1070,35 @@ def _raw_events_from_parsed(
     session_id = parsed.capture_session_id or ""
     events: list[LocalInventoryPackageRawEvent] = []
     for event in parsed.raw_events:
+        if not isinstance(event, ParsedRawPhysicalEvent):
+            raise LocalInventoryPackageImportError(
+                "PACKAGE_RAW_EVENTS_CORRUPT",
+                "parsed raw event must be ParsedRawPhysicalEvent",
+            )
         events.append(
             LocalInventoryPackageRawEvent(
                 id=str(uuid.uuid4()),
                 package_id=package_id,
                 inventory_id=parsed.inventory_id,
                 export_id=parsed.export_id,
-                capture_session_id=getattr(event, "capture_session_id", None) or session_id,
+                capture_session_id=event.capture_session_id or session_id,
                 event_id=event.event_id,
-                sequence=int(event.sequence),
-                scanner_sequence=getattr(event, "scanner_sequence", None),
-                received_at_utc=str(getattr(event, "received_at_utc", "") or ""),
-                record_type=str(getattr(event, "record_type", "PHYSICAL") or "PHYSICAL"),
-                payload_bytes_b64=str(getattr(event, "payload_bytes_b64", "") or ""),
-                payload_text=getattr(event, "payload_text", None),
-                payload_utf8_valid=bool(getattr(event, "payload_utf8_valid", True)),
-                payload_sha256=str(getattr(event, "payload_sha256", "") or ""),
-                transport_kind=getattr(event, "transport_kind", None),
-                transport_detail=getattr(event, "transport_detail", None),
-                classification=getattr(event, "classification", None),
-                accepted=getattr(event, "accepted", None),
-                capture_photo_id=getattr(event, "capture_photo_id", None),
-                photo_status=str(getattr(event, "photo_status", "ABSENT") or "ABSENT"),
-                recognition_error=getattr(event, "recognition_error", None),
-                original_json=str(getattr(event, "original_json", "") or ""),
+                sequence=event.sequence,
+                scanner_sequence=event.scanner_sequence,
+                received_at_utc=event.received_at_utc,
+                record_type=event.record_type,
+                payload_bytes_b64=event.payload_bytes_b64,
+                payload_text=event.payload_text,
+                payload_utf8_valid=event.payload_utf8_valid,
+                payload_sha256=event.payload_sha256,
+                transport_kind=event.transport_kind,
+                transport_detail=event.transport_detail,
+                classification=event.classification,
+                accepted=event.accepted,
+                capture_photo_id=event.capture_photo_id,
+                photo_status=event.photo_status,
+                recognition_error=event.recognition_error,
+                original_json=event.original_json,
             )
         )
     return tuple(events)
-
-
-def package_content_fingerprint(parsed: ParsedLocalInventoryPackage) -> str:
-    photo_part = ",".join(f"{p.capture_photo_id}:{p.sha256}" for p in parsed.photos)
-    raw = (
-        f"pkg-v{parsed.package_version}|{parsed.freeze_id or ''}|"
-        f"{parsed.csv_checksum_sha256}|{photo_part}"
-    )
-    if parsed.raw_events_checksum_sha256:
-        raw = f"{raw}|raw:{parsed.raw_events_checksum_sha256}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

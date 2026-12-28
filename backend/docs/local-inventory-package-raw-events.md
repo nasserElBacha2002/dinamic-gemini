@@ -28,16 +28,28 @@ No simultaneous device upgrade is required. Missing RAW is not an error.
 
 ## Manifest `raw_events` (schema_version 1)
 
-Declared only when the JSONL file is included:
+Declared only when the JSONL file is included. When `raw_events.jsonl` is present,
+`manifest.raw_events` **must** be an object and these fields are required:
 
-- `physical_event_count` — PHYSICAL + TRANSPORT rows
-- `raw_record_count` — all JSONL records including ENRICHMENT
-- `classification_counts` — counts of enrichment `classification` values only
+- `checksum_sha256` — 64-character lowercase/hex sha256 of the JSONL bytes (must match)
+- `physical_event_count` — PHYSICAL + TRANSPORT rows (must match parse)
+- `raw_record_count` — all JSONL records including ENRICHMENT (must match parse)
+- `classification_counts` — counts of enrichment `classification` values only (must match)
+
+Raspberry export always sends these fields. Absent, empty, or mismatched values
+are a parse error (`PACKAGE_MANIFEST_INVALID` / `PACKAGE_RAW_EVENTS_CHECKSUM_MISMATCH`
+/ `PACKAGE_RAW_EVENTS_COUNT_MISMATCH`). Altered JSONL with the checksum omitted
+does not parse.
+
+Optional, validated when present:
+
 - `photo_complete_event_count` / `photo_failed_event_count` / `photo_absent_event_count`
 - `productive_row_count` — CSV `LOCAL_CODE_SCAN` rows, not assumed equal to physical events
-- `checksum_sha256` of the JSONL bytes
 
 Statistics are never invented. Events without enrichment do not contribute a classification.
+Duplicate ENRICHMENT for the same `event_id` is rejected (append-only). PHYSICAL/TRANSPORT
+rows require valid `payload_bytes_b64` (no empty-payload invention). Envelope
+`capture_session_id` and each physical event session id are required and must match.
 
 ## Physical events vs productive results
 
@@ -60,10 +72,20 @@ Migration `0116_din735_package_raw_events.sql` adds:
 - `local_inventory_packages.raw_events_checksum_sha256`
 - `local_inventory_package_raw_events` (unique `(inventory_id, export_id, event_id)`)
 
-Rollback: `0116_din735_package_raw_events.down.sql` drops the table and columns.
+Migration `0117_din735_package_raw_events_jsonl.sql` adds:
+
+- `local_inventory_packages.raw_events_jsonl` — original JSONL UTF-8 text (PHYSICAL +
+  ENRICHMENT). Survives confirm; staging `raw_events.jsonl` is not the durable store.
+
+Per-event rows remain queryable. Byte-for-byte recovery after confirm uses
+`raw_events_jsonl`, not `original_json` (PHYSICAL line only).
+
+Rollback: `0116_din735_package_raw_events.down.sql` drops the table and 0116 columns.
+`0117_din735_package_raw_events_jsonl.down.sql` drops `raw_events_jsonl`.
 Existing CSV/package rows are unchanged.
 
-Preview stores RAW evidence even when the CSV has no productive rows.
+Preview stores RAW evidence even when the CSV has no productive rows. Preview/confirm
+do not report success if persisting the JSONL failed when the ZIP contained it.
 Confirm still uses `PACKAGE_NO_PRODUCTIVE_ROWS` and does **not** mark a productive
 inventory confirmed from RAW-only evidence. Rejected labels never become products
 and do not create empty positions (DIN-686 / DIN-690).
@@ -72,8 +94,9 @@ and do not create empty positions (DIN-686 / DIN-690).
 
 The parser rejects:
 
-- checksum / size mismatches
+- checksum / size mismatches, including omitted or empty RAW checksum
 - undeclared ZIP entries and path traversal
-- duplicate `event_id` / physical `sequence`
+- duplicate `event_id` / physical `sequence` / duplicate ENRICHMENT for an event
 - enrichment that references an unknown event or undeclared photo
-- `capture_session_id` that does not match the package envelope
+- missing envelope or physical `capture_session_id`, or a session mismatch
+- PHYSICAL/TRANSPORT rows without valid `payload_bytes_b64`

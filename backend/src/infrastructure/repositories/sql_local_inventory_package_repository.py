@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 
+import pyodbc
+
 from src.application.ports.local_csv_import_repository import LocalCsvImportRepository
 from src.application.ports.local_inventory_package_repository import (
     PackageConfirmEvidenceStager,
@@ -28,6 +30,7 @@ from src.domain.local_inventory_package.entities import (
     LocalInventoryPackage,
     LocalInventoryPackagePhoto,
     LocalInventoryPackageRawEvent,
+    package_replay_identity,
 )
 from src.domain.local_inventory_package.errors import (
     PACKAGE_EXPORT_CONFLICT,
@@ -45,6 +48,44 @@ from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.observability.package_confirm import log_confirm_stage
 
 logger = logging.getLogger(__name__)
+
+_PACKAGE_EXPORT_UNIQUE = "ux_local_inventory_packages_inventory_export"
+
+
+def _is_package_export_unique_violation(exc: pyodbc.IntegrityError) -> bool:
+    return _PACKAGE_EXPORT_UNIQUE in str(exc).lower()
+
+
+def _jsonl_param(data: bytes) -> str | None:
+    if not data:
+        return None
+    return data.decode("utf-8")
+
+
+def _jsonl_from_db(value: object) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return str(value).encode("utf-8")
+
+
+def _assert_same_package_content(
+    existing: LocalInventoryPackage, record: LocalInventoryPackage
+) -> None:
+    if package_replay_identity(
+        existing.package_checksum_sha256, existing.csv_checksum_sha256
+    ) != package_replay_identity(
+        record.package_checksum_sha256, record.csv_checksum_sha256
+    ):
+        raise LocalInventoryPackageImportError(
+            PACKAGE_EXPORT_CONFLICT,
+            "export_id already exists with different package content",
+        )
 
 
 def _utc(value: object) -> datetime:
@@ -188,6 +229,7 @@ def _package_from_db(
             if getattr(row, "raw_events_checksum_sha256", None) is not None
             else None
         ),
+        raw_events_jsonl=_jsonl_from_db(getattr(row, "raw_events_jsonl", None)),
         raw_events=raw_events,
     )
 
@@ -197,7 +239,7 @@ _PKG_COLS = (
     "package_checksum_sha256, csv_checksum_sha256, expected_photo_count, included_photo_count, "
     "aisle_id, capture_session_id, freeze_id, staging_dir, confirmed_at, confirmed_by_user_id, "
     "materialization_owner, materialization_lease_expires_at, fencing_version, "
-    "created_at, updated_at, raw_event_count, raw_events_checksum_sha256"
+    "created_at, updated_at, raw_event_count, raw_events_checksum_sha256, raw_events_jsonl"
 )
 
 
@@ -238,16 +280,21 @@ class SqlLocalInventoryPackageRepository:
             inventory_id=record.inventory_id, export_id=record.export_id
         )
         if existing is not None:
-            if (existing.package_checksum_sha256 or existing.csv_checksum_sha256) != (
-                record.package_checksum_sha256 or record.csv_checksum_sha256
-            ):
-                raise LocalInventoryPackageImportError(
-                    PACKAGE_EXPORT_CONFLICT,
-                    "export_id already exists with different package content",
-                )
+            _assert_same_package_content(existing, record)
             return existing
-        with sql_repository_cursor(self._client) as cur:  # type: ignore[arg-type]
-            self._persist(cur, record)
+        try:
+            with sql_repository_cursor(self._client) as cur:  # type: ignore[arg-type]
+                self._persist(cur, record)
+        except pyodbc.IntegrityError as exc:
+            if not _is_package_export_unique_violation(exc):
+                raise
+            existing = self.get_by_export_id(
+                inventory_id=record.inventory_id, export_id=record.export_id
+            )
+            if existing is None:
+                raise
+            _assert_same_package_content(existing, record)
+            return existing
         return self.get_by_id(record.id) or record
 
     def replace_staged_package(self, record: LocalInventoryPackage) -> LocalInventoryPackage:
@@ -815,14 +862,19 @@ class SqlLocalInventoryPackageRepository:
         return replace(pkg, csv_import=csv_import)
 
     def _persist(self, cur: object, record: LocalInventoryPackage) -> None:
+        if record.raw_events and not record.raw_events_jsonl:
+            raise LocalInventoryPackageImportError(
+                "PACKAGE_RAW_EVENTS_MISSING",
+                "package with raw events is missing durable jsonl bytes",
+            )
         cur.execute(  # type: ignore[attr-defined]
             "INSERT INTO local_inventory_packages "
             "(id, inventory_id, export_id, csv_import_id, package_kind, package_version, status, "
             "package_checksum_sha256, csv_checksum_sha256, expected_photo_count, "
             "included_photo_count, aisle_id, capture_session_id, freeze_id, staging_dir, "
             "confirmed_at, confirmed_by_user_id, created_at, updated_at, "
-            "raw_event_count, raw_events_checksum_sha256) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "raw_event_count, raw_events_checksum_sha256, raw_events_jsonl) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record.id,
                 record.inventory_id,
@@ -845,6 +897,7 @@ class SqlLocalInventoryPackageRepository:
                 record.updated_at,
                 record.raw_event_count,
                 record.raw_events_checksum_sha256,
+                _jsonl_param(record.raw_events_jsonl),
             ),
         )
         for photo in record.photos:

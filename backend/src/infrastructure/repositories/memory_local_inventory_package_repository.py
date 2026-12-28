@@ -14,7 +14,10 @@ from src.application.ports.local_inventory_package_repository import (
 )
 from src.domain.local_csv_import.entities import LocalCsvImport, LocalCsvImportRow
 from src.domain.local_csv_import.errors import CONFLICT_POLICIES
-from src.domain.local_inventory_package.entities import LocalInventoryPackage
+from src.domain.local_inventory_package.entities import (
+    LocalInventoryPackage,
+    package_replay_identity,
+)
 from src.domain.local_inventory_package.errors import (
     PACKAGE_EXPORT_CONFLICT,
     PACKAGE_NOT_FOUND,
@@ -49,7 +52,11 @@ class MemoryLocalInventoryPackageRepository:
                     existing.inventory_id == record.inventory_id
                     and existing.export_id == record.export_id
                 ):
-                    if existing.package_checksum_sha256 != record.package_checksum_sha256:
+                    if package_replay_identity(
+                        existing.package_checksum_sha256, existing.csv_checksum_sha256
+                    ) != package_replay_identity(
+                        record.package_checksum_sha256, record.csv_checksum_sha256
+                    ):
                         raise LocalInventoryPackageImportError(
                             PACKAGE_EXPORT_CONFLICT,
                             "export_id already exists with different package content",

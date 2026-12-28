@@ -80,4 +80,13 @@ class LocalInventoryPackage:
     csv_import: LocalCsvImport | None = None
     raw_event_count: int = 0
     raw_events_checksum_sha256: str | None = None
+    raw_events_jsonl: bytes = b""
     raw_events: tuple[LocalInventoryPackageRawEvent, ...] = field(default_factory=tuple)
+
+
+def package_replay_identity(
+    package_checksum_sha256: str | None,
+    csv_checksum_sha256: str,
+) -> str:
+    """Checksum used to decide whether a replay of the same export_id is the same package."""
+    return package_checksum_sha256 or csv_checksum_sha256

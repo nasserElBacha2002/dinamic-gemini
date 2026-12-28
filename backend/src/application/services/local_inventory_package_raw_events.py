@@ -16,6 +16,13 @@ ALLOWED_RECORD_TYPES = frozenset({"PHYSICAL", "TRANSPORT", "ENRICHMENT"})
 PHOTO_STATUSES = frozenset({"COMPLETE", "FAILED", "ABSENT", "PENDING"})
 RAW_EVENTS_SCHEMA_VERSION = 1
 RAW_EVENTS_FILENAME = "raw_events.jsonl"
+_SHA256_HEX_LEN = 64
+_REQUIRED_COUNT_KEYS = ("physical_event_count", "raw_record_count")
+_OPTIONAL_COUNT_KEYS = (
+    "photo_complete_event_count",
+    "photo_failed_event_count",
+    "photo_absent_event_count",
+)
 
 
 @dataclass(frozen=True)
@@ -32,7 +39,7 @@ class ParsedRawPhysicalEvent:
     payload_sha256: str
     transport_kind: str | None
     transport_detail: str | None
-    capture_session_id: str | None
+    capture_session_id: str
     device_id: str | None
     classification: str | None
     accepted: bool | None
@@ -60,20 +67,77 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _payload_bytes_from_row(row: dict[str, Any]) -> bytes:
+def _is_sha256_hex(value: str) -> bool:
+    if len(value) != _SHA256_HEX_LEN:
+        return False
+    return all(ch in "0123456789abcdef" for ch in value)
+
+
+def _payload_bytes_from_row(row: dict[str, Any]) -> tuple[bytes, str]:
     b64 = row.get("payload_bytes_b64")
-    if isinstance(b64, str) and b64:
-        try:
-            return base64.b64decode(b64.encode("ascii"), validate=True)
-        except (ValueError, UnicodeEncodeError) as exc:
-            raise LocalInventoryPackageError(
-                "PACKAGE_RAW_EVENT_PAYLOAD_INVALID",
-                "payload_bytes_b64 is not valid base64",
-            ) from exc
-    text = row.get("payload_text")
-    if isinstance(text, str):
-        return text.encode("utf-8")
-    return b""
+    if not isinstance(b64, str) or not b64.strip():
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_PAYLOAD_INVALID",
+            "payload_bytes_b64 is required",
+        )
+    try:
+        payload = base64.b64decode(b64.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_PAYLOAD_INVALID",
+            "payload_bytes_b64 is not valid base64",
+        ) from exc
+    return payload, b64
+
+
+def _payload_utf8_valid_from_row(row: dict[str, Any]) -> bool:
+    value = row.get("payload_utf8_valid")
+    if not isinstance(value, bool):
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_PAYLOAD_INVALID",
+            "payload_utf8_valid must be a boolean",
+        )
+    return value
+
+
+def _require_envelope_session(capture_session_id: str | None) -> str:
+    session_id = (capture_session_id or "").strip()
+    if not session_id:
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_SESSION_MISMATCH",
+            "capture_session_id is required when raw_events.jsonl is present",
+        )
+    return session_id
+
+
+def _physical_session_id(row: dict[str, Any], *, event_id: str, envelope_session: str) -> str:
+    session_id = str(row.get("capture_session_id") or "").strip()
+    if not session_id:
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_SESSION_MISMATCH",
+            f"event {event_id} is missing capture_session_id",
+        )
+    if session_id != envelope_session:
+        raise LocalInventoryPackageError(
+            "PACKAGE_RAW_EVENT_SESSION_MISMATCH",
+            f"event {event_id} capture_session_id does not match the package",
+        )
+    return session_id
+
+
+def _manifest_int(section: dict[str, Any], key: str) -> int:
+    if key not in section:
+        raise LocalInventoryPackageError(
+            "PACKAGE_MANIFEST_INVALID",
+            f"manifest.raw_events.{key} is required when raw_events.jsonl is present",
+        )
+    try:
+        return int(section[key])
+    except (TypeError, ValueError) as exc:
+        raise LocalInventoryPackageError(
+            "PACKAGE_MANIFEST_INVALID",
+            f"manifest.raw_events.{key} must be an integer",
+        ) from exc
 
 
 def photo_status_for_event(
@@ -99,6 +163,7 @@ def parse_raw_events_jsonl(
     included_photo_ids: frozenset[str],
     missing_photo_ids: frozenset[str],
 ) -> ParsedRawEvents:
+    envelope_session = _require_envelope_session(capture_session_id)
     try:
         text = jsonl_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -109,6 +174,7 @@ def parse_raw_events_jsonl(
 
     physical: dict[str, dict[str, Any]] = {}
     original_lines: dict[str, str] = {}
+    physical_sessions: dict[str, str] = {}
     enrichments: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     record_count = 0
@@ -161,20 +227,18 @@ def parse_raw_events_jsonl(
                     f"duplicate physical sequence {sequence}",
                 )
             seen_sequences.add(sequence)
-            session_id = str(row.get("capture_session_id") or "").strip() or None
-            if (
-                capture_session_id
-                and session_id
-                and session_id != capture_session_id
-            ):
-                raise LocalInventoryPackageError(
-                    "PACKAGE_RAW_EVENT_SESSION_MISMATCH",
-                    f"event {event_id} capture_session_id does not match the package",
-                )
+            physical_sessions[event_id] = _physical_session_id(
+                row, event_id=event_id, envelope_session=envelope_session
+            )
             physical[event_id] = row
             original_lines[event_id] = line
             order.append(event_id)
         else:
+            if event_id in enrichments:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_RAW_EVENT_DUPLICATE",
+                    f"duplicate enrichment for event_id: {event_id}",
+                )
             enrichments[event_id] = row
 
     for event_id, enrichment in enrichments.items():
@@ -198,14 +262,9 @@ def parse_raw_events_jsonl(
     for event_id in order:
         row = physical[event_id]
         enrichment = enrichments.get(event_id)
-        payload = _payload_bytes_from_row(row)
-        b64 = row.get("payload_bytes_b64")
-        payload_b64 = (
-            str(b64)
-            if isinstance(b64, str) and b64
-            else base64.b64encode(payload).decode("ascii")
-        )
+        payload, payload_b64 = _payload_bytes_from_row(row)
         payload_text = row.get("payload_text")
+        payload_utf8_valid = _payload_utf8_valid_from_row(row)
         capture_photo_id = None
         classification = None
         accepted: bool | None = None
@@ -256,7 +315,7 @@ def parse_raw_events_jsonl(
                 payload_bytes=payload,
                 payload_bytes_b64=payload_b64,
                 payload_text=str(payload_text) if isinstance(payload_text, str) else None,
-                payload_utf8_valid=bool(row.get("payload_utf8_valid", True)),
+                payload_utf8_valid=payload_utf8_valid,
                 payload_sha256=_sha256_hex(payload),
                 transport_kind=(
                     str(row["transport_kind"]) if row.get("transport_kind") is not None else None
@@ -266,11 +325,7 @@ def parse_raw_events_jsonl(
                     if row.get("transport_detail") is not None
                     else None
                 ),
-                capture_session_id=(
-                    str(row["capture_session_id"]).strip()
-                    if row.get("capture_session_id")
-                    else None
-                ),
+                capture_session_id=physical_sessions[event_id],
                 device_id=str(row["device_id"]).strip() if row.get("device_id") else None,
                 classification=classification,
                 accepted=accepted,
@@ -306,34 +361,57 @@ def validate_raw_events_manifest(
             "manifest.raw_events must be an object when raw_events.jsonl is present",
         )
     declared_checksum = str(section.get("checksum_sha256") or "").strip().lower()
-    if declared_checksum and declared_checksum != parsed.checksum_sha256:
+    if not _is_sha256_hex(declared_checksum):
+        raise LocalInventoryPackageError(
+            "PACKAGE_MANIFEST_INVALID",
+            "manifest.raw_events.checksum_sha256 must be a 64-character sha256 hex digest",
+        )
+    if declared_checksum != parsed.checksum_sha256:
         raise LocalInventoryPackageError(
             "PACKAGE_RAW_EVENTS_CHECKSUM_MISMATCH",
             "raw_events.jsonl checksum does not match manifest",
         )
-    for key, actual in (
-        ("physical_event_count", parsed.physical_event_count),
-        ("raw_record_count", parsed.raw_record_count),
-        ("photo_complete_event_count", parsed.photo_complete_event_count),
-        ("photo_failed_event_count", parsed.photo_failed_event_count),
-        ("photo_absent_event_count", parsed.photo_absent_event_count),
-    ):
+    required_actuals = {
+        "physical_event_count": parsed.physical_event_count,
+        "raw_record_count": parsed.raw_record_count,
+    }
+    for key in _REQUIRED_COUNT_KEYS:
+        declared = _manifest_int(section, key)
+        if declared != required_actuals[key]:
+            raise LocalInventoryPackageError(
+                "PACKAGE_RAW_EVENTS_COUNT_MISMATCH",
+                f"manifest.raw_events.{key} does not match raw_events.jsonl",
+            )
+    optional_actuals = {
+        "photo_complete_event_count": parsed.photo_complete_event_count,
+        "photo_failed_event_count": parsed.photo_failed_event_count,
+        "photo_absent_event_count": parsed.photo_absent_event_count,
+    }
+    for key in _OPTIONAL_COUNT_KEYS:
         if key not in section:
             continue
-        try:
-            declared = int(section[key])
-        except (TypeError, ValueError) as exc:
-            raise LocalInventoryPackageError(
-                "PACKAGE_MANIFEST_INVALID",
-                f"manifest.raw_events.{key} must be an integer",
-            ) from exc
-        if declared != actual:
+        declared = _manifest_int(section, key)
+        if declared != optional_actuals[key]:
             raise LocalInventoryPackageError(
                 "PACKAGE_RAW_EVENTS_COUNT_MISMATCH",
                 f"manifest.raw_events.{key} does not match raw_events.jsonl",
             )
     declared_classes = section.get("classification_counts")
-    if isinstance(declared_classes, dict) and declared_classes != parsed.classification_counts:
+    if not isinstance(declared_classes, dict):
+        raise LocalInventoryPackageError(
+            "PACKAGE_MANIFEST_INVALID",
+            "manifest.raw_events.classification_counts is required when raw_events.jsonl is present",
+        )
+    normalized: dict[str, int] = {}
+    for class_name, count in declared_classes.items():
+        try:
+            normalized[str(class_name)] = int(count)
+        except (TypeError, ValueError) as exc:
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.raw_events.classification_counts values must be integers",
+            ) from exc
+    if normalized != parsed.classification_counts:
         raise LocalInventoryPackageError(
             "PACKAGE_RAW_EVENTS_COUNT_MISMATCH",
             "manifest.raw_events.classification_counts does not match raw_events.jsonl",

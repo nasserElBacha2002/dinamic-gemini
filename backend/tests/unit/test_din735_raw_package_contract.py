@@ -140,10 +140,18 @@ def _build_zip_with_raw(
     classification_counts: dict[str, int] | None = None,
     extra_entry: str | None = None,
     corrupt_raw_checksum: bool = False,
+    omit_raw_checksum: bool = False,
+    empty_raw_checksum: bool = False,
+    omit_counts: bool = False,
+    omit_classification_counts: bool = False,
     include_photo: bool = True,
     csv_bytes: bytes | None = None,
     missing_photos: list[dict[str, object]] | None = None,
     capture_photo_id: str = "photo-1",
+    inventory_id: str = "inventory-1",
+    aisle_id: str = "aisle-1",
+    export_id: str = "export-pkg-1",
+    capture_session_id: str = "session-1",
 ) -> bytes:
     csv_bytes = csv_bytes if csv_bytes is not None else _csv_bytes()
     file_name = f"0001_{capture_photo_id}.jpg"
@@ -175,14 +183,28 @@ def _build_zip_with_raw(
         )
     status = "COMPLETE" if not missing_photos else "PARTIAL"
     expected = len(photos) + (len(missing_photos) if missing_photos else 0)
+    raw_section: dict[str, object] = {
+        "schema_version": 1,
+        "file_name": "raw_events.jsonl",
+        "checksum_algorithm": "sha256",
+    }
+    if empty_raw_checksum:
+        raw_section["checksum_sha256"] = ""
+    elif not omit_raw_checksum:
+        raw_section["checksum_sha256"] = raw_checksum
+    if not omit_counts:
+        raw_section["physical_event_count"] = physical_event_count
+        raw_section["raw_record_count"] = record_count
+    if not omit_classification_counts:
+        raw_section["classification_counts"] = classification_counts or {}
     manifest = {
         "package_kind": "DINAMIC_LOCAL_AISLE_EXPORT",
         "package_version": 2,
         "status": status,
-        "export_id": "export-pkg-1",
-        "inventory_id": "inventory-1",
-        "aisle_id": "aisle-1",
-        "capture_session_id": "session-1",
+        "export_id": export_id,
+        "inventory_id": inventory_id,
+        "aisle_id": aisle_id,
+        "capture_session_id": capture_session_id,
         "device_id": "device-rpi-1",
         "freeze_id": "freeze-1",
         "row_count": 1 if csv_bytes else 0,
@@ -193,15 +215,7 @@ def _build_zip_with_raw(
         "checksum_sha256": hashlib.sha256(csv_bytes).hexdigest(),
         "package_checksum_sha256": "abc",
         "photos": photos,
-        "raw_events": {
-            "schema_version": 1,
-            "file_name": "raw_events.jsonl",
-            "checksum_sha256": raw_checksum,
-            "checksum_algorithm": "sha256",
-            "physical_event_count": physical_event_count,
-            "raw_record_count": record_count,
-            "classification_counts": classification_counts or {},
-        },
+        "raw_events": raw_section,
     }
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -400,6 +414,110 @@ def test_parse_rejects_checksum_mismatch() -> None:
     assert exc.value.code == "PACKAGE_RAW_EVENTS_CHECKSUM_MISMATCH"
 
 
+def test_parse_rejects_absent_raw_checksum() -> None:
+    jsonl = _raw_jsonl(
+        [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"SKU")]
+    )
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(
+            _build_zip_with_raw(jsonl=jsonl, omit_raw_checksum=True)
+        )
+    assert exc.value.code == "PACKAGE_MANIFEST_INVALID"
+
+
+def test_parse_rejects_empty_raw_checksum() -> None:
+    jsonl = _raw_jsonl(
+        [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"SKU")]
+    )
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(
+            _build_zip_with_raw(jsonl=jsonl, empty_raw_checksum=True)
+        )
+    assert exc.value.code == "PACKAGE_MANIFEST_INVALID"
+
+
+def test_parse_rejects_altered_jsonl_when_checksum_omitted() -> None:
+    altered = _raw_jsonl(
+        [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"TAMPER")]
+    )
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(
+            _build_zip_with_raw(jsonl=altered, omit_raw_checksum=True)
+        )
+    assert exc.value.code in {
+        "PACKAGE_MANIFEST_INVALID",
+        "PACKAGE_RAW_EVENTS_CHECKSUM_MISMATCH",
+    }
+
+
+def test_parse_rejects_absent_counts() -> None:
+    jsonl = _raw_jsonl(
+        [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"SKU")]
+    )
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(_build_zip_with_raw(jsonl=jsonl, omit_counts=True))
+    assert exc.value.code == "PACKAGE_MANIFEST_INVALID"
+
+
+def test_parse_rejects_absent_classification_counts() -> None:
+    jsonl = _raw_jsonl(
+        [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"SKU")]
+    )
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(
+            _build_zip_with_raw(jsonl=jsonl, omit_classification_counts=True)
+        )
+    assert exc.value.code == "PACKAGE_MANIFEST_INVALID"
+
+
+def test_parse_rejects_duplicate_enrichment() -> None:
+    event_id = str(uuid.uuid4())
+    physical = _physical_line(
+        event_id=event_id,
+        sequence=1,
+        payload=b"SKU",
+        classification="ITEM",
+        capture_photo_id="photo-1",
+        accepted=True,
+    )
+    extra = json.dumps(
+        {
+            "record_type": "ENRICHMENT",
+            "event_id": event_id,
+            "capture_session_id": "session-1",
+            "classification": "ITEM",
+            "accepted": True,
+        },
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    jsonl = (physical + "\n" + extra + "\n").encode("utf-8")
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(
+            _build_zip_with_raw(jsonl=jsonl, classification_counts={"ITEM": 1})
+        )
+    assert exc.value.code == "PACKAGE_RAW_EVENT_DUPLICATE"
+
+
+def test_parse_rejects_physical_without_payload_bytes_b64() -> None:
+    event_id = str(uuid.uuid4())
+    body = {
+        "record_type": "PHYSICAL",
+        "event_id": event_id,
+        "capture_session_id": "session-1",
+        "device_id": "device-rpi-1",
+        "sequence": 1,
+        "received_at_utc": "2026-08-04T09:59:00Z",
+        "payload_text": "SKU",
+        "payload_utf8_valid": True,
+    }
+    jsonl = (json.dumps(body, separators=(",", ":")) + "\n").encode("utf-8")
+    with pytest.raises(LocalInventoryPackageError) as exc:
+        parse_local_inventory_package(_build_zip_with_raw(jsonl=jsonl))
+    assert exc.value.code == "PACKAGE_RAW_EVENT_PAYLOAD_INVALID"
+
+
 def test_parse_rejects_undeclared_entry() -> None:
     jsonl = _raw_jsonl(
         [_physical_line(event_id=str(uuid.uuid4()), sequence=1, payload=b"SKU")]
@@ -471,6 +589,10 @@ def test_preview_persists_raw_and_confirm_is_idempotent(tmp_path: Path) -> None:
     assert again_dup is True
     assert again.id == confirmed.id
     assert len(again.raw_events) == 1
+    assert confirmed.raw_events_jsonl == jsonl
+    assert again.raw_events_jsonl == jsonl
+    assert b'"record_type":"ENRICHMENT"' in confirmed.raw_events_jsonl
+    assert len(again.raw_events) == len(confirmed.raw_events)
     assert len(writer.list_for_inventory("inventory-1")) == 1
 
 
@@ -599,9 +721,11 @@ def test_thousand_raw_events_preview_preserves_identity(tmp_path: Path) -> None:
     assert [
         base64.b64decode(e.payload_bytes_b64.encode("ascii")) for e in packaged.raw_events
     ] == payloads
+    assert packaged.raw_events_jsonl == jsonl
     again = preview.execute(inventory_id="inventory-1", content=content)
     assert again.id == packaged.id
     assert again.raw_event_count == 1000
+    assert len(again.raw_events) == 1000
     confirm, writer, _positions = _confirm_for(
         package_repo, csv_repo, inventory_repo, aisle_repo, clock
     )
@@ -614,10 +738,14 @@ def test_thousand_raw_events_preview_preserves_identity(tmp_path: Path) -> None:
     productive = writer.list_for_inventory("inventory-1")
     assert len(productive) < 1000
     assert len(confirmed.raw_events) == 1000
-    confirm.execute(
+    assert confirmed.raw_events_jsonl == jsonl
+    reconfirmed, re_dup = confirm.execute(
         inventory_id="inventory-1",
         export_id="export-pkg-1",
         conflict_policy="SKIP",
         confirmed_by_user_id="user-1",
     )
+    assert re_dup is True
+    assert len(reconfirmed.raw_events) == 1000
+    assert reconfirmed.raw_events_jsonl == jsonl
     assert len(writer.list_for_inventory("inventory-1")) == len(productive)
