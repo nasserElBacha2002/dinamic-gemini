@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+import bootstrap_backend_imports  # noqa: F401
 
 from app import make_handler
 from capture import CaptureService

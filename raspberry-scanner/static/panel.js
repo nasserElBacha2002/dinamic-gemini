@@ -29,6 +29,8 @@
   let finishInFlight = false;
   const PANEL_TOKEN_KEY = "dinamic_panel_token";
   const imageObjectUrls = new Map();
+  const IMAGE_CACHE_MAX = 24;
+  let imageRequestSeq = 0;
   let authBlockedUntil = 0;
 
   function panelAuthHeaders() {
@@ -59,7 +61,20 @@
     return fetch(path, { ...options, headers });
   }
 
-  async function setAuthenticatedImage(imgEl, url, cacheKey) {
+  function pruneImageCache() {
+    while (imageObjectUrls.size > IMAGE_CACHE_MAX) {
+      const first = imageObjectUrls.keys().next().value;
+      URL.revokeObjectURL(imageObjectUrls.get(first));
+      imageObjectUrls.delete(first);
+    }
+  }
+
+  function clearImageCache() {
+    imageObjectUrls.forEach((url) => URL.revokeObjectURL(url));
+    imageObjectUrls.clear();
+  }
+
+  async function setAuthenticatedImage(imgEl, url, cacheKey, requestId) {
     if (!imgEl || !url) {
       if (imgEl) {
         imgEl.hidden = true;
@@ -68,13 +83,16 @@
       return;
     }
     const key = cacheKey || url;
+    const expected = requestId == null ? null : requestId;
     if (imageObjectUrls.has(key)) {
+      if (expected != null && imgEl.dataset.imageReq !== String(expected)) return;
       imgEl.hidden = false;
       imgEl.src = imageObjectUrls.get(key);
       return;
     }
     try {
       const response = await authFetch(url);
+      if (expected != null && imgEl.dataset.imageReq !== String(expected)) return;
       if (response.status === 401) {
         toast("Token del panel requerido o inválido");
         authBlockedUntil = Date.now() + 8000;
@@ -82,8 +100,10 @@
       }
       if (!response.ok) return;
       const blob = await response.blob();
+      if (expected != null && imgEl.dataset.imageReq !== String(expected)) return;
       const objectUrl = URL.createObjectURL(blob);
       imageObjectUrls.set(key, objectUrl);
+      pruneImageCache();
       imgEl.hidden = false;
       imgEl.src = objectUrl;
     } catch (_) {
@@ -148,6 +168,7 @@
 
   function nav(name) {
     if (name === "home") historySessionId = null;
+    if (name === "home" || name === "settings") clearImageCache();
     view = name;
     document.querySelectorAll(".page").forEach((p) =>
       p.classList.toggle("active", p.id === name)
@@ -220,9 +241,14 @@
             ? "FINALIZADA"
             : esc(state));
     const alertBox = $("main-alert");
-    const crit = (data.alerts || []).find((a) => a.level === "critical");
-    alertBox.hidden = !crit;
-    alertBox.textContent = crit ? crit.message : "";
+    const alerts = data.alerts || [];
+    const crit = alerts.find((a) => a.level === "critical");
+    const warn = alerts.find((a) => a.level === "warning");
+    const banner = crit || warn;
+    alertBox.hidden = !banner;
+    alertBox.textContent = banner ? banner.message : "";
+    if (banner && crit) alertBox.className = "notice danger";
+    else if (banner) alertBox.className = "notice";
     $("feed").innerHTML =
       (data.recent_events || [])
         .map(
@@ -237,7 +263,9 @@
     if (lp && lp.image_url) {
       img.alt = "Fotografía evento " + (lp.event_id || "");
       const cacheKey = (lp.capture_photo_id || lp.event_id || "") + "|" + (lp.captured_at || "");
-      setAuthenticatedImage(img, lp.image_url, cacheKey);
+      imageRequestSeq += 1;
+      img.dataset.imageReq = String(imageRequestSeq);
+      setAuthenticatedImage(img, lp.image_url, cacheKey, imageRequestSeq);
       $("photo-tag").textContent = "Evento · " + esc(lp.event_id || "");
       $("photo-code").textContent = esc(lp.code || "—");
       $("photo-time").textContent =
@@ -317,8 +345,12 @@
       if (view === "home") {
         /* counters already updated */
       }
-    } catch (_) {
-      $("last-sync").textContent = "Sin conexión con la placa";
+    } catch (err) {
+      if (String(err && err.message) === "panel_unauthorized") {
+        $("last-sync").textContent = "Token del panel inválido o ausente";
+      } else {
+        $("last-sync").textContent = "Sin conexión con la placa";
+      }
       setPillDisconnected();
     } finally {
       pollInFlight = null;
@@ -619,6 +651,21 @@
     rawPage++;
     rawView().catch(() => {});
   };
+  if ($("raw-export"))
+    $("raw-export").onclick = async () => {
+      const sid =
+        historySessionId ||
+        lastHome?.capture_session_id ||
+        lastState?.capture?.capture_session_id ||
+        "";
+      if (!sid) return toast("Sin sesión seleccionada");
+      const q = "?session_id=" + encodeURIComponent(sid);
+      try {
+        await downloadAuthenticated("/api/panel/raw-export" + q, "raw-" + sid + ".jsonl");
+      } catch (e) {
+        toast(String(e.message || e));
+      }
+    };
   $("gallery-filter").onchange = () => {
     galleryPage = 0;
     galleryView().catch(() => {});

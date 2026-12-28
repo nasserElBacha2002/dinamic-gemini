@@ -278,14 +278,21 @@ class ScannerPanelService:
                 }
             )
         pipeline = capture.get("photo_pipeline")
-        if isinstance(pipeline, dict) and pipeline.get("queue_saturated"):
-            alerts.append(
-                {
-                    "level": "warning",
-                    "code": "photo_queue_saturated",
-                    "message": "Cola fotográfica saturada",
-                }
-            )
+        if isinstance(pipeline, dict):
+            saturation = pipeline.get("queue_saturation_count")
+            if isinstance(saturation, int) and saturation > 0:
+                depth = pipeline.get("queue_depth")
+                alerts.append(
+                    {
+                        "level": "warning",
+                        "code": "photo_queue_saturated",
+                        "message": (
+                            f"Cola fotográfica saturada ({saturation} eventos"
+                            + (f", profundidad {depth}" if depth is not None else "")
+                            + ")"
+                        ),
+                    }
+                )
         session_id = capture.get("capture_session_id")
         raw_physical = 0
         transport_count = 0
@@ -296,10 +303,10 @@ class ScannerPanelService:
             and session_id
         ):
             store = self._deps.raw_event_store
-            raw_physical = store.count_physical_events(session_id)
-            transport_count = store.count_transport_events(session_id)
-            report = store.integrity_report(session_id)
-            if report.get("incomplete_tail"):
+            counters = store.counters_snapshot(session_id)
+            raw_physical = int(counters.get("physical_count") or 0)
+            transport_count = int(counters.get("transport_count") or 0)
+            if counters.get("incomplete_tail"):
                 alerts.append(
                     {
                         "level": "warning",
@@ -307,13 +314,13 @@ class ScannerPanelService:
                         "message": "Última línea del JSONL incompleta (posible interrupción)",
                     }
                 )
-            parse_errors = report.get("parse_errors")
-            if isinstance(parse_errors, list) and parse_errors:
+            parse_errors = int(counters.get("parse_error_count") or 0)
+            if parse_errors > 0:
                 alerts.append(
                     {
                         "level": "warning",
                         "code": "raw_parse_errors",
-                        "message": f"Errores de parseo en JSONL: {len(parse_errors)}",
+                        "message": f"Errores de parseo en JSONL: {parse_errors}",
                     }
                 )
             if memory_physical != raw_physical:
@@ -475,9 +482,11 @@ class ScannerPanelService:
         q = (query or "").strip().lower()
         cf = (classification_filter or "").strip()
         pf = (photo_filter or "").strip()
+        counters = store.counters_snapshot(sid)
+        total_physical = int(counters.get("physical_count") or 0)
         use_window = not q and not cf and not pf
         if use_window:
-            total_physical, window_events = store.merged_physical_page(
+            _, window_events = store.merged_physical_page(
                 sid, offset=offset, limit=limit
             )
             items = []
@@ -510,14 +519,19 @@ class ScannerPanelService:
             return {
                 "capture_session_id": sid,
                 "total": total_physical,
+                "total_physical": total_physical,
+                "total_transport": int(counters.get("transport_count") or 0),
                 "total_raw": total_physical,
                 "offset": offset,
                 "limit": limit,
                 "items": items,
             }
-        merged = store.merged_events(sid)
+        physical_merged = [
+            event for event in store.merged_events(sid) if event.transport_kind == "LINE"
+        ]
+        physical_merged.reverse()
         filtered: list[dict[str, object]] = []
-        for event in merged:
+        for event in physical_merged:
             label, reason = _classification_from_enrichment(event.enrichment)
             photo = photos.get(event.event_id)
             photo_state = _photo_ui_state(photo)
@@ -557,7 +571,9 @@ class ScannerPanelService:
         return {
             "capture_session_id": sid,
             "total": len(filtered),
-            "total_raw": len(merged),
+            "total_physical": total_physical,
+            "total_transport": int(counters.get("transport_count") or 0),
+            "total_raw": total_physical,
             "offset": offset,
             "limit": limit,
             "items": page,
@@ -628,7 +644,8 @@ class ScannerPanelService:
                     "association_state": photo.association_state,
                     "image_url": (
                         f"/api/media/photos/{sid}/{photo.file_name}"
-                        if photo.file_name and state == _PHOTO_COMPLETE
+                        if photo.file_name
+                        and state in {_PHOTO_COMPLETE, _PHOTO_DOUBTFUL}
                         else None
                     ),
                 }

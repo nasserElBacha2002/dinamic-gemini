@@ -168,6 +168,7 @@ class CaptureService:
         self._pipeline_inflight = 0
         self._pipeline_fatal_error: str | None = None
         self._camera_session_epoch = 0
+        self._camera_io_lock = threading.Lock()
         self._event_id_to_photo_id: dict[str, str] = {}
         env_max, env_late_ms, env_finish = _photo_pipeline_config_from_environment()
         self._photo_queue_max_pending = photo_queue_max_pending or env_max
@@ -684,13 +685,23 @@ class CaptureService:
         }
 
     def _open_camera_session_async(self, epoch: int) -> None:
+        camera = self._camera
+        if camera is None:
+            return
         with self._lock:
             if epoch != self._camera_session_epoch:
                 return
         try:
-            self._open_camera_session()
+            if hasattr(camera, "open_capture_session"):
+                camera.open_capture_session()  # type: ignore[attr-defined]
         except _CAMERA_OPERATION_ERRORS as exc:
             LOGGER.warning("async camera session open failed (non-fatal): %s", exc)
+            return
+        with self._camera_io_lock:
+            with self._lock:
+                stale = epoch != self._camera_session_epoch
+            if stale and hasattr(camera, "close_capture_session"):
+                camera.close_capture_session()  # type: ignore[attr-defined]
 
     def _open_camera_session(self) -> None:
         camera = self._camera
@@ -698,10 +709,11 @@ class CaptureService:
             camera.open_capture_session()  # type: ignore[attr-defined]
 
     def _close_camera_session(self) -> None:
-        self._camera_session_epoch += 1
-        camera = self._camera
-        if camera is not None and hasattr(camera, "close_capture_session"):
-            camera.close_capture_session()  # type: ignore[attr-defined]
+        with self._camera_io_lock:
+            self._camera_session_epoch += 1
+            camera = self._camera
+            if camera is not None and hasattr(camera, "close_capture_session"):
+                camera.close_capture_session()  # type: ignore[attr-defined]
 
     def _photo_worker_loop(self) -> None:
         assert self._photo_queue is not None

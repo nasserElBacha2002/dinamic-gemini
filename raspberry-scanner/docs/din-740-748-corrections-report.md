@@ -1,3 +1,18 @@
+# DIN-740–748 — Corrections round 4 (surgical closure)
+
+| Hallazgo | Estado |
+|----------|--------|
+| P0-01 Crash-safe RAW recovery | CORREGIDO Y VALIDADO (`test_raw_crash_safe_recovery.py`) |
+| P0-02 Parser/index reconciliation | CORREGIDO Y VALIDADO (`test_raw_index_failure_chain.py`, stats typing) |
+| P1-01 Append IO budget | CORREGIDO Y VALIDADO (`test_raw_append_io_budget.py`) |
+| P1-02 Camera epoch race | CORREGIDO Y VALIDADO (`test_capture_camera_epoch.py`) |
+| P1-03 Photo cache/order | IMPLEMENTADO, VALIDACIÓN PARCIAL (Playwright pendiente) |
+| P1-04 RAW monitor semantics | CORREGIDO (physical totals unificados) |
+| P1-05 Alerts/auth UX | IMPLEMENTADO PARCIAL |
+| SQL / Pi / Playwright | BLOQUEADO POR ENTORNO |
+
+Baseline auditado: `a758e018`. Suite: `python3 -m unittest discover -s raspberry-scanner/tests` → **272 OK** (2 skipped).
+
 # DIN-740–748 — Corrections round 3 (final pass)
 
 | Item | State | Evidence |
