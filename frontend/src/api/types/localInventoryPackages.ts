@@ -21,6 +21,24 @@ export interface LocalCsvImportSummary {
   rows: LocalCsvImportRowSummary[];
 }
 
+export interface LocalInventoryPackageRawEventSummary {
+  event_id: string;
+  sequence: number;
+  scanner_sequence: number | null;
+  received_at_utc: string;
+  record_type: string;
+  payload_bytes_b64: string;
+  payload_text: string | null;
+  payload_utf8_valid: boolean;
+  payload_sha256: string;
+  transport_kind: string | null;
+  classification: string | null;
+  accepted: boolean | null;
+  capture_photo_id: string | null;
+  photo_status: string;
+  recognition_error: string | null;
+}
+
 export interface LocalInventoryPackagePhotoSummary {
   capture_photo_id: string;
   client_file_id: string;
@@ -56,4 +74,7 @@ export interface LocalInventoryPackageResponse {
   confirmed_by_user_id: string | null;
   photos: LocalInventoryPackagePhotoSummary[];
   csv_import: LocalCsvImportSummary | null;
+  raw_event_count?: number;
+  raw_events_checksum_sha256?: string | null;
+  raw_events?: LocalInventoryPackageRawEventSummary[];
 }

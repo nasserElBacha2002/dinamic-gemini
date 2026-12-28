@@ -16,6 +16,8 @@ MAX_ZIP_ENTRIES = 5000
 MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 80 * 1024 * 1024
 REQUIRED_ROOT_FILES = frozenset({"results.csv", "manifest.json"})
+OPTIONAL_ROOT_FILES = frozenset({"raw_events.jsonl"})
+ALLOWED_ROOT_FILES = REQUIRED_ROOT_FILES | OPTIONAL_ROOT_FILES
 
 class LocalInventoryPackageError(Exception):
     def __init__(self, code: str, message: str) -> None:
@@ -55,6 +57,11 @@ class ParsedLocalInventoryPackage:
     photos: tuple[PackagePhotoBytes, ...]
     expected_photo_count: int
     included_photo_count: int
+    raw_events_bytes: bytes = b""
+    raw_events_checksum_sha256: str | None = None
+    raw_physical_event_count: int = 0
+    raw_record_count: int = 0
+    raw_events: tuple[Any, ...] = ()
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -379,6 +386,11 @@ def parse_local_inventory_package(
                     "PACKAGE_UNDECLARED_PHOTO",
                     f"ZIP contains undeclared photo entry: {name}",
                 )
+            if not name.startswith("photos/") and name not in ALLOWED_ROOT_FILES:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_UNDECLARED_ENTRY",
+                    f"ZIP contains undeclared entry: {name}",
+                )
 
         expected = manifest.get("expected_photo_count", len(photo_meta_list))
         included = manifest.get("included_photo_count", len(photos))
@@ -446,6 +458,44 @@ def parse_local_inventory_package(
                     )
                 declared_missing.add(capture_photo_id)
 
+        raw_events_bytes = b""
+        raw_events_checksum: str | None = None
+        raw_physical_event_count = 0
+        raw_record_count = 0
+        raw_events: tuple[Any, ...] = ()
+        raw_section = manifest.get("raw_events")
+        has_raw_file = "raw_events.jsonl" in by_name
+        if has_raw_file or isinstance(raw_section, dict):
+            if not has_raw_file:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_RAW_EVENTS_MISSING",
+                    "manifest declares raw_events but ZIP is missing raw_events.jsonl",
+                )
+            from src.application.services.local_inventory_package_raw_events import (
+                parse_raw_events_jsonl,
+                validate_raw_events_manifest,
+            )
+
+            raw_events_bytes = _read_limited(
+                zf, by_name["raw_events.jsonl"], limit=MAX_SINGLE_FILE_BYTES
+            )
+            missing_ids = frozenset(
+                str(entry.get("capture_photo_id") or "").strip()
+                for entry in missing_raw
+                if isinstance(entry, dict)
+            )
+            parsed_raw = parse_raw_events_jsonl(
+                raw_events_bytes,
+                capture_session_id=envelope.capture_session_id,
+                included_photo_ids=frozenset(p.capture_photo_id for p in photos),
+                missing_photo_ids=missing_ids,
+            )
+            validate_raw_events_manifest(manifest, parsed_raw)
+            raw_events_checksum = parsed_raw.checksum_sha256
+            raw_physical_event_count = parsed_raw.physical_event_count
+            raw_record_count = parsed_raw.raw_record_count
+            raw_events = parsed_raw.events
+
         return ParsedLocalInventoryPackage(
             package_kind=package_kind,
             package_version=package_version,
@@ -464,4 +514,9 @@ def parse_local_inventory_package(
             photos=tuple(photos),
             expected_photo_count=expected_i,
             included_photo_count=included_i,
+            raw_events_bytes=raw_events_bytes,
+            raw_events_checksum_sha256=raw_events_checksum,
+            raw_physical_event_count=raw_physical_event_count,
+            raw_record_count=raw_record_count,
+            raw_events=raw_events,
         )

@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 
+import pyodbc
+
 from src.application.ports.local_csv_import_repository import LocalCsvImportRepository
 from src.application.ports.local_inventory_package_repository import (
     PackageConfirmEvidenceStager,
@@ -27,11 +29,17 @@ from src.domain.local_csv_import.errors import (
 from src.domain.local_inventory_package.entities import (
     LocalInventoryPackage,
     LocalInventoryPackagePhoto,
+    LocalInventoryPackageRawEvent,
+    package_replay_identity,
 )
 from src.domain.local_inventory_package.errors import (
     PACKAGE_EXPORT_CONFLICT,
     PACKAGE_NOT_FOUND,
     LocalInventoryPackageImportError,
+)
+from src.infrastructure.database.sql_batch import (
+    chunked,
+    cursor_executemany,
 )
 from src.infrastructure.database.sql_inventory_write_policy import (
     default_require_inventory_writable_on_cursor,
@@ -40,6 +48,44 @@ from src.infrastructure.database.sql_transaction import sql_repository_cursor
 from src.observability.package_confirm import log_confirm_stage
 
 logger = logging.getLogger(__name__)
+
+_PACKAGE_EXPORT_UNIQUE = "ux_local_inventory_packages_inventory_export"
+
+
+def _is_package_export_unique_violation(exc: pyodbc.IntegrityError) -> bool:
+    return _PACKAGE_EXPORT_UNIQUE in str(exc).lower()
+
+
+def _jsonl_param(data: bytes) -> str | None:
+    if not data:
+        return None
+    return data.decode("utf-8")
+
+
+def _jsonl_from_db(value: object) -> bytes:
+    if value is None:
+        return b""
+    if isinstance(value, bytes):
+        return value
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, bytearray):
+        return bytes(value)
+    return str(value).encode("utf-8")
+
+
+def _assert_same_package_content(
+    existing: LocalInventoryPackage, record: LocalInventoryPackage
+) -> None:
+    if package_replay_identity(
+        existing.package_checksum_sha256, existing.csv_checksum_sha256
+    ) != package_replay_identity(
+        record.package_checksum_sha256, record.csv_checksum_sha256
+    ):
+        raise LocalInventoryPackageImportError(
+            PACKAGE_EXPORT_CONFLICT,
+            "export_id already exists with different package content",
+        )
 
 
 def _utc(value: object) -> datetime:
@@ -75,8 +121,66 @@ def _photo_from_db(row: object) -> LocalInventoryPackagePhoto:
     )
 
 
+def _raw_event_from_db(row: object) -> LocalInventoryPackageRawEvent:
+    accepted_raw = getattr(row, "accepted", None)
+    return LocalInventoryPackageRawEvent(
+        id=str(getattr(row, "id")),
+        package_id=str(getattr(row, "package_id")),
+        inventory_id=str(getattr(row, "inventory_id")),
+        export_id=str(getattr(row, "export_id")),
+        capture_session_id=str(getattr(row, "capture_session_id")),
+        event_id=str(getattr(row, "event_id")),
+        sequence=int(getattr(row, "sequence")),
+        scanner_sequence=(
+            int(getattr(row, "scanner_sequence"))
+            if getattr(row, "scanner_sequence", None) is not None
+            else None
+        ),
+        received_at_utc=str(getattr(row, "received_at_utc") or ""),
+        record_type=str(getattr(row, "record_type")),
+        payload_bytes_b64=str(getattr(row, "payload_bytes_b64") or ""),
+        payload_text=(
+            str(getattr(row, "payload_text"))
+            if getattr(row, "payload_text", None) is not None
+            else None
+        ),
+        payload_utf8_valid=bool(getattr(row, "payload_utf8_valid")),
+        payload_sha256=str(getattr(row, "payload_sha256") or ""),
+        transport_kind=(
+            str(getattr(row, "transport_kind"))
+            if getattr(row, "transport_kind", None) is not None
+            else None
+        ),
+        transport_detail=(
+            str(getattr(row, "transport_detail"))
+            if getattr(row, "transport_detail", None) is not None
+            else None
+        ),
+        classification=(
+            str(getattr(row, "classification"))
+            if getattr(row, "classification", None) is not None
+            else None
+        ),
+        accepted=bool(accepted_raw) if accepted_raw is not None else None,
+        capture_photo_id=(
+            str(getattr(row, "capture_photo_id"))
+            if getattr(row, "capture_photo_id", None) is not None
+            else None
+        ),
+        photo_status=str(getattr(row, "photo_status") or "ABSENT"),
+        recognition_error=(
+            str(getattr(row, "recognition_error"))
+            if getattr(row, "recognition_error", None) is not None
+            else None
+        ),
+        original_json=str(getattr(row, "original_json") or ""),
+    )
+
+
 def _package_from_db(
-    row: object, photos: tuple[LocalInventoryPackagePhoto, ...]
+    row: object,
+    photos: tuple[LocalInventoryPackagePhoto, ...],
+    raw_events: tuple[LocalInventoryPackageRawEvent, ...] = (),
 ) -> LocalInventoryPackage:
     return LocalInventoryPackage(
         id=str(getattr(row, "id")),
@@ -119,6 +223,14 @@ def _package_from_db(
             else None
         ),
         photos=photos,
+        raw_event_count=int(getattr(row, "raw_event_count", 0) or 0),
+        raw_events_checksum_sha256=(
+            str(getattr(row, "raw_events_checksum_sha256"))
+            if getattr(row, "raw_events_checksum_sha256", None) is not None
+            else None
+        ),
+        raw_events_jsonl=_jsonl_from_db(getattr(row, "raw_events_jsonl", None)),
+        raw_events=raw_events,
     )
 
 
@@ -127,7 +239,7 @@ _PKG_COLS = (
     "package_checksum_sha256, csv_checksum_sha256, expected_photo_count, included_photo_count, "
     "aisle_id, capture_session_id, freeze_id, staging_dir, confirmed_at, confirmed_by_user_id, "
     "materialization_owner, materialization_lease_expires_at, fencing_version, "
-    "created_at, updated_at"
+    "created_at, updated_at, raw_event_count, raw_events_checksum_sha256, raw_events_jsonl"
 )
 
 
@@ -168,16 +280,21 @@ class SqlLocalInventoryPackageRepository:
             inventory_id=record.inventory_id, export_id=record.export_id
         )
         if existing is not None:
-            if (existing.package_checksum_sha256 or existing.csv_checksum_sha256) != (
-                record.package_checksum_sha256 or record.csv_checksum_sha256
-            ):
-                raise LocalInventoryPackageImportError(
-                    PACKAGE_EXPORT_CONFLICT,
-                    "export_id already exists with different package content",
-                )
+            _assert_same_package_content(existing, record)
             return existing
-        with sql_repository_cursor(self._client) as cur:  # type: ignore[arg-type]
-            self._persist(cur, record)
+        try:
+            with sql_repository_cursor(self._client) as cur:  # type: ignore[arg-type]
+                self._persist(cur, record)
+        except pyodbc.IntegrityError as exc:
+            if not _is_package_export_unique_violation(exc):
+                raise
+            existing = self.get_by_export_id(
+                inventory_id=record.inventory_id, export_id=record.export_id
+            )
+            if existing is None:
+                raise
+            _assert_same_package_content(existing, record)
+            return existing
         return self.get_by_id(record.id) or record
 
     def replace_staged_package(self, record: LocalInventoryPackage) -> LocalInventoryPackage:
@@ -519,7 +636,8 @@ class SqlLocalInventoryPackageRepository:
                 PACKAGE_NOT_FOUND, "Package not found for export_id"
             )
         photos = self._load_photos(cur, str(getattr(row, "id")))
-        return _package_from_db(row, photos)
+        raw_events = self._load_raw_events(cur, str(getattr(row, "id")))
+        return _package_from_db(row, photos, raw_events)
 
     def _hydrate_confirmed(self, pkg: LocalInventoryPackage) -> LocalInventoryPackage:
         csv_import = self._csv_import_repo.get_by_id(pkg.csv_import_id)
@@ -575,7 +693,8 @@ class SqlLocalInventoryPackageRepository:
                         PACKAGE_NOT_FOUND, "Package not found"
                     )
                 photos = self._load_photos(cur, str(getattr(row, "id")))
-                pkg = _package_from_db(row, photos)
+                raw_events = self._load_raw_events(cur, str(getattr(row, "id")))
+                pkg = _package_from_db(row, photos, raw_events)
                 now = clock_now()
                 csv_import = self._csv_import_repo.finalize_import_confirmation_on_cursor(
                     cur,
@@ -647,7 +766,8 @@ class SqlLocalInventoryPackageRepository:
                         PACKAGE_NOT_FOUND, "Package not found"
                     )
                 photos = self._load_photos(cur, str(getattr(row, "id")))
-                pkg = _package_from_db(row, photos)
+                raw_events = self._load_raw_events(cur, str(getattr(row, "id")))
+                pkg = _package_from_db(row, photos, raw_events)
                 if pkg.status == "CONFIRMED":
                     csv_import = self._csv_import_repo.get_by_id(pkg.csv_import_id)
                     txn.commit()
@@ -719,20 +839,42 @@ class SqlLocalInventoryPackageRepository:
         )
         return tuple(_photo_from_db(r) for r in cur.fetchall())
 
+    def _load_raw_events(
+        self, cur: SqlCursorLike, package_id: str
+    ) -> tuple[LocalInventoryPackageRawEvent, ...]:
+        cur.execute(
+            "SELECT id, package_id, inventory_id, export_id, capture_session_id, event_id, "
+            "sequence, scanner_sequence, received_at_utc, record_type, payload_bytes_b64, "
+            "payload_text, payload_utf8_valid, payload_sha256, transport_kind, transport_detail, "
+            "classification, accepted, capture_photo_id, photo_status, recognition_error, "
+            "original_json "
+            "FROM local_inventory_package_raw_events WHERE package_id = ? "
+            "ORDER BY sequence, event_id",
+            (package_id,),
+        )
+        return tuple(_raw_event_from_db(r) for r in cur.fetchall())
+
     def _hydrate(self, cur: object, row: object) -> LocalInventoryPackage:
         photos = self._load_photos(cur, str(getattr(row, "id")))  # type: ignore[arg-type]
-        pkg = _package_from_db(row, photos)
+        raw_events = self._load_raw_events(cur, str(getattr(row, "id")))  # type: ignore[arg-type]
+        pkg = _package_from_db(row, photos, raw_events)
         csv_import = self._csv_import_repo.get_by_id(pkg.csv_import_id)
         return replace(pkg, csv_import=csv_import)
 
     def _persist(self, cur: object, record: LocalInventoryPackage) -> None:
+        if record.raw_events and not record.raw_events_jsonl:
+            raise LocalInventoryPackageImportError(
+                "PACKAGE_RAW_EVENTS_MISSING",
+                "package with raw events is missing durable jsonl bytes",
+            )
         cur.execute(  # type: ignore[attr-defined]
             "INSERT INTO local_inventory_packages "
             "(id, inventory_id, export_id, csv_import_id, package_kind, package_version, status, "
             "package_checksum_sha256, csv_checksum_sha256, expected_photo_count, "
             "included_photo_count, aisle_id, capture_session_id, freeze_id, staging_dir, "
-            "confirmed_at, confirmed_by_user_id, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "confirmed_at, confirmed_by_user_id, created_at, updated_at, "
+            "raw_event_count, raw_events_checksum_sha256, raw_events_jsonl) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record.id,
                 record.inventory_id,
@@ -753,6 +895,9 @@ class SqlLocalInventoryPackageRepository:
                 record.confirmed_by_user_id,
                 record.created_at,
                 record.updated_at,
+                record.raw_event_count,
+                record.raw_events_checksum_sha256,
+                _jsonl_param(record.raw_events_jsonl),
             ),
         )
         for photo in record.photos:
@@ -778,3 +923,48 @@ class SqlLocalInventoryPackageRepository:
                     photo.source_asset_id,
                 ),
             )
+        if record.raw_events:
+            insert_sql = (
+                "INSERT INTO local_inventory_package_raw_events "
+                "(id, package_id, inventory_id, export_id, capture_session_id, event_id, "
+                "sequence, scanner_sequence, received_at_utc, record_type, payload_bytes_b64, "
+                "payload_text, payload_utf8_valid, payload_sha256, transport_kind, "
+                "transport_detail, classification, accepted, capture_photo_id, photo_status, "
+                "recognition_error, original_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            params = [
+                (
+                    event.id,
+                    event.package_id,
+                    event.inventory_id,
+                    event.export_id,
+                    event.capture_session_id,
+                    event.event_id,
+                    event.sequence,
+                    event.scanner_sequence,
+                    event.received_at_utc,
+                    event.record_type,
+                    event.payload_bytes_b64,
+                    event.payload_text,
+                    1 if event.payload_utf8_valid else 0,
+                    event.payload_sha256,
+                    event.transport_kind,
+                    event.transport_detail,
+                    event.classification,
+                    None if event.accepted is None else (1 if event.accepted else 0),
+                    event.capture_photo_id,
+                    event.photo_status,
+                    event.recognition_error,
+                    event.original_json,
+                )
+                for event in record.raw_events
+            ]
+            for batch in chunked(params, 80):
+                cursor_executemany(
+                    cur,  # type: ignore[arg-type]
+                    insert_sql,
+                    batch,
+                    operation="package_raw_events_insert",
+                    use_fast_executemany=False,
+                )

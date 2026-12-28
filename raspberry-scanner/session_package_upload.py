@@ -17,6 +17,7 @@ from inventory_backend_client import (
     inventory_backend_client_from_environment,
 )
 from package_upload_store import PackageUploadRecord, PackageUploadStore, UploadState
+from raw_capture_store import RawCaptureEventStore
 from session_package_export import (
     SessionPackageExportContext,
     SessionPackageExportError,
@@ -146,6 +147,23 @@ def package_export_directory_from_environment(
     return export_directory / "packages"
 
 
+def raw_event_store_from_environment(
+    session_store: CaptureSessionStore,
+    device_id: str,
+) -> RawCaptureEventStore:
+    """Locate the DIN-734 RAW store without changing app.py wiring.
+
+    Matches ``app.py``: ``DINAMIC_RAW_CAPTURE_DIRECTORY`` or
+    ``<sessions parent>/raw-capture-events``.
+    """
+    raw = os.environ.get("DINAMIC_RAW_CAPTURE_DIRECTORY")
+    if raw and raw.strip():
+        root = Path(raw.strip())
+    else:
+        root = session_store.root.parent / "raw-capture-events"
+    return RawCaptureEventStore(root, device_id)
+
+
 def package_upload_store_from_environment(export_directory: Path) -> PackageUploadStore:
     root = export_directory.parent / "package-uploads"
     raw = os.environ.get("DINAMIC_PACKAGE_UPLOAD_STATE_DIRECTORY")
@@ -201,6 +219,9 @@ def ensure_session_package_exported(
                 exported_at=exported_at,
                 expected_csv_checksum_sha256=expected_csv,
                 expected_package_checksum_sha256=expected_package,
+                raw_event_store=raw_event_store_from_environment(
+                    session_store, context.device_id
+                ),
             )
         except SessionPackageExportError as exc:
             raise PackageUploadError(exc.code, str(exc)) from exc

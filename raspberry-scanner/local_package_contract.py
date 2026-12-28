@@ -6,6 +6,9 @@ PACKAGE_KIND = "DINAMIC_LOCAL_AISLE_EXPORT"
 PACKAGE_VERSION = 2
 LOCAL_CSV_SCHEMA_VERSION = "1.1"
 CHECKSUM_ALGORITHM = "sha256"
+RAW_EVENTS_FILENAME = "raw_events.jsonl"
+RAW_EVENTS_SCHEMA_VERSION = 1
+ALLOWED_ROOT_FILES = frozenset({"results.csv", "manifest.json", RAW_EVENTS_FILENAME})
 
 LOCAL_CSV_HEADERS: tuple[str, ...] = (
     "schema_version",

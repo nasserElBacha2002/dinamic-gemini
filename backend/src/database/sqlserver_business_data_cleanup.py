@@ -74,6 +74,7 @@ _ALLOWED_CLEANUP_TABLES: frozenset[tuple[str, str]] = frozenset(
         ("dbo", "mobile_preliminary_detections"),
         ("dbo", "preliminary_detection_reconciliations"),
         ("dbo", "local_csv_productive_results"),
+        ("dbo", "local_inventory_package_raw_events"),
         ("dbo", "local_inventory_package_photos"),
         ("dbo", "local_inventory_packages"),
         ("dbo", "local_csv_import_rows"),
@@ -189,6 +190,7 @@ def run_delete_pipeline(cur: Any) -> None:
         # tables; only invoked by clean_local_business_data / pytest cleanup
         # (never by application runtime). inventory_counted_product_labels also FK aisle.
         "local_csv_productive_results",
+        "local_inventory_package_raw_events",
         "local_inventory_package_photos",
         "local_inventory_packages",
         "local_csv_import_rows",

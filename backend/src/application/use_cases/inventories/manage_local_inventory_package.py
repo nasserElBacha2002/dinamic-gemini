@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import shutil
 import tempfile
@@ -11,6 +10,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import BinaryIO, cast
@@ -35,7 +35,11 @@ from src.application.services.dinamic_scanner_aisle_resolver import DinamicScann
 from src.application.services.import_canonical_position_materializer import (
     ImportCanonicalPositionMaterializer,
 )
-from src.application.services.local_csv_parser import LocalCsvDocumentError, parse_local_csv
+from src.application.services.local_csv_parser import (
+    LocalCsvDocumentError,
+    ParsedLocalCsv,
+    parse_local_csv,
+)
 from src.application.services.local_csv_position_materializer import LocalCsvPositionMaterializer
 from src.application.services.local_inventory_package_client_file_id import (
     fit_source_asset_upload_client_file_id,
@@ -44,6 +48,9 @@ from src.application.services.local_inventory_package_parser import (
     LocalInventoryPackageError,
     ParsedLocalInventoryPackage,
     parse_local_inventory_package,
+)
+from src.application.services.local_inventory_package_raw_events import (
+    ParsedRawPhysicalEvent,
 )
 from src.application.services.local_inventory_package_row_gate import assert_package_csv_rows_ready
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
@@ -68,9 +75,12 @@ from src.domain.local_csv_import.errors import (
 from src.domain.local_inventory_package.entities import (
     LocalInventoryPackage,
     LocalInventoryPackagePhoto,
+    LocalInventoryPackageRawEvent,
+    package_replay_identity,
 )
 from src.domain.local_inventory_package.errors import (
     PACKAGE_INVENTORY_MISMATCH,
+    PACKAGE_NO_PRODUCTIVE_ROWS,
     PACKAGE_NOT_FOUND,
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
@@ -147,8 +157,12 @@ class PreviewLocalInventoryPackage:
             inventory_id=inventory_id, export_id=parsed.export_id
         )
         if existing is not None:
-            existing_fp = existing.package_checksum_sha256 or existing.csv_checksum_sha256
-            new_fp = parsed.package_checksum_sha256 or parsed.csv_checksum_sha256
+            existing_fp = package_replay_identity(
+                existing.package_checksum_sha256, existing.csv_checksum_sha256
+            )
+            new_fp = package_replay_identity(
+                parsed.package_checksum_sha256, parsed.csv_checksum_sha256
+            )
             if existing_fp != new_fp:
                 raise LocalInventoryPackageImportError(
                     "LOCAL_INVENTORY_PACKAGE_EXPORT_CONFLICT",
@@ -159,7 +173,10 @@ class PreviewLocalInventoryPackage:
         try:
             parsed_csv = parse_local_csv(parsed.csv_bytes)
         except LocalCsvDocumentError as exc:
-            raise LocalInventoryPackageImportError(exc.code, str(exc)) from exc
+            if exc.code == "CSV_EMPTY" and parsed.raw_events:
+                parsed_csv = _empty_csv_from_package(parsed)
+            else:
+                raise LocalInventoryPackageImportError(exc.code, str(exc)) from exc
 
         aisle_id, aisle_code, aisle_will_be_created = self._resolve_scanner_aisle_binding(
             inventory_id=inventory_id,
@@ -193,7 +210,11 @@ class PreviewLocalInventoryPackage:
             replace(csv_record, source_metadata_json=metadata.to_json())
         )
 
-        assert_package_csv_rows_ready(csv_record.rows)
+        try:
+            assert_package_csv_rows_ready(csv_record.rows)
+        except LocalInventoryPackageImportError as exc:
+            if exc.code != PACKAGE_NO_PRODUCTIVE_ROWS or not parsed.raw_events:
+                raise
         self._validate_photo_row_linkage(csv_record, parsed)
 
         package_id = str(uuid.uuid4())
@@ -220,7 +241,13 @@ class PreviewLocalInventoryPackage:
             updated_at=now,
             photos=photos,
             csv_import=csv_record,
+            raw_event_count=len(parsed.raw_events),
+            raw_events_checksum_sha256=parsed.raw_events_checksum_sha256,
+            raw_events_jsonl=parsed.raw_events_bytes,
+            raw_events=_raw_events_from_parsed(package_id, parsed),
         )
+        if parsed.raw_events_bytes:
+            (staging_dir / "raw_events.jsonl").write_bytes(parsed.raw_events_bytes)
         return self._package_repo.stage_or_get_existing(record)
 
     def _ensure_inventory_from_manifest(
@@ -357,6 +384,8 @@ class PreviewLocalInventoryPackage:
         )
         for row in csv_record.rows:
             if row.status == "REJECTED" or row.is_audit_only:
+                continue
+            if not (row.capture_photo_id or "").strip():
                 continue
             if row.capture_photo_id not in by_photo:
                 if row.capture_photo_id in missing_ids:
@@ -1013,7 +1042,63 @@ class GetLocalInventoryPackage:
         return record
 
 
-def package_content_fingerprint(parsed: ParsedLocalInventoryPackage) -> str:
-    photo_part = ",".join(f"{p.capture_photo_id}:{p.sha256}" for p in parsed.photos)
-    raw = f"pkg-v{parsed.package_version}|{parsed.freeze_id or ''}|{parsed.csv_checksum_sha256}|{photo_part}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+def _empty_csv_from_package(parsed: ParsedLocalInventoryPackage) -> ParsedLocalCsv:
+    """Header-only results.csv is valid when RAW events carry the evidence."""
+    exported_at_raw = str(parsed.manifest.get("exported_at") or "").strip()
+    if exported_at_raw:
+        exported_at = datetime.fromisoformat(exported_at_raw.replace("Z", "+00:00"))
+        if exported_at.tzinfo is None:
+            exported_at = exported_at.replace(tzinfo=timezone.utc)
+    else:
+        exported_at = datetime.now(timezone.utc)
+    device_id = str(parsed.manifest.get("device_id") or "raspberry-scanner")
+    schema_version = str(parsed.manifest.get("schema_version") or "1.1")
+    return ParsedLocalCsv(
+        content_hash=f"sha256:{parsed.csv_checksum_sha256}",
+        export_id=parsed.export_id,
+        schema_version=schema_version,
+        inventory_id=parsed.inventory_id,
+        device_id=device_id,
+        exported_at=exported_at,
+        rows=(),
+    )
+
+
+def _raw_events_from_parsed(
+    package_id: str, parsed: ParsedLocalInventoryPackage
+) -> tuple[LocalInventoryPackageRawEvent, ...]:
+    session_id = parsed.capture_session_id or ""
+    events: list[LocalInventoryPackageRawEvent] = []
+    for event in parsed.raw_events:
+        if not isinstance(event, ParsedRawPhysicalEvent):
+            raise LocalInventoryPackageImportError(
+                "PACKAGE_RAW_EVENTS_CORRUPT",
+                "parsed raw event must be ParsedRawPhysicalEvent",
+            )
+        events.append(
+            LocalInventoryPackageRawEvent(
+                id=str(uuid.uuid4()),
+                package_id=package_id,
+                inventory_id=parsed.inventory_id,
+                export_id=parsed.export_id,
+                capture_session_id=event.capture_session_id or session_id,
+                event_id=event.event_id,
+                sequence=event.sequence,
+                scanner_sequence=event.scanner_sequence,
+                received_at_utc=event.received_at_utc,
+                record_type=event.record_type,
+                payload_bytes_b64=event.payload_bytes_b64,
+                payload_text=event.payload_text,
+                payload_utf8_valid=event.payload_utf8_valid,
+                payload_sha256=event.payload_sha256,
+                transport_kind=event.transport_kind,
+                transport_detail=event.transport_detail,
+                classification=event.classification,
+                accepted=event.accepted,
+                capture_photo_id=event.capture_photo_id,
+                photo_status=event.photo_status,
+                recognition_error=event.recognition_error,
+                original_json=event.original_json,
+            )
+        )
+    return tuple(events)
