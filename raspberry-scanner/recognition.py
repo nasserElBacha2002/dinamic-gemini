@@ -36,6 +36,7 @@ class FrozenCaptureBinding:
     bundle_revision: str
     selection: Selection
     inventory_id: str | None = None
+    freeze_generation: int = 1
     restored_from_session: bool = False
     snapshot_unavailable: bool = False
 
@@ -49,6 +50,7 @@ class RecognitionService:
         self._selection = Selection()
         self._capture_binding: FrozenCaptureBinding | None = None
         self._capture_snapshot: RecognitionSnapshot | None = None
+        self._freeze_generation_seq = 0
 
     def selection(self) -> dict[str, object]:
         with self._lock:
@@ -58,6 +60,7 @@ class RecognitionService:
         if binding is not None:
             policy["capture_bundle_revision"] = binding.bundle_revision
             policy["capture_frozen"] = True
+            policy["capture_freeze_generation"] = binding.freeze_generation
             if binding.inventory_id:
                 policy["capture_inventory_id"] = binding.inventory_id
             if binding.snapshot_unavailable:
@@ -113,10 +116,12 @@ class RecognitionService:
                 self._config_service.remember_snapshot_revision(self._capture_snapshot)
             else:
                 self._capture_snapshot = None
+            self._freeze_generation_seq += 1
             self._capture_binding = FrozenCaptureBinding(
                 bundle_revision=bundle_revision,
                 selection=Selection(selection.client_id, selection.supplier_id),
                 inventory_id=(inventory_id or "").strip() or None,
+                freeze_generation=self._freeze_generation_seq,
             )
         return self.selection()
 
@@ -136,6 +141,17 @@ class RecognitionService:
         bundle_revision = str(revision_raw).strip() if revision_raw else ""
         inventory_raw = selection_payload.get("capture_inventory_id")
         inventory_id = str(inventory_raw).strip() if inventory_raw else None
+        generation_raw = selection_payload.get("capture_freeze_generation")
+        freeze_generation = 1
+        if isinstance(generation_raw, int) and generation_raw > 0:
+            freeze_generation = generation_raw
+        elif generation_raw is not None:
+            try:
+                parsed = int(str(generation_raw).strip())
+                if parsed > 0:
+                    freeze_generation = parsed
+            except ValueError:
+                pass
         if not client_id or not bundle_revision:
             return
         restored = self._config_service.snapshot_for_revision(bundle_revision)
@@ -143,10 +159,14 @@ class RecognitionService:
         with self._lock:
             self._selection = Selection(client_id, supplier_id)
             self._capture_snapshot = restored
+            self._freeze_generation_seq = max(
+                self._freeze_generation_seq, freeze_generation
+            )
             self._capture_binding = FrozenCaptureBinding(
                 bundle_revision=bundle_revision,
                 selection=Selection(client_id, supplier_id),
                 inventory_id=inventory_id,
+                freeze_generation=freeze_generation,
                 restored_from_session=True,
                 snapshot_unavailable=unavailable,
             )

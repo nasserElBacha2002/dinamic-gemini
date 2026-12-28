@@ -353,6 +353,78 @@ class SessionPackageExportTests(unittest.TestCase):
                 context=self.context,
             )
         self.assertEqual(ctx.exception.code, "EXPORT_PHOTO_SHA_MISMATCH")
+
+    def test_manifest_includes_frozen_session_binding(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.selection = {
+            **session.selection,
+            "capture_bundle_revision": "revision-a",
+            "capture_inventory_context_revision": "inv-context-rev-1",
+            "capture_freeze_generation": 1,
+        }
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        with zipfile.ZipFile(result.zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest["freeze_id"], "inv-context-rev-1")
+        self.assertEqual(manifest["freeze_generation"], 1)
+
+    def test_export_failed_session_restored_after_service_restart(self) -> None:
+        export_dir = self.root / "exports-recover"
+        store = CaptureSessionStore(self.root / "sessions-recover")
+        photos_root = self.root / "photos-recover"
+        capture = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=2
+        )
+        capture.start("A1")
+        capture.record(position_reading(1))
+        capture.record(item_reading(2, valid))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        capture.finish()
+        capture.mark_export_failed("PACKAGE_EXPORT_FAILED: simulated")
+        reloaded = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        snapshot = reloaded.snapshot()
+        self.assertEqual(snapshot["state"], "EXPORT_FAILED")
+        self.assertEqual(snapshot["capture_session_id"], session_id)
+
+    def test_export_failed_session_state_is_exportable(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.state = "EXPORT_FAILED"
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        self.assertTrue(result.zip_path.is_file())
+
     def test_active_session_not_exported(self) -> None:
         install_test_inventory_context(self.root)
         store = CaptureSessionStore(self.root / "sessions")

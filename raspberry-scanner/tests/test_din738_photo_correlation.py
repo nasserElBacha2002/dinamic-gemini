@@ -28,6 +28,7 @@ from unittest.mock import patch
 from inventory_context_fixture import install_test_inventory_context
 from raw_capture_store import RawCaptureEventStore
 from scanner_service import Reading, ScannerSession
+from scanner_test_isolation import cleanup_all_registered_scanner_stacks, register_scanner_test_stack
 from test_raw_capture_din734 import FakeRecognition, QueueReader, _scan_lines
 
 
@@ -46,7 +47,7 @@ def build_capture_service(
         kwargs["photo_queue_max_pending"] = queue_max
     if late_ms is not None:
         kwargs["photo_late_association_threshold_ms"] = late_ms
-    return CaptureService(
+    capture = CaptureService(
         FakeRecognition(),
         root / "exports",
         camera=camera,
@@ -56,6 +57,8 @@ def build_capture_service(
         bind_inventory_context=False,
         **kwargs,
     )
+    register_scanner_test_stack(capture, None)
+    return capture
 
 
 class VariableLatencyCamera:
@@ -90,6 +93,9 @@ class VariableLatencyCamera:
 class Din738PhotoCorrelationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
+
+    def tearDown(self) -> None:
+        cleanup_all_registered_scanner_stacks()
 
     def _position(self, seq: int, *, event_id: str | None = None) -> Reading:
         return Reading(
@@ -207,6 +213,7 @@ class Din738PhotoCorrelationTests(unittest.TestCase):
             if photo["status"] == "COMPLETE":
                 path = self.root / "photos" / session_id / str(photo["file_name"])
                 self.assertTrue(path.is_file())
+        session.stop()
 
     def test_duplicate_scans_get_distinct_photo_ids(self) -> None:
         capture = build_capture_service(self.root, FakeCamera())

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from capture_session_store import CaptureSessionState, CaptureSessionStore, PhotoCaptureRecord
+from freeze_manifest import freeze_manifest_fields
 from local_csv_rows import LocalCsvBuildResult, build_local_csv_rows
 from local_package_contract import (
     CHECKSUM_ALGORITHM,
@@ -153,10 +154,10 @@ def _load_finished_session(
             "EXPORT_SESSION_NOT_FOUND",
             f"session not found: {capture_session_id}",
         )
-    if session.state != "FINISHED":
+    if session.state not in {"FINISHED", "EXPORT_FAILED"}:
         raise SessionPackageExportError(
             "EXPORT_SESSION_NOT_FINISHED",
-            f"session state must be FINISHED, got {session.state}",
+            f"session state must be FINISHED or EXPORT_FAILED, got {session.state}",
         )
     return session
 
@@ -319,6 +320,8 @@ def _build_manifest(
     package_status: str,
     missing_photos: list[dict[str, object]],
     raw_events: RawEventsExport | None = None,
+    freeze_id: str | None = None,
+    freeze_generation: int | None = None,
 ) -> dict[str, object]:
     photo_entries: list[dict[str, object]] = []
     for asset in photos:
@@ -356,8 +359,8 @@ def _build_manifest(
         "device_id": context.device_id,
         "aisle_code": context.aisle_code or session.aisle_code,
         "capture_session_id": session.capture_session_id,
-        "freeze_id": None,
-        "freeze_generation": None,
+        "freeze_id": freeze_id,
+        "freeze_generation": freeze_generation,
         "row_count": csv_build.row_count,
         "expected_photo_count": expected_photo_count,
         "included_photo_count": included,
@@ -500,9 +503,12 @@ def export_finished_session_package(
             photo.capture_photo_id for photo in failed_photos
         ),
     )
+    freeze_id, freeze_generation = freeze_manifest_fields(session.selection)
     package_checksum = build_package_content_fingerprint(
         csv_checksum_sha256=csv_build.csv_checksum_sha256,
         photos=photo_assets,
+        freeze_id=freeze_id,
+        freeze_generation=freeze_generation,
         raw_events_checksum_sha256=(
             raw_events.checksum_sha256 if raw_events is not None else None
         ),
@@ -525,6 +531,8 @@ def export_finished_session_package(
         package_status=package_status,
         missing_photos=missing_photos,
         raw_events=raw_events,
+        freeze_id=freeze_id,
+        freeze_generation=freeze_generation,
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     final_name = f"{session.aisle_code}_{csv_build.export_id}.zip"
