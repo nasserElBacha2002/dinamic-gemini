@@ -14,7 +14,6 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from camera import Camera, CameraError
 from capture_session_store import (
@@ -26,9 +25,16 @@ from inventory_context import (
     InventoryContextError,
     resolve_or_provision_aisle_for_capture,
 )
+from raw_capture_store import (
+    RAW_CAPTURE_NOT_ACTIVE_PREFIX,
+    RAW_PERSISTENCE_ERROR_PREFIX,
+    RawCaptureEventStore,
+    RawCapturePersistenceError,
+    is_raw_acquisition_fatal_error,
+)
 from recognition import RecognitionService
 from scan_semantics import build_audit_scan_semantics, build_scan_semantics
-from scanner_service import Reading
+from scanner_service import RawScanLine, Reading, SerialTransportError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -70,6 +76,7 @@ class CaptureService:
         *,
         camera: Camera | None = None,
         session_store: CaptureSessionStore | None = None,
+        raw_event_store: RawCaptureEventStore | None = None,
         photos_root: Path | None = None,
         bind_inventory_context: bool = True,
     ) -> None:
@@ -77,6 +84,7 @@ class CaptureService:
         self._export_directory = export_directory
         self._camera = camera
         self._session_store = session_store
+        self._raw_event_store = raw_event_store
         self._photos_root = photos_root or (export_directory / "photos")
         self._bind_inventory_context = bind_inventory_context
         self._inventory_id: str | None = None
@@ -106,6 +114,7 @@ class CaptureService:
         self._pipeline_cond = threading.Condition()
         self._pipeline_inflight = 0
         self._pipeline_fatal_error: str | None = None
+        self._event_id_to_photo_id: dict[str, str] = {}
         if self._camera is not None and self._session_store is not None:
             self._photo_queue = queue.Queue()
             self._photo_worker = threading.Thread(
@@ -161,6 +170,10 @@ class CaptureService:
             self._archived_filename = None
             self._error = None
             self._listener_error = None
+            self._event_id_to_photo_id = {}
+            if self._raw_event_store is not None:
+                self._raw_event_store.end_session()
+            self._begin_raw_session_locked(selection)
             self._persist_session_locked()
             LOGGER.info(
                 "capture started aisle=%s session=%s",
@@ -184,8 +197,61 @@ class CaptureService:
                 self._session_store.clear_active_pointer()
             return self._snapshot_locked()
 
+    def ingest_serial_line(self, line: RawScanLine, scanner_sequence: int) -> str:
+        """Persist a physical scan before recognition.
+
+        When ``raw_event_store`` is configured for an active capture session, persistence
+        failures raise ``CaptureError`` (fatal). Operators should treat ``capture.error``
+        together with ``scanner.acquisition_halted`` as a stopped acquisition.
+        """
+        with self._lock:
+            self._raise_if_pipeline_fatal()
+            if not self._require_raw_ingest_or_skip_locked():
+                return ""
+        received_at_utc = (
+            datetime.fromtimestamp(line.received_at, tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        try:
+            return self._raw_event_store.append_physical_event(
+                scanner_sequence=scanner_sequence,
+                payload=line.payload,
+                received_at_utc=received_at_utc,
+                received_at_monotonic=line.received_at_monotonic,
+                transport_kind="EMPTY_PAYLOAD" if line.payload == b"" else "LINE",
+            )
+        except RawCapturePersistenceError as exc:
+            with self._lock:
+                self._fail_raw_persistence_locked(str(exc))
+
+    def report_serial_transport_error(
+        self, exc: SerialTransportError, scanner_sequence: int | None
+    ) -> None:
+        with self._lock:
+            if self._raw_event_store is None or self._capture_session_id is None:
+                return
+            if self._state != "ACTIVE":
+                raise CaptureError(
+                    f"{RAW_CAPTURE_NOT_ACTIVE_PREFIX} capture_state={self._state}"
+                )
+        try:
+            self._raw_event_store.append_transport_diagnostic(
+                scanner_sequence=scanner_sequence,
+                payload=exc.partial_payload,
+                received_at_utc=_utc_now_iso(),
+                received_at_monotonic=time.monotonic(),
+                transport_kind="BUFFER_OVERFLOW",
+                transport_detail=str(exc),
+            )
+        except RawCapturePersistenceError as err:
+            with self._lock:
+                self._fail_raw_persistence_locked(str(err))
+
     def record(self, reading: Reading) -> None:
         job_to_enqueue: _PhotoCaptureJob | None = None
+        enrichment_photo_id: str | None = None
+        raw_enriched = False
         with self._lock:
             self._raise_if_pipeline_fatal()
             if self._state != "ACTIVE" or not self._accepting_records:
@@ -196,6 +262,8 @@ class CaptureService:
                 self._rejected_count += 1
                 self._append_audit_scan_locked(reading, decision)
                 self._persist_session_locked()
+                self._enrich_raw_locked(reading, enrichment_photo_id)
+                raw_enriched = True
                 return
             self._f2_accepted_count += 1
             line = _export_line(reading.value, decision)
@@ -203,6 +271,8 @@ class CaptureService:
                 self._not_exportable_count += 1
                 self._append_audit_scan_locked(reading, decision)
                 self._persist_session_locked()
+                self._enrich_raw_locked(reading, enrichment_photo_id)
+                raw_enriched = True
                 return
             semantics = build_scan_semantics(
                 reading.value,
@@ -243,6 +313,11 @@ class CaptureService:
                     session_id=self._capture_session_id,
                     captured_at=captured_at,
                 )
+                if reading.event_id:
+                    self._event_id_to_photo_id[reading.event_id] = capture_photo_id
+                enrichment_photo_id = capture_photo_id
+                self._enrich_raw_locked(reading, enrichment_photo_id)
+                raw_enriched = True
                 with self._pipeline_cond:
                     self._pipeline_inflight += 1
                 try:
@@ -261,6 +336,10 @@ class CaptureService:
                     self._error = self._pipeline_fatal_error
                     job_to_enqueue = None
                     raise CaptureError(self._pipeline_fatal_error) from exc
+        if not raw_enriched:
+            with self._lock:
+                if self._state == "ACTIVE":
+                    self._enrich_raw_locked(reading, enrichment_photo_id)
         if job_to_enqueue is not None:
             assert self._photo_queue is not None
             self._photo_queue.put(job_to_enqueue)
@@ -316,6 +395,7 @@ class CaptureService:
                 self._filename = None
                 self._error = None
                 self._persist_session_locked()
+                self._end_raw_session_locked()
                 LOGGER.info(
                     "capture finished without export aisle=%s physical=%s f2_accepted=%s",
                     self._aisle_code,
@@ -344,6 +424,7 @@ class CaptureService:
             self._archived_filename = archived_filename
             self._error = None
             self._persist_session_locked()
+            self._end_raw_session_locked()
             LOGGER.info(
                 "capture export succeeded aisle=%s filename=%s archived_filename=%s",
                 self._aisle_code,
@@ -357,6 +438,7 @@ class CaptureService:
             if self._state not in {"ACTIVE", "FINISHED", "EXPORT_FAILED"}:
                 raise CaptureError("capture_not_active")
             self._state = "EXPORT_FAILED"
+            self._accepting_records = False
             self._error = error
             self._filename = None
             self._persist_session_locked()
@@ -412,6 +494,7 @@ class CaptureService:
             "archived_filename": self._archived_filename,
             "error": self._error,
             "listener_error": self._listener_error,
+            "raw_persistence_fatal": is_raw_acquisition_fatal_error(self._error),
             "photos": photos,
             "next_sequence_number": self._next_sequence_number,
         }
@@ -618,6 +701,7 @@ class CaptureService:
                 recovered.append(photo)
             self._photo_records = recovered
             self._accepting_records = True
+            self._resume_raw_session_locked(stored)
             self._persist_session_locked()
         LOGGER.info(
             "restored active capture session=%s aisle=%s photos=%s",
@@ -625,6 +709,98 @@ class CaptureService:
             stored.aisle_code,
             len(self._photo_records),
         )
+
+    def _require_raw_ingest_or_skip_locked(self) -> bool:
+        if self._raw_event_store is None or self._capture_session_id is None:
+            return False
+        if self._state != "ACTIVE":
+            raise CaptureError(
+                f"{RAW_CAPTURE_NOT_ACTIVE_PREFIX} capture_state={self._state}"
+            )
+        if not self._accepting_records:
+            detail = self._error or "accepting_records_disabled"
+            raise CaptureError(f"{RAW_PERSISTENCE_ERROR_PREFIX} {detail}")
+        return True
+
+    def _fail_raw_persistence_locked(self, detail: str) -> None:
+        self._accepting_records = False
+        self._error = f"{RAW_PERSISTENCE_ERROR_PREFIX} {detail}"
+        raise CaptureError(self._error)
+
+    def _enrich_raw_locked(
+        self,
+        reading: Reading,
+        capture_photo_id: str | None,
+    ) -> None:
+        if not reading.event_id or self._raw_event_store is None:
+            return
+        decision = reading.decision
+        recognition_error = None
+        if isinstance(decision, dict):
+            recognition = decision.get("recognition")
+            if isinstance(recognition, dict) and recognition.get("error"):
+                recognition_error = str(recognition.get("error"))
+        try:
+            self._raw_event_store.append_enrichment(
+                reading.event_id,
+                scanner_sequence=reading.sequence,
+                decision=decision if isinstance(decision, dict) else None,
+                capture_photo_id=capture_photo_id,
+                recognition_error=recognition_error,
+            )
+        except RawCapturePersistenceError as exc:
+            self._fail_raw_persistence_locked(str(exc))
+
+    def _end_raw_session_locked(self) -> None:
+        if self._raw_event_store is None or self._capture_session_id is None:
+            return
+        self._raw_event_store.end_session(self._capture_session_id)
+
+    def _begin_raw_session_locked(self, selection: dict[str, object]) -> None:
+        if self._raw_event_store is None or self._capture_session_id is None:
+            return
+        assert self._aisle_code is not None
+        self._raw_event_store.begin_session(
+            capture_session_id=self._capture_session_id,
+            aisle_code=self._aisle_code,
+            started_at=self._started_at,
+            inventory_id=self._inventory_id,
+            aisle_id=self._aisle_id,
+            client_id=(
+                str(selection.get("client_id"))
+                if selection.get("client_id")
+                else None
+            ),
+            supplier_id=(
+                str(selection.get("supplier_id"))
+                if selection.get("supplier_id")
+                else None
+            ),
+        )
+
+    def _resume_raw_session_locked(self, stored: CaptureSessionState) -> None:
+        if self._raw_event_store is None:
+            return
+        try:
+            self._raw_event_store.resume_session(stored.capture_session_id)
+        except RawCapturePersistenceError:
+            self._raw_event_store.begin_session(
+                capture_session_id=stored.capture_session_id,
+                aisle_code=stored.aisle_code,
+                started_at=stored.started_at,
+                inventory_id=stored.inventory_id,
+                aisle_id=stored.aisle_id,
+                client_id=(
+                    str((stored.selection or {}).get("client_id"))
+                    if (stored.selection or {}).get("client_id")
+                    else None
+                ),
+                supplier_id=(
+                    str((stored.selection or {}).get("supplier_id"))
+                    if (stored.selection or {}).get("supplier_id")
+                    else None
+                ),
+            )
 
     def _apply_session_state(self, stored: CaptureSessionState) -> None:
         self._state = stored.state
