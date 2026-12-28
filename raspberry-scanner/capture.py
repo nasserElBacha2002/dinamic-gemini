@@ -556,37 +556,36 @@ class CaptureService:
                     self._f2_accepted_count,
                 )
                 snapshot = self._snapshot_locked()
-                self._close_camera_session()
-                return snapshot
-            assert self._aisle_code is not None
-            filename = f"{self._aisle_code}.txt"
-            content = "\n".join(record.line for record in self._records) + "\n"
-            try:
-                archived_filename = _write_atomic_preserving_existing(
-                    self._export_directory,
-                    filename,
-                    content,
-                )
-            except OSError as exc:
-                self._state = "EXPORT_FAILED"
-                self._error = f"export_write_failed: {type(exc).__name__}: {exc}"
+            else:
+                assert self._aisle_code is not None
+                filename = f"{self._aisle_code}.txt"
+                content = "\n".join(record.line for record in self._records) + "\n"
+                try:
+                    archived_filename = _write_atomic_preserving_existing(
+                        self._export_directory,
+                        filename,
+                        content,
+                    )
+                except OSError as exc:
+                    self._state = "EXPORT_FAILED"
+                    self._error = f"export_write_failed: {type(exc).__name__}: {exc}"
+                    self._persist_session_locked()
+                    LOGGER.exception("capture export failed aisle=%s", self._aisle_code)
+                    raise CaptureError(self._error) from exc
+                self._state = "FINISHED"
+                self._finished_at = _utc_now_iso()
+                self._filename = filename
+                self._archived_filename = archived_filename
+                self._error = None
                 self._persist_session_locked()
-                LOGGER.exception("capture export failed aisle=%s", self._aisle_code)
-                raise CaptureError(self._error) from exc
-            self._state = "FINISHED"
-            self._finished_at = _utc_now_iso()
-            self._filename = filename
-            self._archived_filename = archived_filename
-            self._error = None
-            self._persist_session_locked()
-            self._end_raw_session_locked()
-            LOGGER.info(
-                "capture export succeeded aisle=%s filename=%s archived_filename=%s",
-                self._aisle_code,
-                filename,
-                archived_filename,
-            )
-            snapshot = self._snapshot_locked()
+                self._end_raw_session_locked()
+                LOGGER.info(
+                    "capture export succeeded aisle=%s filename=%s archived_filename=%s",
+                    self._aisle_code,
+                    filename,
+                    archived_filename,
+                )
+                snapshot = self._snapshot_locked()
         self._close_camera_session()
         return snapshot
 
@@ -697,10 +696,10 @@ class CaptureService:
         except _CAMERA_OPERATION_ERRORS as exc:
             LOGGER.warning("async camera session open failed (non-fatal): %s", exc)
             return
-        with self._camera_io_lock:
-            with self._lock:
-                stale = epoch != self._camera_session_epoch
-            if stale and hasattr(camera, "close_capture_session"):
+        with self._lock:
+            stale = epoch != self._camera_session_epoch
+        if stale and hasattr(camera, "close_capture_session"):
+            with self._camera_io_lock:
                 camera.close_capture_session()  # type: ignore[attr-defined]
 
     def _open_camera_session(self) -> None:
@@ -709,10 +708,12 @@ class CaptureService:
             camera.open_capture_session()  # type: ignore[attr-defined]
 
     def _close_camera_session(self) -> None:
-        with self._camera_io_lock:
+        # Bump epoch under main lock first; never acquire _camera_io_lock while holding _lock.
+        with self._lock:
             self._camera_session_epoch += 1
             camera = self._camera
-            if camera is not None and hasattr(camera, "close_capture_session"):
+        if camera is not None and hasattr(camera, "close_capture_session"):
+            with self._camera_io_lock:
                 camera.close_capture_session()  # type: ignore[attr-defined]
 
     def _photo_worker_loop(self) -> None:
