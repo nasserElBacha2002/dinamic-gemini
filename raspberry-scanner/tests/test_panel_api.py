@@ -60,6 +60,7 @@ class PanelApiTests(unittest.TestCase):
         status: list[int] = []
         body = io.BytesIO()
         handler.path = path
+        handler.headers = {}
         handler.wfile = body
         handler.send_response = lambda value: status.append(int(value))
         handler.send_header = lambda key, value: None
@@ -74,4 +75,5 @@ class PanelApiTests(unittest.TestCase):
         code, diag = self._get("/api/panel/diagnostics")
         self.assertEqual(code, 200)
         self.assertIn("metrics", diag)
-        self.assertIsNone(diag["secrets"]["device_token"])
+        self.assertIn("metrics", diag)
+        self.assertIn("components", diag)

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 import re
 from pathlib import Path
+from typing import Mapping
 
 _SESSION_ID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -58,6 +61,38 @@ def resolve_photo_file(
     if not base or base != Path(base).name or not base.lower().endswith(".jpg"):
         raise PanelSecurityError("invalid_photo_filename")
     return resolve_under_root(photos_root, f"{session_id}/{base}")
+
+
+def panel_token_from_environment() -> str | None:
+    token = (os.environ.get("DINAMIC_PANEL_TOKEN") or "").strip()
+    return token or None
+
+
+def authorize_panel_request(headers: Mapping[str, str]) -> bool:
+    """Local panel auth (separate from DINAMIC_DEVICE_TOKEN). Empty env disables auth."""
+    required = panel_token_from_environment()
+    if not required:
+        return True
+    auth = (headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        provided = auth[7:].strip()
+        return hmac.compare_digest(provided, required)
+    header_token = (headers.get("X-Dinamic-Panel-Token") or "").strip()
+    if header_token:
+        return hmac.compare_digest(header_token, required)
+    return False
+
+
+def clamp_pagination(offset: object, limit: object, *, max_limit: int = 100) -> tuple[int, int]:
+    try:
+        off = int(offset)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        off = 0
+    try:
+        lim = int(limit)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        lim = 18
+    return max(0, off), max(1, min(lim, max_limit))
 
 
 def redact_secret(value: str | None, *, keep_tail: int = 4) -> str | None:

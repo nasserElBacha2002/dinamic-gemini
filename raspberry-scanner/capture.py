@@ -257,7 +257,11 @@ class CaptureService:
                 self._capture_session_id,
             )
             snapshot = self._snapshot_locked()
-        self._open_camera_session()
+        threading.Thread(
+            target=self._open_camera_session,
+            name="camera-session-open",
+            daemon=True,
+        ).start()
         return snapshot
 
     def abort_start(self, error: str) -> dict[str, object]:

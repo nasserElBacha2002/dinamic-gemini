@@ -12,6 +12,7 @@ from typing import Any, Callable
 from capture_session_store import (
     PHOTO_ASSOCIATION_COMPLETE,
     PHOTO_ASSOCIATION_FAILED,
+    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
     PHOTO_ASSOCIATION_PENDING,
     CaptureSessionState,
     CaptureSessionStore,
@@ -28,6 +29,7 @@ _CLASS_PENDING = "Pendiente"
 _PHOTO_COMPLETE = "Completa"
 _PHOTO_PENDING = "Pendiente"
 _PHOTO_FAILED = "Fallida"
+_PHOTO_DOUBTFUL = "Asociación dudosa"
 
 
 def _utc_now_iso() -> str:
@@ -71,21 +73,57 @@ def _classification_from_enrichment(enrichment: dict[str, Any] | None) -> tuple[
 def _photo_ui_state(photo: PhotoCaptureRecord | None) -> str:
     if photo is None:
         return _PHOTO_PENDING
-    if photo.status == "COMPLETE" and photo.association_state in {
-        PHOTO_ASSOCIATION_COMPLETE,
-        "COMPLETE",
-    }:
-        return _PHOTO_COMPLETE
+    if photo.association_state == PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT:
+        return _PHOTO_DOUBTFUL
     if photo.status == "PHOTO_FAILED" or photo.association_state in {
         PHOTO_ASSOCIATION_FAILED,
         "FAILED",
     }:
         return _PHOTO_FAILED
+    if photo.status == "COMPLETE" and photo.association_state in {
+        PHOTO_ASSOCIATION_COMPLETE,
+        "COMPLETE",
+    }:
+        return _PHOTO_COMPLETE
     if photo.association_state == PHOTO_ASSOCIATION_PENDING:
         return _PHOTO_PENDING
     if photo.status == "COMPLETE":
         return _PHOTO_COMPLETE
     return _PHOTO_PENDING
+
+
+def _scanner_operational_summary(session: dict[str, object]) -> dict[str, object]:
+    state = str(session.get("scanner_state") or "unknown")
+    halted = bool(session.get("acquisition_halted"))
+    scanning = bool(session.get("scanning"))
+    ok = (
+        not halted
+        and state == "connected"
+        and scanning
+        and not session.get("error")
+        and not session.get("listener_error")
+    )
+    label = "Escáner OK"
+    severity = "green"
+    if state == "not_configured":
+        label = "Sin dispositivo configurado"
+        severity = "amber"
+    elif halted:
+        label = "Adquisición detenida"
+        severity = "red"
+    elif state == "error":
+        label = "Error de adquisición"
+        severity = "red"
+    elif state == "waiting_for_scanner":
+        label = "Esperando escáner"
+        severity = "amber"
+    elif state == "stopped":
+        label = "Servicio detenido"
+        severity = "amber"
+    elif state == "connected" and not scanning:
+        label = "Conectado (captura inactiva)"
+        severity = "blue"
+    return {"state": state, "label": label, "severity": severity, "ok": ok}
 
 
 def _position_label(event: MergedRawEvent, enrichment: dict[str, Any] | None) -> str:
@@ -219,6 +257,26 @@ class ScannerPanelService:
                     "message": str(capture["listener_error"]),
                 }
             )
+        if session.get("acquisition_halted"):
+            alerts.append(
+                {
+                    "level": "critical",
+                    "code": "acquisition_halted",
+                    "message": str(
+                        session.get("listener_error")
+                        or session.get("error")
+                        or "Adquisición detenida"
+                    ),
+                }
+            )
+        if session.get("error") and session.get("scanner_state") == "waiting_for_scanner":
+            alerts.append(
+                {
+                    "level": "warning",
+                    "code": "scanner_reconnecting",
+                    "message": str(session.get("error")),
+                }
+            )
         pipeline = capture.get("photo_pipeline")
         if isinstance(pipeline, dict) and pipeline.get("queue_saturated"):
             alerts.append(
@@ -229,21 +287,44 @@ class ScannerPanelService:
                 }
             )
         session_id = capture.get("capture_session_id")
-        raw_total = int(capture.get("physical_count") or 0)
+        raw_physical = 0
+        transport_count = 0
+        memory_physical = int(capture.get("physical_count") or 0)
         if (
             self._deps.raw_event_store is not None
             and isinstance(session_id, str)
             and session_id
         ):
-            durable = self._deps.raw_event_store.count_all_receptions(session_id)
-            if durable > raw_total:
-                raw_total = durable
-            if durable and durable != int(capture.get("physical_count") or 0):
+            store = self._deps.raw_event_store
+            raw_physical = store.count_physical_events(session_id)
+            transport_count = store.count_transport_events(session_id)
+            report = store.integrity_report(session_id)
+            if report.get("incomplete_tail"):
                 alerts.append(
                     {
                         "level": "warning",
+                        "code": "raw_incomplete_tail",
+                        "message": "Última línea del JSONL incompleta (posible interrupción)",
+                    }
+                )
+            parse_errors = report.get("parse_errors")
+            if isinstance(parse_errors, list) and parse_errors:
+                alerts.append(
+                    {
+                        "level": "warning",
+                        "code": "raw_parse_errors",
+                        "message": f"Errores de parseo en JSONL: {len(parse_errors)}",
+                    }
+                )
+            if memory_physical != raw_physical:
+                alerts.append(
+                    {
+                        "level": "critical",
                         "code": "raw_counter_drift",
-                        "message": "Contador de sesión y registro RAW difieren",
+                        "message": (
+                            f"Inconsistencia: memoria={memory_physical} "
+                            f"durable físico={raw_physical}"
+                        ),
                     }
                 )
         photos = self._session_photos(
@@ -253,7 +334,7 @@ class ScannerPanelService:
         photo_by_event = self._photos_by_event(photos)
         recognized = int(capture.get("f2_accepted_count") or 0)
         rejected = int(capture.get("rejected_count") or 0)
-        pending = max(0, raw_total - recognized - rejected)
+        pending = max(0, raw_physical - recognized - rejected)
         photo_complete = photo_pending = photo_failed = 0
         for photo in photos:
             state = _photo_ui_state(photo)
@@ -265,8 +346,9 @@ class ScannerPanelService:
                 photo_pending += 1
         recent_events: list[dict[str, object]] = []
         if self._deps.raw_event_store and session_id:
-            merged = self._deps.raw_event_store.merged_events(str(session_id))
-            for event in reversed(merged[-5:]):
+            for event in reversed(
+                self._deps.raw_event_store.recent_merged_physical(str(session_id), limit=5)
+            ):
                 label, _r = _classification_from_enrichment(event.enrichment)
                 display = _payload_display(event)
                 code = display.get("payload_text") or event.event_id[:8]
@@ -281,16 +363,25 @@ class ScannerPanelService:
                 )
         latest_photo: dict[str, object] | None = None
         latest_success: PhotoCaptureRecord | None = None
+        photos_root = self._deps.photos_root
         for photo in sorted(photos, key=lambda p: p.sequence_number, reverse=True):
-            if photo.status == "COMPLETE" and photo.file_name:
-                latest_success = photo
-                break
+            if photo.status != "COMPLETE" or not photo.file_name:
+                continue
+            if (
+                photos_root is not None
+                and session_id
+                and not (photos_root / str(session_id) / photo.file_name).is_file()
+            ):
+                continue
+            latest_success = photo
+            break
         most_recent_scan = recent_events[0] if recent_events else None
         if latest_success:
             timing = latest_success.photo_timing or {}
             latency = timing.get("total_latency_ms") or timing.get("capture_latency_ms")
             semantics = ScanSemantics.from_dict(latest_success.scan_semantics)
             code = semantics.raw_payload if semantics else latest_success.export_line
+            photo_state = _photo_ui_state(latest_success)
             latest_photo = {
                 "capture_photo_id": latest_success.capture_photo_id,
                 "event_id": latest_success.event_id,
@@ -298,6 +389,7 @@ class ScannerPanelService:
                 "captured_at": latest_success.captured_at,
                 "latency_ms": latency,
                 "association_state": latest_success.association_state,
+                "photo_state": photo_state,
                 "image_url": (
                     f"/api/media/photos/{session_id}/{latest_success.file_name}"
                     if session_id and latest_success.file_name
@@ -317,6 +409,8 @@ class ScannerPanelService:
                     )
         client_name = inv_ctx.get("client_id") or capture.get("client_id")
         inventory_name = inv_ctx.get("inventory_id") or capture.get("inventory_id")
+        scanner_summary = _scanner_operational_summary(session)
+        pipeline = capture.get("photo_pipeline") if isinstance(capture.get("photo_pipeline"), dict) else {}
         return {
             "server_time": _utc_now_iso(),
             "connectivity": {
@@ -324,11 +418,14 @@ class ScannerPanelService:
                 "backend_configured": bool(
                     self._deps.config_status().get("backend_configured")
                 ),
+                "backend_reachable": self._deps.config_status().get("backend_reachable"),
+                "backend_checked_at": self._deps.config_status().get("backend_checked_at"),
                 "scanner": session.get("scanner_state"),
+                "scanner_summary": scanner_summary,
                 "scanning": session.get("scanning"),
-                "camera_state": capture.get("photo_pipeline", {}).get("camera_state")
-                if isinstance(capture.get("photo_pipeline"), dict)
-                else None,
+                "acquisition_halted": session.get("acquisition_halted"),
+                "camera_state": pipeline.get("camera_state"),
+                "photo_pipeline": pipeline,
             },
             "context": {
                 "client": client_name,
@@ -339,7 +436,8 @@ class ScannerPanelService:
                 "finished_at": capture.get("finished_at"),
             },
             "counters": {
-                "raw_physical_total": raw_total,
+                "raw_physical_total": raw_physical,
+                "transport_diagnostics": transport_count,
                 "recognized": recognized,
                 "rejected": rejected,
                 "pending_classification": pending,
@@ -529,7 +627,7 @@ class ScannerPanelService:
                     upload_error = record.error
             raw_count = session.physical_count
             if self._deps.raw_event_store is not None:
-                raw_count = self._deps.raw_event_store.count_all_receptions(
+                raw_count = self._deps.raw_event_store.count_physical_events(
                     session.capture_session_id
                 )
             size_bytes = 0

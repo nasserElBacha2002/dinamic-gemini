@@ -52,7 +52,7 @@ class Din740RawIntegrityTests(unittest.TestCase):
             if payloads[i] == payloads[i - 1]
         )
         self.assertGreaterEqual(dup_count, 150)
-        self.assertEqual(store.count_all_receptions(session_id), 1000)
+        self.assertEqual(store.count_physical_events(session_id), 1000)
 
     def test_csv_dedup_does_not_remove_raw_events(self) -> None:
         session = CaptureSessionState(

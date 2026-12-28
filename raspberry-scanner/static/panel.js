@@ -24,6 +24,17 @@
   let currentClient = "";
   let currentInventory = "";
   let historySessionId = null;
+  let aisleDirty = false;
+  let pollInFlight = null;
+  let finishInFlight = false;
+  const PANEL_TOKEN_KEY = "dinamic_panel_token";
+
+  function panelAuthHeaders() {
+    const token = sessionStorage.getItem(PANEL_TOKEN_KEY) || "";
+    const headers = {};
+    if (token) headers["X-Dinamic-Panel-Token"] = token;
+    return headers;
+  }
 
   function toast(t) {
     $("toast").textContent = t;
@@ -36,23 +47,33 @@
   }
 
   async function json(path, options) {
-    const response = await fetch(path, options);
-    const data = await response.json();
+    options = options || {};
+    const headers = { ...panelAuthHeaders(), ...(options.headers || {}) };
+    const response = await fetch(path, { ...options, headers });
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (_) {
+      data = {};
+    }
     if (!response.ok) throw new Error(data.message || data.error || "request_failed");
     return data;
   }
 
-  function timefmtFromIso(started) {
-    if (!started) return "00:00:00";
-    const t0 = Date.parse(started);
+  function sessionElapsed(ctx) {
+    if (!ctx || !ctx.started_at) return "00:00:00";
+    const t0 = Date.parse(ctx.started_at);
     if (Number.isNaN(t0)) return "00:00:00";
-    const s = Math.max(0, Math.floor((Date.now() - t0) / 1000));
+    const end = ctx.session_state === "ACTIVE" ? Date.now() : Date.parse(ctx.finished_at || "");
+    const t1 = ctx.session_state === "ACTIVE" || Number.isNaN(end) ? Date.now() : end;
+    const s = Math.max(0, Math.floor((t1 - t0) / 1000));
     return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
       .map((x) => String(x).padStart(2, "0"))
       .join(":");
   }
 
   function nav(name) {
+    if (name === "home") historySessionId = null;
     view = name;
     document.querySelectorAll(".page").forEach((p) =>
       p.classList.toggle("active", p.id === name)
@@ -72,17 +93,21 @@
       el.innerHTML = `<i class="dot"></i> ${ok ? on : off}`;
     };
     setPill("local-status", localOk, "Placa conectada", "Datos desactualizados");
-    const backend = lastHome?.connectivity?.backend_configured;
-    setPill("net-status", backend, "Backend configurado", "Sin backend / offline");
-    const scanning = lastState?.scanning;
-    const scannerState = lastState?.scanner_state;
-    setPill(
-      "scanner-status",
-      scanning || scannerState === "listening",
-      "Escáner OK",
-      esc(scannerState || "Escáner")
-    );
-    const cam = lastHome?.connectivity?.camera_state;
+    const conn = lastHome?.connectivity || {};
+    const backendOk = conn.backend_reachable === true;
+    const backendLabel =
+      conn.backend_reachable === true
+        ? "Internet OK"
+        : conn.backend_configured
+          ? "Sin conexión backend"
+          : "Sin backend configurado";
+    setPill("net-status", backendOk || !conn.backend_configured, backendLabel, backendLabel);
+    const summary = conn.scanner_summary || {};
+    const sev = summary.severity || "amber";
+    const scannerEl = $("scanner-status");
+    scannerEl.className = "pill " + sev;
+    scannerEl.innerHTML = `<i class="dot"></i> ${esc(summary.label || conn.scanner || "Escáner")}`;
+    const cam = conn.camera_state;
     const camOk = cam && cam !== "disabled" && cam !== "unavailable";
     setPill("cam-status", camOk, "Cámara OK", esc(cam || "Cámara"));
     if (lastSync) {
@@ -106,7 +131,7 @@
     $("ctx-client").textContent = esc(ctx.client || "—");
     $("ctx-inventory").textContent = esc(ctx.inventory || "—");
     $("ctx-aisle").textContent = esc(ctx.aisle || "—");
-    $("elapsed").textContent = timefmtFromIso(ctx.started_at);
+    $("elapsed").textContent = sessionElapsed(ctx);
     const state = ctx.session_state || "IDLE";
     const halted = (data.alerts || []).some((a) => a.level === "critical");
     const cap = $("capture-state");
@@ -144,8 +169,10 @@
       $("photo-time").textContent =
         esc(lp.captured_at || "—") +
         (lp.latency_ms != null ? " · " + Math.round(lp.latency_ms) + " ms" : "");
-      $("photo-status").className = "pill green";
-      $("photo-status").textContent = "✓ Capturada";
+      const pst = lp.photo_state || "Completa";
+      $("photo-status").className = "pill " + cls(pst);
+      $("photo-status").textContent =
+        pst === "Asociación dudosa" ? "⚠ Asociación dudosa" : "✓ Capturada";
       $("zoom").disabled = false;
     } else {
       img.hidden = true;
@@ -192,14 +219,21 @@
     $("inventory").disabled = lock || !$("client").value;
     $("supplier").disabled = lock || !$("client").value;
     $("create-inventory").disabled = lock || !$("client").value;
-    $("aisle").value = capture.aisle_code || $("aisle").value;
+    if (!aisleDirty) $("aisle").value = capture.aisle_code || $("aisle").value;
+    const uploadState = capture.upload_state || capture.package_upload_state;
+    $("capture-upload-retry").hidden = !(
+      capture.state === "FINISHED" && uploadState && String(uploadState).includes("FAIL")
+    );
   }
 
   async function pollCore() {
+    if (pollInFlight) return pollInFlight;
+    const controller = new AbortController();
+    pollInFlight = (async () => {
     try {
       const [home, state] = await Promise.all([
-        json("/api/panel/home", { cache: "no-store" }),
-        json("/api/state", { cache: "no-store" }),
+        json("/api/panel/home", { cache: "no-store", signal: controller.signal }),
+        json("/api/state", { cache: "no-store", signal: controller.signal }),
       ]);
       lastSync = Date.now();
       applyHome(home);
@@ -211,7 +245,11 @@
     } catch (_) {
       $("last-sync").textContent = "Sin conexión con la placa";
       setPillDisconnected();
+    } finally {
+      pollInFlight = null;
     }
+    })();
+    return pollInFlight;
   }
 
   function setPillDisconnected() {
@@ -326,14 +364,14 @@
         ? Math.round((m.storage_used_bytes / m.storage_total_bytes) * 100)
         : null;
     const blocks = [
-      ["CPU", (m.cpu_load_percent != null ? m.cpu_load_percent + "%" : "—"), "Carga", m.cpu_load_percent],
+      ["Carga CPU (1m)", m.cpu_load_percent != null ? String(m.cpu_load_percent) : "—", "Promedio móvil 1 min", null],
       [
         "Memoria",
         fmtBytes(m.memory_used_bytes) + " / " + fmtBytes(m.memory_total_bytes),
         "Utilización",
         memPct,
       ],
-      ["Temperatura", m.temperature_celsius != null ? m.temperature_celsius + " °C" : "—", "SoC", 55],
+      ["Temperatura", m.temperature_celsius != null ? m.temperature_celsius + " °C" : "—", "SoC", null],
       [
         "Almacenamiento",
         fmtBytes(m.storage_free_bytes) + " libres",
@@ -353,8 +391,11 @@
       .join("");
     const comp = data.components || {};
     $("components").innerHTML = [
-      ["Escáner GM65-S", comp.scanning || comp.scanner_state === "listening"],
-      ["Cámara", comp.camera_state && comp.camera_state !== "disabled"],
+      [
+        "Escáner GM65-S",
+        comp.scanner_state === "connected" && !comp.acquisition_halted,
+      ],
+      ["Cámara", comp.camera_available === true],
       ["Persistencia RAW", !comp.raw_persistence_fatal],
       ["Captura", comp.capture_state === "ACTIVE" || comp.capture_state === "FINISHED"],
     ]
@@ -431,12 +472,17 @@
     const params = historySessionId
       ? "?session_id=" + encodeURIComponent(historySessionId)
       : "";
+    const sid =
+      historySessionId ||
+      lastHome?.capture_session_id ||
+      lastState?.capture?.capture_session_id ||
+      "";
     const e = await json("/api/panel/raw-events/" + encodeURIComponent(eventId) + params);
     const img =
       e.photo && e.photo.file_name
-        ? `<img src="/api/media/photos/${encodeURIComponent(
-            historySessionId || lastHome?.capture_session_id || ""
-          )}/${encodeURIComponent(e.photo.file_name)}" alt="Foto">`
+        ? `<img src="/api/media/photos/${encodeURIComponent(sid)}/${encodeURIComponent(
+            e.photo.file_name
+          )}" alt="Foto">`
         : `<div class="notice">Fotografía no disponible</div>`;
     $("dialog-title").textContent = "Evento RAW #" + e.sequence;
     $("dialog-content").innerHTML =
@@ -506,8 +552,19 @@
   };
   $("refresh-diag").onclick = () => diagnosticsView().catch((e) => toast(e.message));
 
-  $("theme").onchange = () =>
-    document.body.classList.toggle("dark", $("theme").value === "dark");
+  $("aisle").addEventListener("input", () => {
+    aisleDirty = true;
+  });
+  const savedTheme = localStorage.getItem("dinamic_panel_theme");
+  if (savedTheme) {
+    $("theme").value = savedTheme;
+    document.body.classList.toggle("dark", savedTheme === "dark");
+  }
+  $("theme").onchange = () => {
+    const dark = $("theme").value === "dark";
+    document.body.classList.toggle("dark", dark);
+    localStorage.setItem("dinamic_panel_theme", $("theme").value);
+  };
 
   $("client").onchange = async () => {
     currentInventory = "";
@@ -577,13 +634,20 @@
     $("dialog").showModal();
     $("cancel-finish").onclick = () => $("dialog").close();
     $("confirm-finish").onclick = async () => {
+      if (finishInFlight) return;
       $("dialog").close();
+      finishInFlight = true;
+      $("capture-finish").disabled = true;
       try {
-        await fetch("/api/capture/finish", { method: "POST" });
-        toast("Sesión finalizada");
-        pollCore();
+        const data = await json("/api/capture/finish", { method: "POST" });
+        const st = data.state || data.capture?.state;
+        if (st === "EXPORT_FAILED") toast("Finalizada con error de exportación");
+        else toast("Sesión finalizada");
+        await pollCore();
       } catch (e) {
-        toast("Error al finalizar");
+        toast(String(e.message || e));
+      } finally {
+        finishInFlight = false;
       }
     };
   };
@@ -607,9 +671,11 @@
     .catch(() => pollCore());
   setInterval(() => {
     pollCore();
-    if (view === "home" && lastHome?.context?.started_at) {
-      $("elapsed").textContent = timefmtFromIso(lastHome.context.started_at);
+    if (view === "home" && lastHome?.context) {
+      $("elapsed").textContent = sessionElapsed(lastHome.context);
     }
+  }, 3000);
+  setInterval(() => {
     if (view !== "home") refreshView();
-  }, 2500);
+  }, 5000);
 })();

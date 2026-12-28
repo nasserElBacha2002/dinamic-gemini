@@ -140,11 +140,51 @@ class MergedRawEvent:
     enrichment: dict[str, Any] | None
 
 
+@dataclass
+class RawJsonlIntegrity:
+    """Result of parsing ``events.jsonl`` (partial tail lines are reported, not dropped)."""
+
+    physical_rows: dict[str, dict[str, Any]]
+    transport_rows: dict[str, dict[str, Any]]
+    enrichments: dict[str, dict[str, Any]]
+    reception_order: list[str]
+    incomplete_tail: str | None
+    parse_errors: list[str]
+
+
+@dataclass
+class RawSessionStats:
+    physical_count: int = 0
+    transport_count: int = 0
+    enrichment_count: int = 0
+    incomplete_tail: bool = False
+    parse_error_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "physical_count": self.physical_count,
+            "transport_count": self.transport_count,
+            "enrichment_count": self.enrichment_count,
+            "incomplete_tail": self.incomplete_tail,
+            "parse_error_count": self.parse_error_count,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> RawSessionStats:
+        return cls(
+            physical_count=int(raw.get("physical_count", 0)),
+            transport_count=int(raw.get("transport_count", 0)),
+            enrichment_count=int(raw.get("enrichment_count", 0)),
+            incomplete_tail=bool(raw.get("incomplete_tail")),
+            parse_error_count=int(raw.get("parse_error_count", 0)),
+        )
+
+
 class RawCaptureEventStore:
     def __init__(self, root: Path, device_id: str) -> None:
         self._root = root
         self._device_id = device_id
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active_meta: RawCaptureSessionMeta | None = None
 
     @property
@@ -159,6 +199,9 @@ class RawCaptureEventStore:
 
     def _events_path(self, capture_session_id: str) -> Path:
         return self._session_dir(capture_session_id) / "events.jsonl"
+
+    def _stats_path(self, capture_session_id: str) -> Path:
+        return self._session_dir(capture_session_id) / "stats.json"
 
     def begin_session(
         self,
@@ -206,6 +249,11 @@ class RawCaptureEventStore:
             self._sync_meta_next_sequence_locked(meta)
             if existing is None or meta.next_sequence != previous_next:
                 self._write_meta_locked(meta)
+            if self._events_path(capture_session_id).is_file() and not self._stats_path(
+                capture_session_id
+            ).is_file():
+                rebuilt = self._rebuild_stats_from_log_locked(capture_session_id)
+                self._write_stats_locked(capture_session_id, rebuilt)
             self._active_meta = meta
 
     def resume_session(self, capture_session_id: str) -> None:
@@ -277,6 +325,7 @@ class RawCaptureEventStore:
             try:
                 self._write_meta_locked(meta)
                 self._append_jsonl_locked(session_id, body)
+                self._bump_stats_locked(session_id, physical_delta=1)
             except OSError as exc:
                 raise RawCapturePersistenceError(str(exc)) from exc
         return event_id
@@ -313,6 +362,7 @@ class RawCaptureEventStore:
             try:
                 self._write_meta_locked(meta)
                 self._append_jsonl_locked(session_id, body)
+                self._bump_stats_locked(session_id, transport_delta=1)
             except OSError as exc:
                 raise RawCapturePersistenceError(str(exc)) from exc
         return event_id
@@ -352,34 +402,86 @@ class RawCaptureEventStore:
             }
             try:
                 self._append_jsonl_locked(meta.capture_session_id, body)
+                self._bump_stats_locked(meta.capture_session_id, enrichment_delta=1)
             except OSError as exc:
                 raise RawCapturePersistenceError(str(exc)) from exc
 
+    def load_stats(self, capture_session_id: str) -> RawSessionStats:
+        with self._lock:
+            return self._load_stats_locked(capture_session_id)
+
+    def count_physical_events(self, capture_session_id: str) -> int:
+        stats = self.load_stats(capture_session_id)
+        if stats.physical_count > 0:
+            return stats.physical_count
+        if not self._events_path(capture_session_id).is_file():
+            return 0
+        rebuilt = self.rebuild_stats(capture_session_id)
+        return rebuilt.physical_count
+
+    def count_transport_events(self, capture_session_id: str) -> int:
+        stats = self.load_stats(capture_session_id)
+        if stats.transport_count > 0 or stats.physical_count > 0:
+            return stats.transport_count
+        with self._lock:
+            integrity = self._parse_jsonl_locked(capture_session_id)
+        return len(integrity.transport_rows)
+
     def merged_events(self, capture_session_id: str) -> list[MergedRawEvent]:
-        path = self._events_path(capture_session_id)
-        try:
-            text = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return []
-        physical: dict[str, dict[str, Any]] = {}
-        enrichments: dict[str, dict[str, Any]] = {}
-        order: list[str] = []
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                continue
-            record_type = row.get("record_type")
-            event_id = str(row.get("event_id") or "")
-            if record_type in {"PHYSICAL", "TRANSPORT"} and event_id:
-                physical[event_id] = row
-                order.append(event_id)
-            elif record_type == "ENRICHMENT" and event_id:
-                enrichments[event_id] = row
+        with self._lock:
+            integrity = self._parse_jsonl_locked(capture_session_id)
+        return self._merged_from_integrity(integrity)
+
+    def recent_merged_physical(
+        self, capture_session_id: str, *, limit: int = 5
+    ) -> list[MergedRawEvent]:
+        with self._lock:
+            integrity = self._parse_jsonl_locked(capture_session_id)
+        merged = self._merged_from_integrity(integrity)
+        physical_only = [
+            m
+            for m in merged
+            if m.event_id in integrity.physical_rows
+        ]
+        return physical_only[-max(1, limit) :]
+
+    def integrity_report(self, capture_session_id: str) -> dict[str, object]:
+        with self._lock:
+            integrity = self._parse_jsonl_locked(capture_session_id)
+            stats = self._load_stats_locked(capture_session_id)
+        return {
+            "stats": stats.to_dict(),
+            "incomplete_tail": integrity.incomplete_tail,
+            "parse_errors": integrity.parse_errors,
+            "physical_in_log": sum(
+                1
+                for event_id in integrity.reception_order
+                if integrity.physical_rows.get(event_id, {}).get("record_type")
+                == "PHYSICAL"
+            ),
+        }
+
+    def export_jsonl_bytes(self, capture_session_id: str) -> bytes:
+        with self._lock:
+            path = self._events_path(capture_session_id)
+            try:
+                return path.read_bytes()
+            except FileNotFoundError:
+                return b""
+
+    def count_all_receptions(self, capture_session_id: str) -> int:
+        return self.count_physical_events(capture_session_id) + self.count_transport_events(
+            capture_session_id
+        )
+
+    def _merged_from_integrity(self, integrity: RawJsonlIntegrity) -> list[MergedRawEvent]:
         merged: list[MergedRawEvent] = []
-        for event_id in order:
-            row = physical[event_id]
+        for event_id in integrity.reception_order:
+            row = integrity.physical_rows.get(event_id) or integrity.transport_rows.get(
+                event_id
+            )
+            if row is None:
+                continue
             payload = _payload_bytes_from_row(row)
             merged.append(
                 MergedRawEvent(
@@ -399,23 +501,102 @@ class RawCaptureEventStore:
                         if row.get("transport_detail") is not None
                         else None
                     ),
-                    enrichment=enrichments.get(event_id),
+                    enrichment=integrity.enrichments.get(event_id),
                 )
             )
         return merged
 
-    def count_all_receptions(self, capture_session_id: str) -> int:
+    def _parse_jsonl_locked(self, capture_session_id: str) -> RawJsonlIntegrity:
         path = self._events_path(capture_session_id)
-        if not path.is_file():
-            return 0
-        count = 0
-        for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return RawJsonlIntegrity({}, {}, {}, [], None, [])
+        physical: dict[str, dict[str, Any]] = {}
+        transport: dict[str, dict[str, Any]] = {}
+        enrichments: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        parse_errors: list[str] = []
+        lines = text.splitlines()
+        incomplete_tail: str | None = None
+        if text and not text.endswith("\n") and lines:
+            incomplete_tail = lines[-1]
+            lines = lines[:-1]
+        for line in lines:
             if not line.strip():
                 continue
-            row = json.loads(line)
-            if row.get("record_type") in {"PHYSICAL", "TRANSPORT"}:
-                count += 1
-        return count
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                parse_errors.append(f"json_error:{exc.msg}")
+                continue
+            if not isinstance(row, dict):
+                parse_errors.append("row_not_object")
+                continue
+            record_type = row.get("record_type")
+            event_id = str(row.get("event_id") or "")
+            if record_type == "PHYSICAL" and event_id:
+                physical[event_id] = row
+                order.append(event_id)
+            elif record_type == "TRANSPORT" and event_id:
+                transport[event_id] = row
+                order.append(event_id)
+            elif record_type == "ENRICHMENT" and event_id:
+                enrichments[event_id] = row
+        return RawJsonlIntegrity(
+            physical, transport, enrichments, order, incomplete_tail, parse_errors
+        )
+
+    def _load_stats_locked(self, capture_session_id: str) -> RawSessionStats:
+        path = self._stats_path(capture_session_id)
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return RawSessionStats()
+        if not isinstance(raw, dict):
+            return RawSessionStats()
+        return RawSessionStats.from_dict(raw)
+
+    def rebuild_stats(self, capture_session_id: str) -> RawSessionStats:
+        with self._lock:
+            stats = self._rebuild_stats_from_log_locked(capture_session_id)
+            self._write_stats_locked(capture_session_id, stats)
+            return stats
+
+    def _rebuild_stats_from_log_locked(self, capture_session_id: str) -> RawSessionStats:
+        integrity = self._parse_jsonl_locked(capture_session_id)
+        physical = sum(
+            1
+            for event_id in integrity.reception_order
+            if integrity.physical_rows.get(event_id, {}).get("record_type") == "PHYSICAL"
+        )
+        transport = len(integrity.transport_rows)
+        enrichment = len(integrity.enrichments)
+        return RawSessionStats(
+            physical_count=physical,
+            transport_count=transport,
+            enrichment_count=enrichment,
+            incomplete_tail=bool(integrity.incomplete_tail),
+            parse_error_count=len(integrity.parse_errors),
+        )
+
+    def _write_stats_locked(self, capture_session_id: str, stats: RawSessionStats) -> None:
+        path = self._stats_path(capture_session_id)
+        self._write_json_atomic(path, stats.to_dict())
+
+    def _bump_stats_locked(
+        self,
+        capture_session_id: str,
+        *,
+        physical_delta: int = 0,
+        transport_delta: int = 0,
+        enrichment_delta: int = 0,
+    ) -> None:
+        stats = self._load_stats_locked(capture_session_id)
+        stats.physical_count += physical_delta
+        stats.transport_count += transport_delta
+        stats.enrichment_count += enrichment_delta
+        self._write_stats_locked(capture_session_id, stats)
 
     def reopen_for_tests(self, capture_session_id: str) -> RawCaptureEventStore:
         """Return a new store instance that reloads persisted session state."""
