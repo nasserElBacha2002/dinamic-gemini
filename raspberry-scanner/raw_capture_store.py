@@ -65,6 +65,42 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+_BLOCK_SCAN_BYTES = 256 * 1024
+
+
+def _split_complete_jsonl_lines(data: bytes) -> tuple[list[bytes], bytes]:
+    """Split on ``\\n``; returns complete lines and trailing partial bytes."""
+    if not data:
+        return [], b""
+    if data.endswith(b"\n"):
+        parts = data.split(b"\n")
+        return [part for part in parts if part], b""
+    parts = data.split(b"\n")
+    tail = parts.pop() if parts else data
+    lines = [part for part in parts if part]
+    return lines, tail
+
+
+def _ingest_parsed_row(
+    row: dict[str, Any],
+    *,
+    physical: dict[str, dict[str, Any]],
+    transport: dict[str, dict[str, Any]],
+    enrichments: dict[str, dict[str, Any]],
+    order: list[str],
+) -> None:
+    record_type = row.get("record_type")
+    event_id = str(row.get("event_id") or "")
+    if record_type == "PHYSICAL" and event_id:
+        physical[event_id] = row
+        order.append(event_id)
+    elif record_type == "TRANSPORT" and event_id:
+        transport[event_id] = row
+        order.append(event_id)
+    elif record_type == "ENRICHMENT" and event_id:
+        enrichments[event_id] = row
+
+
 def _lossless_payload_fields(payload: bytes) -> dict[str, Any]:
     try:
         text = payload.decode("utf-8")
@@ -205,12 +241,19 @@ class RawSessionStats:
 
 
 class RawCaptureEventStore:
-    def __init__(self, root: Path, device_id: str) -> None:
+    def __init__(
+        self,
+        root: Path,
+        device_id: str,
+        *,
+        reverse_scan_window: int = 512 * 1024,
+    ) -> None:
         self._root = root
         self._device_id = device_id
         self._lock = threading.RLock()
         self._active_meta: RawCaptureSessionMeta | None = None
         self._diag_bytes_read = 0
+        self._reverse_scan_window = max(256, int(reverse_scan_window))
 
     def diagnostic_bytes_read(self) -> int:
         return self._diag_bytes_read
@@ -606,6 +649,67 @@ class RawCaptureEventStore:
             )
         return merged
 
+    def _find_last_newline_offset_locked(self, path: Path) -> int | None:
+        size = path.stat().st_size
+        if size == 0:
+            return None
+        offset = size
+        while offset > 0:
+            read_size = min(_BLOCK_SCAN_BYTES, offset)
+            offset -= read_size
+            with open(path, "rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read(read_size)
+            self._meter_read(read_size)
+            relative = chunk.rfind(b"\n")
+            if relative >= 0:
+                return offset + relative
+        return None
+
+    def _read_incomplete_suffix_locked(self, path: Path) -> tuple[int, bytes]:
+        size = path.stat().st_size
+        if size == 0:
+            return 0, b""
+        last_nl = self._find_last_newline_offset_locked(path)
+        if last_nl is None:
+            with open(path, "rb") as handle:
+                incomplete = handle.read()
+            self._meter_read(len(incomplete))
+            return 0, incomplete
+        if last_nl == size - 1:
+            return size, b""
+        prefix_len = last_nl + 1
+        with open(path, "rb") as handle:
+            handle.seek(prefix_len)
+            incomplete = handle.read()
+        self._meter_read(len(incomplete))
+        return prefix_len, incomplete
+
+    def _persist_forensic_blob_locked(
+        self, capture_session_id: str, payload: bytes, *, prefix: str
+    ) -> Path:
+        forensic = self._forensic_dir(capture_session_id)
+        forensic.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        forensic_path = forensic / f"{prefix}_{stamp}_{uuid.uuid4().hex[:8]}.bin"
+        self._write_bytes_atomic(forensic_path, payload)
+        return forensic_path
+
+    def _parse_jsonl_line_bytes(
+        self, line_bytes: bytes, *, line_offset: int
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            text = line_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, f"utf8_error:@{line_offset}"
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError as exc:
+            return None, f"json_error:{exc.msg}@{line_offset}"
+        if not isinstance(row, dict):
+            return None, f"row_not_object@{line_offset}"
+        return row, None
+
     def _parse_jsonl_locked(self, capture_session_id: str) -> RawJsonlIntegrity:
         path = self._events_path(capture_session_id)
         try:
@@ -613,41 +717,33 @@ class RawCaptureEventStore:
         except FileNotFoundError:
             return RawJsonlIntegrity({}, {}, {}, [], None, [])
         self._meter_read(len(data))
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            return RawJsonlIntegrity({}, {}, {}, [], None, ["utf8_decode_error"])
         physical: dict[str, dict[str, Any]] = {}
         transport: dict[str, dict[str, Any]] = {}
         enrichments: dict[str, dict[str, Any]] = {}
         order: list[str] = []
         parse_errors: list[str] = []
-        lines = text.splitlines()
+        lines, tail = _split_complete_jsonl_lines(data)
+        offset = 0
+        for line_bytes in lines:
+            row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=offset)
+            offset += len(line_bytes) + 1
+            if err:
+                parse_errors.append(err)
+                self._persist_forensic_blob_locked(
+                    capture_session_id, line_bytes, prefix="jsonl_line_error"
+                )
+                continue
+            if row is not None:
+                _ingest_parsed_row(
+                    row,
+                    physical=physical,
+                    transport=transport,
+                    enrichments=enrichments,
+                    order=order,
+                )
         incomplete_tail: str | None = None
-        if text and not text.endswith("\n") and lines:
-            incomplete_tail = lines[-1]
-            lines = lines[:-1]
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                parse_errors.append(f"json_error:{exc.msg}")
-                continue
-            if not isinstance(row, dict):
-                parse_errors.append("row_not_object")
-                continue
-            record_type = row.get("record_type")
-            event_id = str(row.get("event_id") or "")
-            if record_type == "PHYSICAL" and event_id:
-                physical[event_id] = row
-                order.append(event_id)
-            elif record_type == "TRANSPORT" and event_id:
-                transport[event_id] = row
-                order.append(event_id)
-            elif record_type == "ENRICHMENT" and event_id:
-                enrichments[event_id] = row
+        if tail:
+            incomplete_tail = tail.decode("utf-8", errors="replace")
         return RawJsonlIntegrity(
             physical, transport, enrichments, order, incomplete_tail, parse_errors
         )
@@ -777,13 +873,12 @@ class RawCaptureEventStore:
         size = path.stat().st_size
         if size == 0:
             return 0
-        tail = self._read_tail_bytes_locked(path)
-        if tail.endswith(b"\n"):
-            return size
-        last_nl = tail.rfind(b"\n")
-        if last_nl < 0:
+        last_nl = self._find_last_newline_offset_locked(path)
+        if last_nl is None:
             return 0
-        return size - (len(tail) - last_nl - 1)
+        if last_nl == size - 1:
+            return size
+        return last_nl + 1
 
     def _write_bytes_atomic(self, path: Path, payload: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -823,16 +918,7 @@ class RawCaptureEventStore:
         size = path.stat().st_size
         if size == 0:
             return
-        tail_chunk = self._read_tail_bytes_locked(path)
-        if tail_chunk.endswith(b"\n"):
-            return
-        last_nl = tail_chunk.rfind(b"\n")
-        if last_nl < 0:
-            incomplete = tail_chunk
-            prefix_len = 0
-        else:
-            incomplete = tail_chunk[last_nl + 1 :]
-            prefix_len = size - len(incomplete)
+        prefix_len, incomplete = self._read_incomplete_suffix_locked(path)
         if not incomplete:
             return
         try:
@@ -847,11 +933,9 @@ class RawCaptureEventStore:
                 return
         except (UnicodeDecodeError, json.JSONDecodeError):
             pass
-        forensic = self._forensic_dir(capture_session_id)
-        forensic.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        forensic_path = forensic / f"incomplete_jsonl_tail_{stamp}_{uuid.uuid4().hex[:8]}.bin"
-        self._write_bytes_atomic(forensic_path, incomplete)
+        self._persist_forensic_blob_locked(
+            capture_session_id, incomplete, prefix="incomplete_jsonl_tail"
+        )
         if prefix_len < size:
             self._truncate_events_file_locked(path, prefix_len)
 
@@ -899,25 +983,35 @@ class RawCaptureEventStore:
         self._meter_read(read_len)
         if not chunk:
             return RawSessionStats(indexed_bytes=end_byte)
-        try:
-            text = chunk.decode("utf-8")
-        except UnicodeDecodeError:
-            return RawSessionStats()
+        scan_at = 0
+        if start_byte > 0:
+            with open(path, "rb") as handle:
+                handle.seek(start_byte - 1)
+                previous = handle.read(1)
+            self._meter_read(1)
+            if previous != b"\n":
+                relative_nl = chunk.find(b"\n")
+                if relative_nl < 0:
+                    return RawSessionStats(incomplete_tail=True)
+                scan_at = relative_nl + 1
+        lines, tail = _split_complete_jsonl_lines(chunk[scan_at:])
+        line_offset = start_byte + scan_at
         physical = 0
         transport = 0
         enrichment = 0
         parse_errors = 0
         max_seq = 0
-        for line in text.splitlines():
-            if not line.strip():
+        for line_bytes in lines:
+            if not line_bytes.strip():
+                line_offset += len(line_bytes) + 1
                 continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
+            row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=line_offset)
+            line_offset += len(line_bytes) + 1
+            if err or row is None:
                 parse_errors += 1
-                continue
-            if not isinstance(row, dict):
-                parse_errors += 1
+                self._persist_forensic_blob_locked(
+                    capture_session_id, line_bytes, prefix="jsonl_line_error"
+                )
                 continue
             record_type = row.get("record_type")
             if record_type == "PHYSICAL":
@@ -937,7 +1031,49 @@ class RawCaptureEventStore:
             enrichment_count=enrichment,
             parse_error_count=parse_errors,
             max_sequenced=max_seq,
+            incomplete_tail=bool(tail),
         )
+
+    def _iter_jsonl_line_bytes_backward_locked(
+        self, path: Path, *, max_lines: int | None = None
+    ):
+        """Yield complete JSONL line payloads from newest to oldest."""
+        size = path.stat().st_size
+        if size == 0:
+            return
+        window = self._reverse_scan_window
+        carry = b""
+        pos = size
+        yielded = 0
+        while pos > 0 and (max_lines is None or yielded < max_lines):
+            read_len = min(window, pos)
+            pos -= read_len
+            with open(path, "rb") as handle:
+                handle.seek(pos)
+                chunk = handle.read(read_len)
+            self._meter_read(read_len)
+            data = chunk + carry
+            if pos > 0:
+                delimiter = data.find(b"\n")
+                if delimiter < 0:
+                    carry = data
+                    continue
+                carry = data[:delimiter]
+                lines_block = data[delimiter + 1 :]
+            else:
+                lines_block = data
+                carry = b""
+            if not lines_block:
+                continue
+            for line_bytes in reversed(lines_block.split(b"\n")):
+                if not line_bytes:
+                    continue
+                yield line_bytes
+                yielded += 1
+                if max_lines is not None and yielded >= max_lines:
+                    return
+        if carry and (max_lines is None or yielded < max_lines):
+            yield carry
 
     def _file_ends_with_newline(self, capture_session_id: str) -> bool:
         path = self._events_path(capture_session_id)
@@ -952,6 +1088,29 @@ class RawCaptureEventStore:
         self._meter_read(1)
         return last == b"\n"
 
+    def _rows_from_backward_lines_locked(
+        self, path: Path, *, max_physical: int
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        physical_rows: list[dict[str, Any]] = []
+        enrichments: dict[str, dict[str, Any]] = {}
+        scan_budget = max(max_physical * 8, max_physical + 16)
+        for line_bytes in self._iter_jsonl_line_bytes_backward_locked(
+            path, max_lines=scan_budget
+        ):
+            row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=-1)
+            if err or row is None:
+                continue
+            record_type = row.get("record_type")
+            event_id = str(row.get("event_id") or "")
+            if record_type == "ENRICHMENT" and event_id:
+                enrichments.setdefault(event_id, row)
+            elif record_type == "PHYSICAL" and event_id:
+                physical_rows.append(row)
+                if len(physical_rows) >= max_physical:
+                    break
+        physical_rows.reverse()
+        return physical_rows, enrichments
+
     def _recent_merged_physical_locked(
         self, capture_session_id: str, *, limit: int
     ) -> list[MergedRawEvent]:
@@ -959,46 +1118,9 @@ class RawCaptureEventStore:
         path = self._events_path(capture_session_id)
         if not path.is_file():
             return []
-        size = path.stat().st_size
-        window = 512 * 1024
-        physical_rows: list[dict[str, Any]] = []
-        enrichments: dict[str, dict[str, Any]] = {}
-        offset = size
-        while offset > 0 and len(physical_rows) < limit:
-            read_size = min(window, offset)
-            offset -= read_size
-            with open(path, "rb") as handle:
-                handle.seek(offset)
-                chunk = handle.read(read_size)
-            self._meter_read(read_size)
-            try:
-                text = chunk.decode("utf-8")
-            except UnicodeDecodeError:
-                text = chunk.decode("utf-8", errors="replace")
-            lines = [line for line in text.splitlines() if line.strip()]
-            batch_physical: list[dict[str, Any]] = []
-            batch_enrichments: dict[str, dict[str, Any]] = {}
-            for line in reversed(lines):
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                record_type = row.get("record_type")
-                event_id = str(row.get("event_id") or "")
-                if record_type == "ENRICHMENT" and event_id:
-                    batch_enrichments.setdefault(event_id, row)
-                elif record_type == "PHYSICAL" and event_id:
-                    batch_physical.append(row)
-            for event_id, row in batch_enrichments.items():
-                enrichments.setdefault(event_id, row)
-            for row in batch_physical:
-                physical_rows.append(row)
-                if len(physical_rows) >= limit:
-                    break
-        physical_rows = physical_rows[:limit]
-        physical_rows.reverse()
+        physical_rows, enrichments = self._rows_from_backward_lines_locked(
+            path, max_physical=limit
+        )
         return self._merged_events_from_physical_rows(
             [(row, enrichments.get(str(row.get("event_id") or ""))) for row in physical_rows]
         )
@@ -1010,46 +1132,12 @@ class RawCaptureEventStore:
         path = self._events_path(capture_session_id)
         if not path.is_file():
             return []
-        size = path.stat().st_size
-        window = 512 * 1024
-        physical_pairs: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
-        enrichments: dict[str, dict[str, Any]] = {}
-        offset = size
-        while offset > 0 and len(physical_pairs) < max_rows:
-            read_size = min(window, offset)
-            offset -= read_size
-            with open(path, "rb") as handle:
-                handle.seek(offset)
-                chunk = handle.read(read_size)
-            self._meter_read(read_size)
-            try:
-                text = chunk.decode("utf-8")
-            except UnicodeDecodeError:
-                text = chunk.decode("utf-8", errors="replace")
-            lines = [line for line in text.splitlines() if line.strip()]
-            batch_physical: list[dict[str, Any]] = []
-            batch_enrichments: dict[str, dict[str, Any]] = {}
-            for line in reversed(lines):
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                record_type = row.get("record_type")
-                event_id = str(row.get("event_id") or "")
-                if record_type == "ENRICHMENT" and event_id:
-                    batch_enrichments.setdefault(event_id, row)
-                elif record_type == "PHYSICAL" and event_id:
-                    batch_physical.append(row)
-            for event_id, row in batch_enrichments.items():
-                enrichments.setdefault(event_id, row)
-            for row in batch_physical:
-                event_id = str(row.get("event_id") or "")
-                physical_pairs.append((row, enrichments.get(event_id)))
-                if len(physical_pairs) >= max_rows:
-                    break
-        return physical_pairs[:max_rows]
+        physical_rows, enrichments = self._rows_from_backward_lines_locked(
+            path, max_physical=max_rows
+        )
+        return [
+            (row, enrichments.get(str(row.get("event_id") or ""))) for row in physical_rows
+        ]
 
     def _merged_events_from_physical_rows(
         self, rows: list[tuple[dict[str, Any], dict[str, Any] | None]]
