@@ -168,6 +168,7 @@ class CaptureService:
         self._pipeline_inflight = 0
         self._pipeline_fatal_error: str | None = None
         self._camera_session_epoch = 0
+        self._camera_open_epoch: int | None = None
         self._camera_io_lock = threading.Lock()
         self._event_id_to_photo_id: dict[str, str] = {}
         env_max, env_late_ms, env_finish = _photo_pipeline_config_from_environment()
@@ -697,8 +698,13 @@ class CaptureService:
             LOGGER.warning("async camera session open failed (non-fatal): %s", exc)
             return
         with self._lock:
-            stale = epoch != self._camera_session_epoch
-        if stale and hasattr(camera, "close_capture_session"):
+            if epoch == self._camera_session_epoch:
+                self._camera_open_epoch = epoch
+                return
+            owner_epoch = self._camera_open_epoch
+        if owner_epoch is not None and owner_epoch != epoch:
+            return
+        if hasattr(camera, "close_capture_session"):
             with self._camera_io_lock:
                 camera.close_capture_session()  # type: ignore[attr-defined]
 
@@ -712,6 +718,7 @@ class CaptureService:
         with self._lock:
             self._camera_session_epoch += 1
             camera = self._camera
+            self._camera_open_epoch = None
         if camera is not None and hasattr(camera, "close_capture_session"):
             with self._camera_io_lock:
                 camera.close_capture_session()  # type: ignore[attr-defined]
