@@ -1,0 +1,615 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString("es-AR"));
+  const esc = (v) =>
+    String(v).replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+    );
+  const cls = (s) =>
+    s === "Reconocida" || s === "Completa"
+      ? "green"
+      : s === "Fallida"
+        ? "red"
+        : s === "Pendiente"
+          ? "blue"
+          : "amber";
+
+  let view = "home";
+  let rawPage = 0;
+  let galleryPage = 0;
+  let lastHome = null;
+  let lastState = null;
+  let lastSync = null;
+  let elapsedBase = null;
+  let currentClient = "";
+  let currentInventory = "";
+  let historySessionId = null;
+
+  function toast(t) {
+    $("toast").textContent = t;
+    $("toast").classList.add("show");
+    setTimeout(() => $("toast").classList.remove("show"), 2800);
+  }
+
+  function badge(t) {
+    return `<span class="pill compact ${cls(t)}">${esc(t)}</span>`;
+  }
+
+  async function json(path, options) {
+    const response = await fetch(path, options);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || data.error || "request_failed");
+    return data;
+  }
+
+  function timefmtFromIso(started) {
+    if (!started) return "00:00:00";
+    const t0 = Date.parse(started);
+    if (Number.isNaN(t0)) return "00:00:00";
+    const s = Math.max(0, Math.floor((Date.now() - t0) / 1000));
+    return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
+      .map((x) => String(x).padStart(2, "0"))
+      .join(":");
+  }
+
+  function nav(name) {
+    view = name;
+    document.querySelectorAll(".page").forEach((p) =>
+      p.classList.toggle("active", p.id === name)
+    );
+    document.querySelectorAll(".nav button").forEach((b) =>
+      b.classList.toggle("active", b.dataset.nav === name)
+    );
+    window.scrollTo(0, 0);
+    refreshView();
+  }
+
+  function updateHeader() {
+    const localOk = lastSync && Date.now() - lastSync < 15000;
+    const setPill = (id, ok, on, off) => {
+      const el = $(id);
+      el.className = "pill " + (ok ? "green" : "amber");
+      el.innerHTML = `<i class="dot"></i> ${ok ? on : off}`;
+    };
+    setPill("local-status", localOk, "Placa conectada", "Datos desactualizados");
+    const backend = lastHome?.connectivity?.backend_configured;
+    setPill("net-status", backend, "Backend configurado", "Sin backend / offline");
+    const scanning = lastState?.scanning;
+    const scannerState = lastState?.scanner_state;
+    setPill(
+      "scanner-status",
+      scanning || scannerState === "listening",
+      "Escáner OK",
+      esc(scannerState || "Escáner")
+    );
+    const cam = lastHome?.connectivity?.camera_state;
+    const camOk = cam && cam !== "disabled" && cam !== "unavailable";
+    setPill("cam-status", camOk, "Cámara OK", esc(cam || "Cámara"));
+    if (lastSync) {
+      $("last-sync").textContent =
+        "Actualizado " +
+        new Date(lastSync).toLocaleTimeString("es-AR", { hour12: false });
+    }
+  }
+
+  function applyHome(data) {
+    lastHome = data;
+    const c = data.counters || {};
+    $("total").textContent = fmt(c.raw_physical_total);
+    $("recognized").textContent = fmt(c.recognized);
+    $("rejected").textContent = fmt(c.rejected);
+    $("unclassified").textContent = fmt(c.pending_classification);
+    $("complete").textContent = fmt(c.photos_complete);
+    $("pending").textContent = fmt(c.photos_pending);
+    $("failed").textContent = fmt(c.photos_failed);
+    const ctx = data.context || {};
+    $("ctx-client").textContent = esc(ctx.client || "—");
+    $("ctx-inventory").textContent = esc(ctx.inventory || "—");
+    $("ctx-aisle").textContent = esc(ctx.aisle || "—");
+    $("elapsed").textContent = timefmtFromIso(ctx.started_at);
+    const state = ctx.session_state || "IDLE";
+    const halted = (data.alerts || []).some((a) => a.level === "critical");
+    const cap = $("capture-state");
+    cap.className = "pill " + (halted ? "red" : state === "ACTIVE" ? "green" : "blue");
+    cap.innerHTML =
+      "<i class=\"dot\"></i> " +
+      (halted
+        ? "ADQUISICIÓN DETENIDA"
+        : state === "ACTIVE"
+          ? "CAPTURANDO"
+          : state === "FINISHED"
+            ? "FINALIZADA"
+            : esc(state));
+    const alertBox = $("main-alert");
+    const crit = (data.alerts || []).find((a) => a.level === "critical");
+    alertBox.hidden = !crit;
+    alertBox.textContent = crit ? crit.message : "";
+    $("feed").innerHTML =
+      (data.recent_events || [])
+        .map(
+          (e) =>
+            `<div class="feed-row" data-event="${esc(e.event_id)}" tabindex="0">` +
+            `<span class="muted">#${e.sequence}</span><div><div class="code">${esc(e.code)}</div>` +
+            `<div class="muted">${esc(e.received_at || "")}</div></div>${badge(e.classification)}</div>`
+        )
+        .join("") || '<p class="muted">Todavía no hay lecturas.</p>';
+    const lp = data.latest_photo;
+    const img = $("latest-photo");
+    if (lp && lp.image_url) {
+      img.hidden = false;
+      img.src = lp.image_url + "?t=" + encodeURIComponent(lp.captured_at || "");
+      img.alt = "Fotografía evento " + (lp.event_id || "");
+      $("photo-tag").textContent = "Evento · " + esc(lp.event_id || "");
+      $("photo-code").textContent = esc(lp.code || "—");
+      $("photo-time").textContent =
+        esc(lp.captured_at || "—") +
+        (lp.latency_ms != null ? " · " + Math.round(lp.latency_ms) + " ms" : "");
+      $("photo-status").className = "pill green";
+      $("photo-status").textContent = "✓ Capturada";
+      $("zoom").disabled = false;
+    } else {
+      img.hidden = true;
+      img.removeAttribute("src");
+      $("photo-tag").textContent = "Sin evidencia capturada";
+      $("photo-code").textContent = "—";
+      $("photo-time").textContent = "—";
+      $("photo-status").className = "pill amber";
+      $("photo-status").textContent = "Sin fotografías";
+      $("zoom").disabled = true;
+    }
+    const pw = $("photo-alert");
+    pw.hidden = !data.photo_warning;
+    pw.textContent = data.photo_warning || "";
+    if (data.photo_warning) pw.className = "notice";
+  }
+
+  function applyCaptureControls(state) {
+    lastState = state;
+    const capture = state.capture || {};
+    const active = capture.state === "ACTIVE";
+    const pending = active || capture.state === "EXPORT_FAILED";
+    $("aisle").disabled = pending;
+    $("capture-start").disabled = pending || state.scanning;
+    $("capture-finish").disabled = !(
+      active ||
+      capture.state === "EXPORT_FAILED" ||
+      (capture.state === "FINISHED" && capture.physical_count && !capture.package_filename)
+    );
+    $("capture-download").disabled = !capture.package_filename;
+    $("capture-export-retry").hidden = capture.state !== "EXPORT_FAILED";
+    $("capture-upload-retry").hidden = true;
+    $("operation-title").textContent = active
+      ? "Sesión activa"
+      : capture.state === "FINISHED"
+        ? "Sesión finalizada"
+        : "Sin captura";
+    $("config-state").textContent = active
+      ? "Congelado durante captura"
+      : "Editable para nueva sesión";
+    $("config-state").className = "pill " + (active ? "amber" : "green");
+    const lock = active || state.scanning;
+    $("client").disabled = lock;
+    $("inventory").disabled = lock || !$("client").value;
+    $("supplier").disabled = lock || !$("client").value;
+    $("create-inventory").disabled = lock || !$("client").value;
+    $("aisle").value = capture.aisle_code || $("aisle").value;
+  }
+
+  async function pollCore() {
+    try {
+      const [home, state] = await Promise.all([
+        json("/api/panel/home", { cache: "no-store" }),
+        json("/api/state", { cache: "no-store" }),
+      ]);
+      lastSync = Date.now();
+      applyHome(home);
+      applyCaptureControls(state);
+      updateHeader();
+      if (view === "home") {
+        /* counters already updated */
+      }
+    } catch (_) {
+      $("last-sync").textContent = "Sin conexión con la placa";
+      setPillDisconnected();
+    }
+  }
+
+  function setPillDisconnected() {
+    ["local-status", "scanner-status"].forEach((id) => {
+      const el = $(id);
+      el.className = "pill red";
+      el.innerHTML = '<i class="dot"></i> Desconectado';
+    });
+  }
+
+  async function rawView() {
+    const limit = 18;
+    const offset = rawPage * limit;
+    const q = $("search").value.trim();
+    const cf = $("classfilter").value;
+    const pf = $("photofilter").value;
+    const params = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+      q,
+      classification: cf,
+      photo: pf,
+    });
+    if (historySessionId) params.set("session_id", historySessionId);
+    const data = await json("/api/panel/raw-events?" + params);
+    const pages = Math.max(1, Math.ceil((data.total || 0) / limit));
+    rawPage = Math.min(rawPage, pages - 1);
+    $("raw-count").textContent =
+      fmt(data.total) + " de " + fmt(data.total_raw) + " eventos";
+    $("raw-body").innerHTML =
+      (data.items || [])
+        .map(
+          (e) =>
+            `<tr data-event="${esc(e.event_id)}" tabindex="0"><td>#${e.sequence}</td>` +
+            `<td>${esc(e.received_at || "")}</td><td class="code">${esc(e.payload_text || e.payload_bytes_b64 || "")}</td>` +
+            `<td>${badge(e.classification)}</td><td>${esc(e.position || "—")}</td><td>${badge(e.photo_state)}</td></tr>`
+        )
+        .join("") || "<tr><td colspan=\"6\">Sin resultados.</td></tr>";
+    $("raw-page").textContent = "Página " + (rawPage + 1) + " de " + pages;
+    $("raw-prev").disabled = rawPage === 0;
+    $("raw-next").disabled = rawPage >= pages - 1;
+  }
+
+  async function galleryView() {
+    const limit = 9;
+    const offset = galleryPage * limit;
+    const params = new URLSearchParams({
+      offset: String(offset),
+      limit: String(limit),
+      photo: $("gallery-filter").value,
+    });
+    if (historySessionId) params.set("session_id", historySessionId);
+    const data = await json("/api/panel/photos?" + params);
+    const pages = Math.max(1, Math.ceil((data.total || 0) / limit));
+    galleryPage = Math.min(galleryPage, pages - 1);
+    $("gallery-count").textContent = fmt(data.total) + " eventos con estado fotográfico";
+    $("gallery").innerHTML =
+      (data.items || [])
+        .map((e) => {
+          const inner =
+            e.image_url && e.photo_state === "Completa"
+              ? `<img loading="lazy" src="${esc(e.image_url)}" alt="Foto #${e.sequence}">`
+              : `<div class="missing">Foto ${esc(e.photo_state).toLowerCase()}</div>`;
+          return (
+            `<button type="button" class="panel tile" data-event="${esc(e.event_id || "")}">` +
+            inner +
+            `<div class="tilemeta"><b>#${e.sequence}</b>${badge(e.photo_state)}</div>` +
+            `<div class="code">${esc(e.code)}</div><div class="muted">${esc(e.captured_at || "")}</div></button>`
+          );
+        })
+        .join("") || '<p class="muted">No hay fotografías en este estado.</p>';
+    $("gallery-page").textContent = "Página " + (galleryPage + 1) + " de " + pages;
+    $("gallery-prev").disabled = galleryPage === 0;
+    $("gallery-next").disabled = galleryPage >= pages - 1;
+  }
+
+  async function historyView() {
+    const data = await json("/api/panel/sessions");
+    const items = data.items || [];
+    $("history-count").textContent = items.length + " sesiones";
+    $("session-list").innerHTML = items
+      .map((s) => {
+        const st = s.upload_state || s.state;
+        const pill =
+          String(st).includes("FAIL") || s.state === "EXPORT_FAILED"
+            ? "red"
+            : s.state === "FINISHED"
+              ? "green"
+              : "amber";
+        return (
+          `<div class="session-row"><div><h3>${esc(s.inventory_id || "—")} · ${esc(s.aisle_code || "—")}</h3>` +
+          `<div class="tagline"><span class="muted">${esc(s.started_at || "")}</span>` +
+          `<span class="muted">${fmt(s.physical_count)} lecturas RAW</span>` +
+          `<span class="pill ${pill}">${esc(st)}</span></div></div>` +
+          `<button type="button" class="small" data-session="${esc(s.capture_session_id)}">Ver sesión →</button></div>`
+        );
+      })
+      .join("");
+  }
+
+  async function diagnosticsView() {
+    const data = await json("/api/panel/diagnostics");
+    const m = data.metrics || {};
+    const fmtBytes = (b) =>
+      b == null ? "—" : (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+    const memPct =
+      m.memory_total_bytes && m.memory_used_bytes
+        ? Math.round((m.memory_used_bytes / m.memory_total_bytes) * 100)
+        : null;
+    const diskPct =
+      m.storage_total_bytes && m.storage_used_bytes
+        ? Math.round((m.storage_used_bytes / m.storage_total_bytes) * 100)
+        : null;
+    const blocks = [
+      ["CPU", (m.cpu_load_percent != null ? m.cpu_load_percent + "%" : "—"), "Carga", m.cpu_load_percent],
+      [
+        "Memoria",
+        fmtBytes(m.memory_used_bytes) + " / " + fmtBytes(m.memory_total_bytes),
+        "Utilización",
+        memPct,
+      ],
+      ["Temperatura", m.temperature_celsius != null ? m.temperature_celsius + " °C" : "—", "SoC", 55],
+      [
+        "Almacenamiento",
+        fmtBytes(m.storage_free_bytes) + " libres",
+        "Espacio disponible",
+        diskPct != null ? 100 - diskPct : null,
+      ],
+      ["Uptime", m.uptime_seconds != null ? Math.round(m.uptime_seconds / 60) + " min" : "—", "Sistema", null],
+    ];
+    $("diag-metrics").innerHTML = blocks
+      .map(
+        (x) =>
+          `<div class="panel diag"><div class="label">${x[0]}</div><strong>${esc(x[1])}</strong>` +
+          `<div class="muted">${esc(x[2])}</div>` +
+          (x[3] == null ? "" : `<div class="meter"><span style="width:${Math.min(100, x[3])}%"></span></div>`) +
+          `</div>`
+      )
+      .join("");
+    const comp = data.components || {};
+    $("components").innerHTML = [
+      ["Escáner GM65-S", comp.scanning || comp.scanner_state === "listening"],
+      ["Cámara", comp.camera_state && comp.camera_state !== "disabled"],
+      ["Persistencia RAW", !comp.raw_persistence_fatal],
+      ["Captura", comp.capture_state === "ACTIVE" || comp.capture_state === "FINISHED"],
+    ]
+      .map(
+        (x) =>
+          `<div class="list-item"><b>${esc(x[0])}</b><span class="pill ${x[1] ? "green" : "amber"}">` +
+          `<i class="dot"></i>${x[1] ? "Operativo" : "No disponible"}</span></div>`
+      )
+      .join("");
+    const warn = $("diag-warning");
+    if (comp.raw_persistence_fatal) {
+      warn.hidden = false;
+      warn.textContent =
+        "Adquisición RAW detenida por condición crítica. Los eventos ya persistidos se conservan.";
+    } else warn.hidden = true;
+    $("logs").textContent = (data.recent_errors || []).join("\n") || "Sin errores recientes.";
+  }
+
+  async function loadClients(selected) {
+    const data = await json("/api/config/clients");
+    $("client").replaceChildren(
+      new Option("Seleccionar cliente…", ""),
+      ...data.items.map((item) => new Option(item.name, item.client_id))
+    );
+    if (selected) $("client").value = selected;
+  }
+
+  async function loadInventories(clientId, selected) {
+    $("inventory").replaceChildren(new Option("Seleccionar inventario…", ""));
+    $("inventory").disabled = !clientId;
+    if (!clientId) return;
+    const data = await json("/api/inventories?client_id=" + encodeURIComponent(clientId));
+    data.items.forEach((item) =>
+      $("inventory").append(new Option(item.name || item.id, item.id))
+    );
+    if (selected) $("inventory").value = selected;
+    currentInventory = $("inventory").value;
+  }
+
+  async function loadSuppliers(clientId, selected) {
+    $("supplier").replaceChildren(new Option("Sin validación (escanear todo)", ""));
+    $("supplier").disabled = !clientId;
+    if (!clientId) return;
+    const data = await json(
+      "/api/config/clients/" + encodeURIComponent(clientId) + "/suppliers"
+    );
+    data.items.forEach((item) =>
+      $("supplier").append(new Option(item.name, item.client_supplier_id))
+    );
+    if (selected) $("supplier").value = selected;
+  }
+
+  async function applySelection(clientId, supplierId) {
+    const data = await json("/api/selection", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, supplier_id: supplierId || null }),
+    });
+    currentClient = data.client_id;
+    $("selection-summary").textContent = `Cliente: ${data.client_id} · Proveedor: ${
+      data.supplier_id || "sin validación"
+    }`;
+  }
+
+  function refreshView() {
+    if (view === "raw") rawView().catch((e) => toast(e.message));
+    if (view === "photos") galleryView().catch((e) => toast(e.message));
+    if (view === "history") historyView().catch((e) => toast(e.message));
+    if (view === "diagnostics") diagnosticsView().catch((e) => toast(e.message));
+  }
+
+  async function showEventDetail(eventId) {
+    if (!eventId) return;
+    const params = historySessionId
+      ? "?session_id=" + encodeURIComponent(historySessionId)
+      : "";
+    const e = await json("/api/panel/raw-events/" + encodeURIComponent(eventId) + params);
+    const img =
+      e.photo && e.photo.file_name
+        ? `<img src="/api/media/photos/${encodeURIComponent(
+            historySessionId || lastHome?.capture_session_id || ""
+          )}/${encodeURIComponent(e.photo.file_name)}" alt="Foto">`
+        : `<div class="notice">Fotografía no disponible</div>`;
+    $("dialog-title").textContent = "Evento RAW #" + e.sequence;
+    $("dialog-content").innerHTML =
+      img +
+      `<div class="details">` +
+      [
+        ["Código", e.payload_text || e.payload_bytes_b64],
+        ["Hora", e.received_at],
+        ["Clasificación", e.classification],
+        ["Posición", e.position],
+        ["Bytes", e.payload_byte_length],
+        ["Evento", e.event_id],
+      ]
+        .map(
+          (x) =>
+            `<div><div class="label">${x[0]}</div><b>${esc(x[1] ?? "—")}</b></div>`
+        )
+        .join("") +
+      "</div>";
+    if (!$("dialog").open) $("dialog").showModal();
+  }
+
+  document.addEventListener("click", (ev) => {
+    const navBtn = ev.target.closest("[data-nav]");
+    if (navBtn) nav(navBtn.dataset.nav);
+    const row = ev.target.closest("[data-event]");
+    if (row && row.dataset.event) showEventDetail(row.dataset.event).catch((e) => toast(e.message));
+    const sess = ev.target.closest("[data-session]");
+    if (sess) {
+      historySessionId = sess.dataset.session;
+      toast("Sesión histórica seleccionada");
+      nav("raw");
+    }
+  });
+
+  $("close-dialog").onclick = () => $("dialog").close();
+  $("zoom").onclick = () => {
+    const lp = lastHome?.latest_photo;
+    if (lp?.event_id) showEventDetail(lp.event_id).catch((e) => toast(e.message));
+  };
+
+  ["search", "classfilter", "photofilter"].forEach((id) =>
+    $(id).addEventListener(id === "search" ? "input" : "change", () => {
+      rawPage = 0;
+      rawView().catch(() => {});
+    })
+  );
+  $("raw-prev").onclick = () => {
+    rawPage--;
+    rawView().catch(() => {});
+  };
+  $("raw-next").onclick = () => {
+    rawPage++;
+    rawView().catch(() => {});
+  };
+  $("gallery-filter").onchange = () => {
+    galleryPage = 0;
+    galleryView().catch(() => {});
+  };
+  $("gallery-prev").onclick = () => {
+    galleryPage--;
+    galleryView().catch(() => {});
+  };
+  $("gallery-next").onclick = () => {
+    galleryPage++;
+    galleryView().catch(() => {});
+  };
+  $("refresh-diag").onclick = () => diagnosticsView().catch((e) => toast(e.message));
+
+  $("theme").onchange = () =>
+    document.body.classList.toggle("dark", $("theme").value === "dark");
+
+  $("client").onchange = async () => {
+    currentInventory = "";
+    await loadSuppliers($("client").value, "");
+    await loadInventories($("client").value, "");
+    await applySelection($("client").value, null);
+  };
+  $("supplier").onchange = () => applySelection(currentClient, $("supplier").value);
+  $("inventory").onchange = async () => {
+    if (!$("inventory").value) return;
+    await json("/api/inventory-context", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ inventory_id: $("inventory").value }),
+    });
+    currentInventory = $("inventory").value;
+  };
+
+  $("create-inventory").onclick = async () => {
+    const name = $("new-inventory").value.trim();
+    if (!$("client").value || !name) return toast("Cliente y nombre requeridos");
+    const data = await json("/api/inventories/local", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: $("client").value, name }),
+    });
+    await loadInventories($("client").value, data.inventory_id);
+    $("new-inventory").value = "";
+    toast("Inventario local creado");
+  };
+
+  $("import-config").onclick = async () => {
+    const file = $("offline-file").files[0];
+    if (!file) return toast("Seleccioná un archivo JSON");
+    const form = new FormData();
+    form.append("file", file, file.name);
+    const response = await fetch("/api/config/import", { method: "POST", body: form });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.message || data.error);
+    $("offline-status").textContent = "Importación completada";
+    await loadClients(currentClient);
+    toast("Configuración importada");
+  };
+
+  $("capture-start").onclick = async () => {
+    const aisle = $("aisle").value.trim();
+    if (!aisle) return toast("Ingresá el pasillo");
+    await json("/api/capture/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        aisle_code: aisle,
+        inventory_id: $("inventory").value || null,
+      }),
+    });
+    historySessionId = null;
+    toast("Captura iniciada");
+    pollCore();
+  };
+
+  $("capture-finish").onclick = () => {
+    $("dialog-title").textContent = "Finalizar captura";
+    $("dialog-content").innerHTML =
+      "<p>Se cerrará la sesión actual. Las lecturas RAW ya persistidas no se pierden.</p>" +
+      '<div class="actions"><button type="button" id="cancel-finish">Cancelar</button>' +
+      '<button type="button" id="confirm-finish" class="danger">Finalizar y exportar</button></div>';
+    $("dialog").showModal();
+    $("cancel-finish").onclick = () => $("dialog").close();
+    $("confirm-finish").onclick = async () => {
+      $("dialog").close();
+      try {
+        await fetch("/api/capture/finish", { method: "POST" });
+        toast("Sesión finalizada");
+        pollCore();
+      } catch (e) {
+        toast("Error al finalizar");
+      }
+    };
+  };
+
+  $("capture-download").onclick = () => {
+    window.location.href = "/api/capture/download";
+  };
+  $("capture-export-retry").onclick = async () => {
+    await json("/api/capture/export", { method: "POST" });
+    toast("Exportación reintentada");
+    pollCore();
+  };
+  $("capture-upload-retry").onclick = async () => {
+    await json("/api/capture/upload", { method: "POST" });
+    toast("Envío reintentado");
+    pollCore();
+  };
+
+  loadClients()
+    .then(() => pollCore())
+    .catch(() => pollCore());
+  setInterval(() => {
+    pollCore();
+    if (view === "home" && lastHome?.context?.started_at) {
+      $("elapsed").textContent = timefmtFromIso(lastHome.context.started_at);
+    }
+    if (view !== "home") refreshView();
+  }, 2500);
+})();

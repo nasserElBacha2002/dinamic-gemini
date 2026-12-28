@@ -256,7 +256,9 @@ class CaptureService:
                 code,
                 self._capture_session_id,
             )
-            return self._snapshot_locked()
+            snapshot = self._snapshot_locked()
+        self._open_camera_session()
+        return snapshot
 
     def abort_start(self, error: str) -> dict[str, object]:
         with self._lock:
@@ -271,7 +273,9 @@ class CaptureService:
             self._error = error
             if self._session_store is not None:
                 self._session_store.clear_active_pointer()
-            return self._snapshot_locked()
+            snapshot = self._snapshot_locked()
+        self._close_camera_session()
+        return snapshot
 
     def ingest_serial_line(self, line: RawScanLine, scanner_sequence: int) -> str:
         """Persist a physical scan before recognition.
@@ -543,7 +547,9 @@ class CaptureService:
                     self._physical_count,
                     self._f2_accepted_count,
                 )
-                return self._snapshot_locked()
+                snapshot = self._snapshot_locked()
+                self._close_camera_session()
+                return snapshot
             assert self._aisle_code is not None
             filename = f"{self._aisle_code}.txt"
             content = "\n".join(record.line for record in self._records) + "\n"
@@ -572,7 +578,9 @@ class CaptureService:
                 filename,
                 archived_filename,
             )
-            return self._snapshot_locked()
+            snapshot = self._snapshot_locked()
+        self._close_camera_session()
+        return snapshot
 
     def mark_export_failed(self, error: str) -> dict[str, object]:
         """Mark capture export failure.
@@ -667,6 +675,16 @@ class CaptureService:
             "next_sequence_number": self._next_sequence_number,
             "photo_pipeline": self._photo_pipeline_metrics_locked(),
         }
+
+    def _open_camera_session(self) -> None:
+        camera = self._camera
+        if camera is not None and hasattr(camera, "open_capture_session"):
+            camera.open_capture_session()  # type: ignore[attr-defined]
+
+    def _close_camera_session(self) -> None:
+        camera = self._camera
+        if camera is not None and hasattr(camera, "close_capture_session"):
+            camera.close_capture_session()  # type: ignore[attr-defined]
 
     def _photo_worker_loop(self) -> None:
         assert self._photo_queue is not None
