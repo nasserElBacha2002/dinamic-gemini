@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
 
 from config.models import RecognitionSnapshot, SnapshotValidationError
 from durable_io import fsync_directory
+
+LOGGER = logging.getLogger(__name__)
+
+
+class SnapshotRevisionArchiveConflict(RuntimeError):
+    """The same revision key already maps to different snapshot contents."""
 
 
 class SnapshotRevisionArchive:
@@ -19,24 +27,40 @@ class SnapshotRevisionArchive:
     def directory(self) -> Path:
         return self._directory
 
+    @staticmethod
+    def revision_digest(bundle_revision: str) -> str:
+        return hashlib.sha256(bundle_revision.encode("utf-8")).hexdigest()
+
     def _path_for(self, bundle_revision: str) -> Path:
-        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in bundle_revision)
-        return self._directory / f"{safe}.json"
+        return self._directory / f"{self.revision_digest(bundle_revision)}.json"
 
     def remember(self, snapshot: RecognitionSnapshot) -> None:
         revision = (snapshot.bundle_revision or "").strip()
         if not revision:
             return
         target = self._path_for(revision)
-        if target.is_file():
-            return
-        self._directory.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(
             snapshot.as_dict(),
             ensure_ascii=True,
             sort_keys=True,
             separators=(",", ":"),
         )
+        if target.is_file():
+            try:
+                existing_raw = target.read_text(encoding="utf-8")
+            except OSError as exc:
+                LOGGER.warning(
+                    "cannot read existing recognition revision archive %s: %s",
+                    target,
+                    exc,
+                )
+                return
+            if existing_raw != payload:
+                raise SnapshotRevisionArchiveConflict(
+                    f"bundle_revision {revision!r} already archived with different content"
+                )
+            return
+        self._directory.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(
             prefix=f".{target.name}.",
             dir=self._directory,

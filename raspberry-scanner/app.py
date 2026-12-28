@@ -32,6 +32,7 @@ from config.inventory_catalog import (
     default_catalog_path,
     merge_inventory_list_items,
 )
+from config.capture_binding import release_capture_freeze_if_terminal
 from config.coordination import CONFIG_CATALOG_LOCK
 from config.offline_package import OfflinePackageError, OfflinePackageImporter
 from inventory_context import (
@@ -41,6 +42,7 @@ from inventory_context import (
     inventory_context_status,
     operational_config_for_capture_start,
     peek_inventory_operational_config,
+    restore_frozen_operational_context_from_selection,
     sync_or_load_inventory_context,
 )
 from package_upload_store import PackageUploadStore
@@ -126,6 +128,21 @@ def make_handler(
     offline_package_importer: OfflinePackageImporter | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     selection_operation_lock = threading.Lock()
+
+    def _release_capture_freeze_if_terminal() -> None:
+        release_capture_freeze_if_terminal(
+            str(capture_service.snapshot().get("state") or ""),
+            end_recognition_freeze=recognition_service.end_capture_freeze,
+            clear_inventory_freeze=clear_frozen_operational_context,
+        )
+
+    def _conflict_capture_body(extra: dict[str, object]) -> dict[str, object]:
+        body = dict(extra)
+        snapshot = capture_service.snapshot()
+        body["capture"] = dict(snapshot) if "capture" not in body else body["capture"]
+        if recognition_service.capture_binding_status().get("capture_active"):
+            body["capture_binding"] = recognition_service.capture_binding_status()
+        return body
 
     class RequestHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
@@ -488,30 +505,37 @@ def make_handler(
                 return
 
             if path == "/api/capture/finish":
+                capture: dict[str, object] | None = None
                 try:
                     with selection_operation_lock:
                         session.stop()
                         capture_service.finish()
                         capture = self._export_package_after_finish()
                 except CaptureError as exc:
+                    _release_capture_freeze_if_terminal()
                     self._send_json(
                         HTTPStatus.CONFLICT,
-                        {
-                            "error": str(exc),
-                            "capture": self._public_capture_snapshot(),
-                        },
+                        _conflict_capture_body(
+                            {
+                                "error": str(exc),
+                                "capture": self._public_capture_snapshot(),
+                            }
+                        ),
                     )
                     return
                 except PackageUploadError as exc:
                     capture_service.mark_export_failed(f"{exc.code}: {exc}")
                     self._send_json(
                         HTTPStatus.CONFLICT,
-                        {
-                            "error": exc.code,
-                            "message": str(exc),
-                            "capture": self._public_capture_snapshot(),
-                        },
+                        _conflict_capture_body(
+                            {
+                                "error": exc.code,
+                                "message": str(exc),
+                                "capture": self._public_capture_snapshot(),
+                            }
+                        ),
                     )
+                    _release_capture_freeze_if_terminal()
                     return
                 except Exception as exc:
                     capture_service.mark_export_failed(
@@ -519,16 +543,18 @@ def make_handler(
                     )
                     self._send_json(
                         HTTPStatus.CONFLICT,
-                        {
-                            "error": "package_export_failed",
-                            "message": str(exc),
-                            "capture": self._public_capture_snapshot(),
-                        },
+                        _conflict_capture_body(
+                            {
+                                "error": "package_export_failed",
+                                "message": str(exc),
+                                "capture": self._public_capture_snapshot(),
+                            }
+                        ),
                     )
+                    _release_capture_freeze_if_terminal()
                     return
-                finally:
-                    recognition_service.end_capture_freeze()
-                    clear_frozen_operational_context()
+                _release_capture_freeze_if_terminal()
+                assert capture is not None
                 self._send_json(HTTPStatus.OK, capture)
                 return
 
@@ -1318,20 +1344,14 @@ def main() -> None:
         selection_payload = restored.get("selection")
         if isinstance(selection_payload, dict):
             recognition_service.restore_capture_freeze_from_session(selection_payload)
-            inventory_id = selection_payload.get("capture_inventory_id") or restored.get(
-                "inventory_id"
+            inventory_restore = restore_frozen_operational_context_from_selection(
+                selection_payload
             )
-            client_raw = selection_payload.get("client_id")
-            client_id = str(client_raw).strip() if client_raw else None
-            if isinstance(inventory_id, str) and inventory_id.strip():
-                try:
-                    operational = operational_config_for_capture_start(
-                        inventory_id=inventory_id.strip(),
-                        client_id=client_id,
-                    )
-                    begin_frozen_operational_context(operational)
-                except InventoryContextError:
-                    pass
+            if not inventory_restore.get("inventory_context_restored"):
+                LOGGER.warning(
+                    "inventory context freeze restore incomplete: %s",
+                    inventory_restore.get("reason"),
+                )
     from session_package_upload import (
         package_export_directory_from_environment,
         package_upload_store_from_environment,

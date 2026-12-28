@@ -9,6 +9,7 @@ are reported as unresolved; they are never treated as DINAMIC or accepted.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from typing import Any
 
 from config.models import RecognitionProfile, RecognitionSnapshot
 from config.service import ConfigService
+
+LOGGER = logging.getLogger(__name__)
 
 
 class SelectionError(ValueError):
@@ -67,6 +70,9 @@ class RecognitionService:
             snapshot = self._config_service.snapshot()
             if snapshot is not None:
                 policy["latest_bundle_revision"] = snapshot.bundle_revision
+        from inventory_context import capture_selection_extensions
+
+        policy.update(capture_selection_extensions())
         return policy
 
     def capture_binding_status(self) -> dict[str, object]:
@@ -161,10 +167,23 @@ class RecognitionService:
             if self._capture_binding is not None and self._capture_binding.inventory_id:
                 return self._capture_binding.inventory_id
         try:
-            from inventory_context import peek_inventory_operational_config
+            from inventory_context import (
+                InventoryContextError,
+                peek_inventory_operational_config,
+            )
 
             cached = peek_inventory_operational_config()
-        except Exception:
+        except InventoryContextError as exc:
+            LOGGER.warning(
+                "inventory context unavailable for auto-sync inventory_id: %s",
+                exc.code,
+            )
+            return None
+        except OSError as exc:
+            LOGGER.warning(
+                "inventory context path unreadable for auto-sync inventory_id: %s",
+                exc,
+            )
             return None
         return cached.inventory_id if cached else None
 
@@ -214,11 +233,11 @@ class RecognitionService:
             return {
                 "accepted": True,
                 "classification": "RAW",
-                "recognition": self._policy(selection),
+                "recognition": self._policy_for_selection(selection),
             }
 
         if binding is not None and binding.snapshot_unavailable:
-            policy = self._policy(selection)
+            policy = self._policy_for_selection(selection)
             policy["capture_config_state"] = "FROZEN_REVISION_UNAVAILABLE"
             return {
                 "accepted": True,
@@ -233,7 +252,7 @@ class RecognitionService:
             return {
                 "accepted": False,
                 "classification": "CONFIGURATION_INVALID",
-                "recognition": self._policy(selection),
+                "recognition": self._policy_for_selection(selection),
             }
 
         outcomes = {
@@ -272,10 +291,18 @@ class RecognitionService:
             },
         }
 
+    def _active_snapshot_for_policy(self) -> RecognitionSnapshot | None:
+        with self._lock:
+            binding = self._capture_binding
+            frozen = self._capture_snapshot
+        if binding is not None:
+            return frozen
+        return self._config_service.snapshot()
+
     def _policy_for_selection(self, selection: Selection) -> dict[str, object]:
         if selection.supplier_id is None:
             return self._policy(selection)
-        snapshot = self._config_service.snapshot()
+        snapshot = self._active_snapshot_for_policy()
         client = snapshot.client(selection.client_id) if snapshot and selection.client_id else None
         supplier = client.supplier(selection.supplier_id) if client else None
         return self._policy(

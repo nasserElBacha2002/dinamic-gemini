@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import os
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from durable_io import fsync_directory
+
+LOGGER = logging.getLogger(__name__)
 
 
 class InventoryContextError(ValueError):
@@ -103,23 +111,220 @@ class InventoryOperationalConfig:
 
 _CAPTURE_CONTEXT_LOCK = threading.Lock()
 _FROZEN_OPERATIONAL_CONTEXT: InventoryOperationalConfig | None = None
+_FROZEN_CONTEXT_REVISION: str | None = None
 
 
-def begin_frozen_operational_context(config: InventoryOperationalConfig) -> None:
+def frozen_operational_context_archive_directory() -> Path:
+    return default_export_directory().parent / "frozen-inventory-contexts"
+
+
+def _operational_context_payload(config: InventoryOperationalConfig) -> dict[str, object]:
+    body: dict[str, object] = {
+        "inventory_id": config.inventory_id,
+        "aisles": [
+            {"aisle_id": aisle_id, "aisle_code": aisle_code}
+            for aisle_code, aisle_id in config.aisles
+        ],
+    }
+    if config.client_id:
+        body["client_id"] = config.client_id
+    return body
+
+
+def operational_context_fingerprint(config: InventoryOperationalConfig) -> str:
+    canonical = json.dumps(
+        _operational_context_payload(config),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def archive_frozen_operational_context(config: InventoryOperationalConfig) -> str:
+    revision = operational_context_fingerprint(config)
+    directory = frozen_operational_context_archive_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{revision}.json"
+    payload = json.dumps(
+        _operational_context_payload(config),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if target.is_file():
+        try:
+            existing = target.read_text(encoding="utf-8")
+        except OSError as exc:
+            LOGGER.warning(
+                "frozen inventory context archive unreadable %s: %s",
+                target,
+                exc,
+            )
+            return revision
+        if existing != payload:
+            LOGGER.error(
+                "frozen inventory context archive %s content drift (fingerprint %s)",
+                target,
+                revision,
+            )
+        return revision
+    fd, temp_name = tempfile.mkstemp(prefix=f".{revision}.", dir=directory)
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, target)
+        fsync_directory(directory)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+    return revision
+
+
+def load_archived_operational_context(revision: str) -> InventoryOperationalConfig | None:
+    wanted = (revision or "").strip()
+    if not wanted:
+        return None
+    path = frozen_operational_context_archive_directory() / f"{wanted}.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    try:
+        return InventoryOperationalConfig.from_dict(data)
+    except InventoryContextError:
+        return None
+
+
+def begin_frozen_operational_context(config: InventoryOperationalConfig) -> str:
+    revision = archive_frozen_operational_context(config)
     with _CAPTURE_CONTEXT_LOCK:
-        global _FROZEN_OPERATIONAL_CONTEXT
+        global _FROZEN_OPERATIONAL_CONTEXT, _FROZEN_CONTEXT_REVISION
         _FROZEN_OPERATIONAL_CONTEXT = config
+        _FROZEN_CONTEXT_REVISION = revision
+    return revision
 
 
 def clear_frozen_operational_context() -> None:
     with _CAPTURE_CONTEXT_LOCK:
-        global _FROZEN_OPERATIONAL_CONTEXT
+        global _FROZEN_OPERATIONAL_CONTEXT, _FROZEN_CONTEXT_REVISION
         _FROZEN_OPERATIONAL_CONTEXT = None
+        _FROZEN_CONTEXT_REVISION = None
 
 
 def peek_frozen_operational_context() -> InventoryOperationalConfig | None:
     with _CAPTURE_CONTEXT_LOCK:
         return _FROZEN_OPERATIONAL_CONTEXT
+
+
+def capture_selection_extensions() -> dict[str, object]:
+    with _CAPTURE_CONTEXT_LOCK:
+        frozen = _FROZEN_OPERATIONAL_CONTEXT
+        revision = _FROZEN_CONTEXT_REVISION
+    if frozen is None or not revision:
+        return {}
+    return {
+        "capture_inventory_context_revision": revision,
+        "capture_inventory_id": frozen.inventory_id,
+    }
+
+
+def _archived_context_candidates_for_inventory(
+    inventory_id: str,
+) -> list[InventoryOperationalConfig]:
+    target = (inventory_id or "").strip()
+    if not target:
+        return []
+    directory = frozen_operational_context_archive_directory()
+    if not directory.is_dir():
+        return []
+    matches: list[InventoryOperationalConfig] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+            config = InventoryOperationalConfig.from_dict(data)
+        except (OSError, json.JSONDecodeError, InventoryContextError):
+            continue
+        if config.inventory_id == target:
+            matches.append(config)
+    return matches
+
+
+def restore_frozen_operational_context_from_selection(
+    selection_payload: dict[str, object],
+) -> dict[str, object]:
+    global _FROZEN_OPERATIONAL_CONTEXT, _FROZEN_CONTEXT_REVISION
+    revision_raw = selection_payload.get("capture_inventory_context_revision")
+    revision = str(revision_raw).strip() if revision_raw else ""
+    if not revision:
+        inventory_raw = selection_payload.get("capture_inventory_id")
+        inventory_id = str(inventory_raw).strip() if inventory_raw else ""
+        candidates = _archived_context_candidates_for_inventory(inventory_id)
+        if len(candidates) == 1:
+            config = candidates[0]
+            revision = operational_context_fingerprint(config)
+            LOGGER.warning(
+                "active capture restore inferred inventory context revision %s "
+                "from single archive for inventory %s",
+                revision,
+                inventory_id,
+            )
+            with _CAPTURE_CONTEXT_LOCK:
+                _FROZEN_OPERATIONAL_CONTEXT = config
+                _FROZEN_CONTEXT_REVISION = revision
+            return {
+                "inventory_context_restored": True,
+                "capture_inventory_context_revision": revision,
+                "inventory_id": config.inventory_id,
+                "reason": "CAPTURE_INVENTORY_CONTEXT_INFERRED_FROM_ARCHIVE",
+            }
+        if len(candidates) > 1:
+            LOGGER.error(
+                "active capture restore ambiguous archives for inventory %s",
+                inventory_id,
+            )
+            return {
+                "inventory_context_restored": False,
+                "reason": "CAPTURE_INVENTORY_CONTEXT_ARCHIVE_AMBIGUOUS",
+                "capture_inventory_id": inventory_id,
+            }
+        LOGGER.warning(
+            "active capture restore missing capture_inventory_context_revision"
+        )
+        return {
+            "inventory_context_restored": False,
+            "reason": "CAPTURE_INVENTORY_CONTEXT_REVISION_MISSING",
+            "capture_inventory_id": inventory_id or None,
+        }
+    config = load_archived_operational_context(revision)
+    if config is None:
+        LOGGER.error(
+            "archived inventory context %s unavailable after restart",
+            revision,
+        )
+        return {
+            "inventory_context_restored": False,
+            "reason": "CAPTURE_INVENTORY_CONTEXT_UNAVAILABLE",
+            "capture_inventory_context_revision": revision,
+        }
+    with _CAPTURE_CONTEXT_LOCK:
+        _FROZEN_OPERATIONAL_CONTEXT = config
+        _FROZEN_CONTEXT_REVISION = revision
+    return {
+        "inventory_context_restored": True,
+        "capture_inventory_context_revision": revision,
+        "inventory_id": config.inventory_id,
+    }
 
 
 def default_export_directory() -> Path:
@@ -255,6 +460,27 @@ def inventory_context_status() -> dict[str, object]:
     }
 
 
+def _operational_config_from_catalog(
+    inventory_id: str,
+    *,
+    expected_client_id: str | None,
+) -> InventoryOperationalConfig | None:
+    from config.inventory_catalog import InventoryCatalogRepository, default_catalog_path
+
+    config = InventoryCatalogRepository(default_catalog_path()).load().contexts.get(
+        inventory_id.strip()
+    )
+    if config is None:
+        return None
+    expected = (expected_client_id or "").strip()
+    if expected and config.client_id and config.client_id != expected:
+        raise InventoryContextError(
+            "INVENTORY_CLIENT_MISMATCH",
+            "el inventario no pertenece al cliente seleccionado",
+        )
+    return config
+
+
 def operational_config_for_capture_start(
     *,
     inventory_id: str | None,
@@ -264,22 +490,40 @@ def operational_config_for_capture_start(
     target_inventory = (inventory_id or "").strip() or None
     target_client = (client_id or "").strip() or None
     if target_inventory:
-        try:
-            return sync_or_load_inventory_context(
-                target_inventory,
-                expected_client_id=target_client,
-            )
-        except InventoryContextError as exc:
-            if exc.code not in {
-                "INVENTORY_CONTEXT_UNAVAILABLE_OFFLINE",
-                "INVENTORY_CONTEXT_SYNC_NOT_CONFIGURED",
-                "INVENTORY_CONTEXT_SYNC_FAILED",
-            }:
-                raise
+        if _catalog_local_provisional_inventory(target_inventory):
             return activate_inventory_context_from_catalog(
                 target_inventory,
                 expected_client_id=target_client,
             )
+        catalog_config = _operational_config_from_catalog(
+            target_inventory,
+            expected_client_id=target_client,
+        )
+        if catalog_config is not None:
+            return catalog_config
+        cached = peek_inventory_operational_config()
+        if _cached_config_usable(
+            cached, inventory_id=target_inventory, client_id=target_client
+        ):
+            assert cached is not None
+            return cached
+        if _device_sync_credentials() is not None:
+            try:
+                return sync_inventory_context_from_backend(
+                    inventory_id=target_inventory,
+                    expected_client_id=target_client,
+                )
+            except InventoryContextError as exc:
+                if exc.code in _CATALOG_FALLBACK_CODES:
+                    return activate_inventory_context_from_catalog(
+                        target_inventory,
+                        expected_client_id=target_client,
+                    )
+                raise
+        return activate_inventory_context_from_catalog(
+            target_inventory,
+            expected_client_id=target_client,
+        )
     cached = peek_inventory_operational_config()
     if _cached_config_usable(cached, inventory_id=None, client_id=target_client):
         assert cached is not None
