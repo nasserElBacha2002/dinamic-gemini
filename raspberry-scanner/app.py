@@ -228,7 +228,8 @@ def make_handler(
 
     class RequestHandler(BaseHTTPRequestHandler):
         def _panel_authorized(self) -> bool:
-            if authorize_panel_request(self.headers):
+            headers = getattr(self, "headers", {})
+            if authorize_panel_request(headers):
                 return True
             self._send_json(
                 HTTPStatus.UNAUTHORIZED,
