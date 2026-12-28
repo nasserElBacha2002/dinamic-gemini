@@ -13,6 +13,16 @@ from durable_io import fsync_directory
 
 PhotoStatus = Literal["CAPTURING", "COMPLETE", "PHOTO_FAILED"]
 
+PHOTO_ASSOCIATION_PENDING = "PENDING"
+PHOTO_ASSOCIATION_CAPTURING = "CAPTURING"
+PHOTO_ASSOCIATION_COMPLETE = "COMPLETE"
+PHOTO_ASSOCIATION_FAILED = "FAILED"
+PHOTO_ASSOCIATION_CAMERA_DISABLED = "CAMERA_DISABLED"
+PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE = "CAMERA_UNAVAILABLE"
+PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT = "LATE_POTENTIALLY_INCORRECT"
+PHOTO_ASSOCIATION_QUEUE_SATURATED = "QUEUE_SATURATED"
+PHOTO_ASSOCIATION_INTERRUPTED = "INTERRUPTED_UNKNOWN"
+
 _ACTIVE_FILE = "_active.json"
 
 
@@ -29,6 +39,9 @@ class PhotoCaptureRecord:
     photo_size_bytes: int | None = None
     error: str | None = None
     scan_semantics: dict[str, Any] | None = None
+    event_id: str | None = None
+    association_state: str = PHOTO_ASSOCIATION_PENDING
+    photo_timing: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -42,20 +55,28 @@ class PhotoCaptureRecord:
             "photo_sha256": self.photo_sha256,
             "photo_size_bytes": self.photo_size_bytes,
             "error": self.error,
+            "event_id": self.event_id,
+            "association_state": self.association_state,
         }
         if self.scan_semantics is not None:
             payload["scan_semantics"] = self.scan_semantics
+        if self.photo_timing is not None:
+            payload["photo_timing"] = self.photo_timing
         return payload
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> PhotoCaptureRecord:
         semantics = raw.get("scan_semantics")
+        timing = raw.get("photo_timing")
+        status = str(raw["status"])
+        if status not in {"CAPTURING", "COMPLETE", "PHOTO_FAILED"}:
+            status = "PHOTO_FAILED"
         return cls(
             capture_photo_id=str(raw["capture_photo_id"]),
             sequence_number=int(raw["sequence_number"]),
             scanner_sequence=int(raw["scanner_sequence"]),
             export_line=str(raw["export_line"]),
-            status=str(raw["status"]),
+            status=status,  # type: ignore[assignment]
             captured_at=str(raw.get("captured_at") or ""),
             file_name=raw.get("file_name"),
             photo_sha256=raw.get("photo_sha256"),
@@ -66,6 +87,11 @@ class PhotoCaptureRecord:
             ),
             error=raw.get("error"),
             scan_semantics=dict(semantics) if isinstance(semantics, dict) else None,
+            event_id=str(raw["event_id"]).strip() if raw.get("event_id") else None,
+            association_state=str(
+                raw.get("association_state") or PHOTO_ASSOCIATION_PENDING
+            ),
+            photo_timing=dict(timing) if isinstance(timing, dict) else None,
         )
 
 
