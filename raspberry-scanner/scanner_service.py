@@ -54,6 +54,7 @@ class Reading:
     decision: dict[str, object] | None = None
     event_id: str | None = None
     raw_payload: bytes | None = None
+    received_at_monotonic: float | None = None
 
     def as_dict(self) -> dict[str, object]:
         result: dict[str, object] = {
@@ -63,6 +64,8 @@ class Reading:
         }
         if self.event_id is not None:
             result["event_id"] = self.event_id
+        if self.received_at_monotonic is not None:
+            result["received_at_monotonic"] = self.received_at_monotonic
         if self.decision is not None:
             result.update(self.decision)
         return result
@@ -156,6 +159,7 @@ class ScannerSession:
         | None = None,
         reading_listener: Callable[[Reading], None] | None = None,
         listener_error_handler: Callable[[Exception], None] | None = None,
+        capture_telemetry_provider: Callable[[], dict[str, object]] | None = None,
     ) -> None:
         if max_readings < 1:
             raise ValueError("max_readings must be at least 1")
@@ -174,6 +178,7 @@ class ScannerSession:
         self._raw_transport_handler = raw_transport_handler
         self._reading_listener = reading_listener
         self._listener_error_handler = listener_error_handler
+        self._capture_telemetry_provider = capture_telemetry_provider
         self._listener_error: str | None = None
         self._acquisition_halted = False
 
@@ -213,7 +218,7 @@ class ScannerSession:
             return self._snapshot_locked()
 
     def _snapshot_locked(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "scanning": self._requested,
             "scanner_state": self._scanner_state,
             "error": self._error,
@@ -222,6 +227,14 @@ class ScannerSession:
             "count": self._sequence,
             "readings": [reading.as_dict() for reading in reversed(self._readings)],
         }
+        if self._capture_telemetry_provider is not None:
+            try:
+                telemetry = self._capture_telemetry_provider()
+                if isinstance(telemetry, dict):
+                    payload["capture_telemetry"] = telemetry
+            except Exception as exc:
+                payload["capture_telemetry_error"] = f"{type(exc).__name__}: {exc}"
+        return payload
 
     def _run(self) -> None:
         reader_generation = -1
@@ -358,6 +371,7 @@ class ScannerSession:
                 decision,
                 event_id=event_id,
                 raw_payload=line.payload,
+                received_at_monotonic=line.received_at_monotonic,
             )
             with self._lock:
                 if not self._requested or self._generation != reader_generation:

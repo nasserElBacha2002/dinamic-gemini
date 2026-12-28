@@ -104,13 +104,13 @@ class CapturePhotoIntegrationTests(unittest.TestCase):
         capture.wait_for_photo_pipeline_idle()
         self.assertEqual(camera.call_count, 1)
 
-    def test_invalid_scan_does_not_trigger_camera(self) -> None:
+    def test_invalid_scan_still_attempts_photo_evidence(self) -> None:
         camera = FakeCamera()
         capture, _, _ = build_capture(self.root, camera)
         capture.start("A1")
         capture.record(rejected_reading(1))
         capture.wait_for_photo_pipeline_idle()
-        self.assertEqual(camera.call_count, 0)
+        self.assertEqual(camera.call_count, 1)
 
     def test_successful_capture_is_complete_with_hash(self) -> None:
         camera = FakeCamera()
@@ -313,10 +313,10 @@ class CapturePhotoIntegrationTests(unittest.TestCase):
         assert capture._photo_queue is not None
         real_put = capture._photo_queue.put
 
-        def gated_put(item) -> None:
+        def gated_put(item, block=True, timeout=None) -> None:
             if item is not None:
                 gate.wait(5.0)
-            real_put(item)
+            real_put(item, block=block, timeout=timeout)
 
         capture._photo_queue.put = gated_put  # type: ignore[method-assign]
 
@@ -371,15 +371,27 @@ class CapturePhotoIntegrationTests(unittest.TestCase):
             capture.finish()
         self.assertLess(time.monotonic() - started, 0.5)
 
-    def test_unexpected_worker_failure_marks_pipeline_fatal(self) -> None:
+    def test_unexpected_worker_failure_does_not_stop_raw_acquisition(self) -> None:
         camera = FakeCamera()
         capture, _, _ = build_capture(self.root, camera)
         capture.start("A1")
-        with patch.object(capture, "_update_photo_record", side_effect=RuntimeError("boom")):
+        real_execute = capture._execute_photo_job
+        failures = {"count": 0}
+
+        def flaky_execute(job) -> None:
+            failures["count"] += 1
+            if failures["count"] == 1:
+                raise RuntimeError("boom")
+            real_execute(job)
+
+        with patch.object(capture, "_execute_photo_job", side_effect=flaky_execute):
             capture.record(position_reading(1))
             time.sleep(0.3)
-        with self.assertRaisesRegex(CaptureError, "capture_pipeline_fatal"):
-            capture.finish()
+        capture.record(position_reading(2))
+        capture.wait_for_photo_pipeline_idle()
+        self.assertEqual(capture.snapshot()["physical_count"], 2)
+        finished = capture.finish()
+        self.assertEqual(finished["state"], "FINISHED")
 
     def test_pipeline_wait_timeout_uses_total_deadline(self) -> None:
         camera = FakeCamera(delay_seconds=0.5)

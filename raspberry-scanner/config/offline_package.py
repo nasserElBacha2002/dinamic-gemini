@@ -26,6 +26,7 @@ from config.models import (
     SnapshotValidationError,
     SUPPORTED_SCHEMA_VERSION,
 )
+from config.coordination import CONFIG_CATALOG_LOCK
 from config.repository import SnapshotRepository
 
 
@@ -270,7 +271,7 @@ class OfflinePackageImporter:
         self._catalog_repository = catalog_repository
 
     def import_json_bytes(self, raw: bytes) -> OfflinePackageImportResult:
-        with _PACKAGE_IMPORT_LOCK:
+        with CONFIG_CATALOG_LOCK, _PACKAGE_IMPORT_LOCK:
             try:
                 data = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:

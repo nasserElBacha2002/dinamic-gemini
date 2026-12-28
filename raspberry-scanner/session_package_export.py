@@ -220,18 +220,40 @@ def _select_export_photos(session: CaptureSessionState) -> list[PhotoCaptureReco
     return sorted(exportable, key=lambda p: p.sequence_number)
 
 
+def _missing_photo_timing_summary(
+    timing: dict[str, object] | None,
+) -> dict[str, object] | None:
+    if not timing:
+        return None
+    keys = (
+        "frame_latency_comparable",
+        "latency_note",
+        "total_latency_ms",
+        "total_latency_ms_unavailable",
+        "capture_latency_ms",
+    )
+    summary = {key: timing[key] for key in keys if key in timing}
+    return summary or None
+
+
 def _missing_photo_manifest_entries(
     failed_photos: list[PhotoCaptureRecord],
 ) -> list[dict[str, object]]:
-    return [
-        {
+    entries: list[dict[str, object]] = []
+    for photo in failed_photos:
+        entry: dict[str, object] = {
             "capture_photo_id": photo.capture_photo_id,
             "sequence_number": photo.sequence_number,
             "reason": "PHOTO_FAILED",
             "error": photo.error or "",
         }
-        for photo in failed_photos
-    ]
+        if photo.association_state:
+            entry["association_state"] = photo.association_state
+        timing_summary = _missing_photo_timing_summary(photo.photo_timing)
+        if timing_summary is not None:
+            entry["photo_timing"] = timing_summary
+        entries.append(entry)
+    return entries
 
 
 def _resolve_photo_assets(
@@ -302,20 +324,25 @@ def _build_manifest(
     for asset in photos:
         photo = asset.record
         assert photo.file_name is not None
-        photo_entries.append(
-            {
-                "capture_photo_id": photo.capture_photo_id,
-                "client_file_id": photo.capture_photo_id,
-                "sequence_number": photo.sequence_number,
-                "file_name": photo.file_name,
-                "mime_type": "image/jpeg",
-                "size_bytes": asset.size_bytes,
-                "sha256": asset.sha256,
-                "width": None,
-                "height": None,
-                "asset_variant": "ORIGINAL",
-            }
-        )
+        entry: dict[str, object] = {
+            "capture_photo_id": photo.capture_photo_id,
+            "client_file_id": photo.capture_photo_id,
+            "sequence_number": photo.sequence_number,
+            "file_name": photo.file_name,
+            "mime_type": "image/jpeg",
+            "size_bytes": asset.size_bytes,
+            "sha256": asset.sha256,
+            "width": None,
+            "height": None,
+            "asset_variant": "ORIGINAL",
+        }
+        if photo.association_state:
+            entry["association_state"] = photo.association_state
+        if photo.error:
+            entry["error"] = photo.error
+        if photo.photo_timing is not None:
+            entry["photo_timing"] = photo.photo_timing
+        photo_entries.append(entry)
     included = len(photo_entries)
     body: dict[str, object] = {
         "schema_version": LOCAL_CSV_SCHEMA_VERSION,
