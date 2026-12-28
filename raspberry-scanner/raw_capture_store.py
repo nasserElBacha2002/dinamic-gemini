@@ -24,6 +24,7 @@ Commit protocol (sequence integrity):
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -612,6 +613,13 @@ class RawCaptureEventStore:
             except FileNotFoundError:
                 return b""
 
+    def build_export_jsonl_bytes(
+        self, capture_session_id: str
+    ) -> tuple[bytes, bool, int]:
+        """Lossless export bytes; rebuild valid lines when the on-disk log has corruption."""
+        with self._lock:
+            return self._build_export_jsonl_bytes_locked(capture_session_id)
+
     def count_all_receptions(self, capture_session_id: str) -> int:
         return self.count_physical_events(capture_session_id) + self.count_transport_events(
             capture_session_id
@@ -686,14 +694,71 @@ class RawCaptureEventStore:
         return prefix_len, incomplete
 
     def _persist_forensic_blob_locked(
-        self, capture_session_id: str, payload: bytes, *, prefix: str
+        self,
+        capture_session_id: str,
+        payload: bytes,
+        *,
+        prefix: str,
+        line_offset: int | None = None,
     ) -> Path:
         forensic = self._forensic_dir(capture_session_id)
         forensic.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        forensic_path = forensic / f"{prefix}_{stamp}_{uuid.uuid4().hex[:8]}.bin"
+        digest = hashlib.sha256(payload).hexdigest()[:16]
+        if line_offset is not None:
+            forensic_path = forensic / f"{prefix}_offset_{line_offset}_{digest}.bin"
+        else:
+            forensic_path = forensic / f"{prefix}_{digest}.bin"
+        if forensic_path.is_file():
+            return forensic_path
         self._write_bytes_atomic(forensic_path, payload)
         return forensic_path
+
+    def _build_export_jsonl_bytes_locked(
+        self, capture_session_id: str
+    ) -> tuple[bytes, bool, int]:
+        path = self._events_path(capture_session_id)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return b"", False, 0
+        if not data:
+            return b"", False, 0
+        lines, tail = _split_complete_jsonl_lines(data)
+        valid_chunks: list[bytes] = []
+        parse_errors = 0
+        recovered = False
+        offset = 0
+        for line_bytes in lines:
+            _, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=offset)
+            if err:
+                parse_errors += 1
+                recovered = True
+                self._persist_forensic_blob_locked(
+                    capture_session_id,
+                    line_bytes,
+                    prefix="jsonl_line_error",
+                    line_offset=offset,
+                )
+                offset += len(line_bytes) + 1
+                continue
+            valid_chunks.append(line_bytes + b"\n")
+            offset += len(line_bytes) + 1
+        if tail:
+            _, err = self._parse_jsonl_line_bytes(tail, line_offset=offset)
+            if err:
+                parse_errors += 1
+                recovered = True
+                self._persist_forensic_blob_locked(
+                    capture_session_id,
+                    tail,
+                    prefix="jsonl_line_error",
+                    line_offset=offset,
+                )
+            else:
+                valid_chunks.append(tail + b"\n")
+        if not recovered:
+            return data, False, 0
+        return b"".join(valid_chunks), True, parse_errors
 
     def _parse_jsonl_line_bytes(
         self, line_bytes: bytes, *, line_offset: int
@@ -725,12 +790,18 @@ class RawCaptureEventStore:
         lines, tail = _split_complete_jsonl_lines(data)
         offset = 0
         for line_bytes in lines:
-            row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=offset)
+            current_offset = offset
+            row, err = self._parse_jsonl_line_bytes(
+                line_bytes, line_offset=current_offset
+            )
             offset += len(line_bytes) + 1
             if err:
                 parse_errors.append(err)
                 self._persist_forensic_blob_locked(
-                    capture_session_id, line_bytes, prefix="jsonl_line_error"
+                    capture_session_id,
+                    line_bytes,
+                    prefix="jsonl_line_error",
+                    line_offset=current_offset,
                 )
                 continue
             if row is not None:
@@ -1005,12 +1076,18 @@ class RawCaptureEventStore:
             if not line_bytes.strip():
                 line_offset += len(line_bytes) + 1
                 continue
-            row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=line_offset)
+            current_offset = line_offset
+            row, err = self._parse_jsonl_line_bytes(
+                line_bytes, line_offset=current_offset
+            )
             line_offset += len(line_bytes) + 1
             if err or row is None:
                 parse_errors += 1
                 self._persist_forensic_blob_locked(
-                    capture_session_id, line_bytes, prefix="jsonl_line_error"
+                    capture_session_id,
+                    line_bytes,
+                    prefix="jsonl_line_error",
+                    line_offset=current_offset,
                 )
                 continue
             record_type = row.get("record_type")
@@ -1093,10 +1170,7 @@ class RawCaptureEventStore:
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
         physical_rows: list[dict[str, Any]] = []
         enrichments: dict[str, dict[str, Any]] = {}
-        scan_budget = max(max_physical * 8, max_physical + 16)
-        for line_bytes in self._iter_jsonl_line_bytes_backward_locked(
-            path, max_lines=scan_budget
-        ):
+        for line_bytes in self._iter_jsonl_line_bytes_backward_locked(path):
             row, err = self._parse_jsonl_line_bytes(line_bytes, line_offset=-1)
             if err or row is None:
                 continue
@@ -1108,7 +1182,6 @@ class RawCaptureEventStore:
                 physical_rows.append(row)
                 if len(physical_rows) >= max_physical:
                     break
-        physical_rows.reverse()
         return physical_rows, enrichments
 
     def _recent_merged_physical_locked(
