@@ -158,6 +158,7 @@ def build_local_csv_rows(
     device_id: str,
     export_id: str | None = None,
     exported_at: str | None = None,
+    allow_empty: bool = False,
 ) -> LocalCsvBuildResult:
     export_id_value = export_id or str(uuid.uuid4())
     exported_at_value = exported_at or _utc_now_iso()
@@ -308,7 +309,20 @@ def build_local_csv_rows(
             )
 
     if not rows:
-        raise ValueError("PACKAGE_EXPORT_EMPTY")
+        if not allow_empty:
+            raise ValueError("PACKAGE_EXPORT_EMPTY")
+        csv_text = build_csv_document(rows)
+        return LocalCsvBuildResult(
+            export_id=export_id_value,
+            exported_at=exported_at_value,
+            csv_text=csv_text,
+            csv_checksum_sha256=_sha256_hex(csv_text),
+            row_count=0,
+            product_result_count=0,
+            position_event_count=0,
+            rejected_detection_count=0,
+            rows=tuple(),
+        )
     product_rows = [
         r
         for r in rows
@@ -317,7 +331,7 @@ def build_local_csv_rows(
         and (r["internal_code"].strip() or r["label_id"].strip())
     ]
     rejected_rows = [r for r in rows if r["detection_status"] == "REJECTED"]
-    if not product_rows and not rejected_rows:
+    if not product_rows and not rejected_rows and not allow_empty:
         raise ValueError("PACKAGE_EXPORT_NO_PRODUCTS")
 
     csv_text = build_csv_document(rows)
