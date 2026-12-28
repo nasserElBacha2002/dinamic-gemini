@@ -14,6 +14,10 @@ from capture_session_store import (
     CaptureSessionState,
     PhotoCaptureRecord,
 )
+
+_CSV_PRODUCTIVE_REJECTED_ASSOCIATION = frozenset(
+    {PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT}
+)
 from local_package_contract import LOCAL_CSV_HEADERS, LOCAL_CSV_SCHEMA_VERSION
 from scan_semantics import (
     ScanSemantics,
@@ -149,23 +153,35 @@ def _photo_requires_review(photo: PhotoCaptureRecord) -> bool:
 
 
 def _csv_detection_fields_for_photo(photo: PhotoCaptureRecord) -> dict[str, str]:
-    """Map photo association to productive CSV detection contract (backend parser)."""
+    """Map photo association to productive CSV detection contract (backend parser).
+
+    Only late/unconfirmed *correlation* is audit-only (``REJECTED``). Photo pipeline
+   failures and legacy rows without association stay importable with ``requires_review``.
+    """
+    association = (photo.association_state or "").strip()
+    if association in _CSV_PRODUCTIVE_REJECTED_ASSOCIATION:
+        return {
+            "detection_status": "REJECTED",
+            "requires_review": "true",
+            "error_code": "PHOTO_ASSOCIATION_LATE",
+        }
     if _photo_association_confirmed(photo) and not photo.error:
         return {
             "detection_status": "RESOLVED",
             "requires_review": "false",
             "error_code": "",
         }
-    association = (photo.association_state or "").strip()
-    if association == PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT:
-        error_code = "PHOTO_ASSOCIATION_LATE"
+    requires_review = _photo_requires_review(photo)
+    error_code = ""
+    if photo.error:
+        error_code = photo.error.split(":", 1)[0].strip() or photo.error.strip()
     elif association:
         error_code = association
-    else:
-        error_code = "PHOTO_ASSOCIATION_UNCONFIRMED"
+    elif photo.status == "PHOTO_FAILED":
+        error_code = "PHOTO_FAILED"
     return {
-        "detection_status": "REJECTED",
-        "requires_review": "true",
+        "detection_status": "RESOLVED",
+        "requires_review": "true" if requires_review else "false",
         "error_code": error_code,
     }
 

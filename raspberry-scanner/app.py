@@ -1360,18 +1360,19 @@ def main() -> None:
         photos_root=photos_root,
     )
     restored = capture_service.snapshot()
-    if restored.get("state") == "ACTIVE":
-        selection_payload = restored.get("selection")
-        if isinstance(selection_payload, dict):
-            recognition_service.restore_capture_freeze_from_session(selection_payload)
-            inventory_restore = restore_frozen_operational_context_from_selection(
-                selection_payload
+    selection_payload = restored.get("selection")
+    if restored.get("state") in {"ACTIVE", "FINISHED", "EXPORT_FAILED"} and isinstance(
+        selection_payload, dict
+    ):
+        recognition_service.restore_capture_freeze_from_session(selection_payload)
+        inventory_restore = restore_frozen_operational_context_from_selection(
+            selection_payload
+        )
+        if not inventory_restore.get("inventory_context_restored"):
+            LOGGER.warning(
+                "inventory context freeze restore incomplete: %s",
+                inventory_restore.get("reason"),
             )
-            if not inventory_restore.get("inventory_context_restored"):
-                LOGGER.warning(
-                    "inventory context freeze restore incomplete: %s",
-                    inventory_restore.get("reason"),
-                )
     from session_package_upload import (
         package_export_directory_from_environment,
         package_upload_store_from_environment,

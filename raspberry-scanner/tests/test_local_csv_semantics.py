@@ -11,6 +11,7 @@ sys.modules.setdefault("pyodbc", types.ModuleType("pyodbc"))
 from capture_session_store import (
     PHOTO_ASSOCIATION_COMPLETE,
     PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    PHOTO_ASSOCIATION_QUEUE_SATURATED,
     CaptureSessionState,
     PhotoCaptureRecord,
 )
@@ -267,6 +268,110 @@ class LocalCsvSemanticsTests(unittest.TestCase):
         self.assertEqual(row["requires_review"], "true")
         self.assertEqual(row["detection_status"], "REJECTED")
         self.assertEqual(row["error_code"], "PHOTO_ASSOCIATION_LATE")
+
+    def test_photo_pipeline_failure_stays_productive_resolved(self) -> None:
+        from src.domain.product_labels.format import build_product_label_payload
+
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=1
+        )
+        decision = {
+            "accepted": True,
+            "classification": "ITEM",
+            "recognition": {
+                "selection_mode": "SPECIFIC",
+                "results": {
+                    "ITEM": {
+                        "status": "VALID",
+                        "source": "DINAMIC",
+                        "label_id": "A1B2C3D4E5",
+                        "internal_code": "SKU",
+                        "quantity": 1,
+                    }
+                },
+            },
+        }
+        semantics = build_scan_semantics(valid, decision, export_line=valid)
+        assert semantics is not None
+        photo = PhotoCaptureRecord(
+            capture_photo_id="photo-saturated",
+            sequence_number=1,
+            scanner_sequence=1,
+            export_line=valid,
+            status="PHOTO_FAILED",
+            captured_at="2026-01-01T00:00:01Z",
+            file_name="0001.jpg",
+            photo_sha256=None,
+            photo_size_bytes=None,
+            scan_semantics=semantics.to_dict(),
+            association_state=PHOTO_ASSOCIATION_QUEUE_SATURATED,
+            error="photo_queue_saturated",
+        )
+        built = build_local_csv_rows(
+            self._session(),
+            complete_photos=[photo],
+            inventory_id="inventory-1",
+            aisle_id="aisle-1",
+            device_id="device",
+            export_id="export-photo-fail",
+            exported_at="2026-01-01T00:00:02Z",
+        )
+        row = built.rows[0]
+        self.assertEqual(row["detection_status"], "RESOLVED")
+        self.assertEqual(row["requires_review"], "true")
+        self.assertNotEqual(row["error_code"], "PHOTO_ASSOCIATION_LATE")
+
+    def test_legacy_missing_association_stays_productive_resolved(self) -> None:
+        from src.domain.product_labels.format import build_product_label_payload
+
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=1
+        )
+        photo = self._photo(
+            sequence=1,
+            decision={
+                "accepted": True,
+                "classification": "ITEM",
+                "recognition": {
+                    "selection_mode": "SPECIFIC",
+                    "results": {
+                        "ITEM": {
+                            "status": "VALID",
+                            "source": "DINAMIC",
+                            "label_id": "A1B2C3D4E5",
+                            "internal_code": "SKU",
+                            "quantity": 1,
+                        }
+                    },
+                },
+            },
+            raw=valid,
+            export_line=valid,
+        )
+        legacy = PhotoCaptureRecord(
+            capture_photo_id=photo.capture_photo_id,
+            sequence_number=photo.sequence_number,
+            scanner_sequence=photo.scanner_sequence,
+            export_line=photo.export_line,
+            status=photo.status,
+            captured_at=photo.captured_at,
+            file_name=photo.file_name,
+            photo_sha256=photo.photo_sha256,
+            photo_size_bytes=photo.photo_size_bytes,
+            scan_semantics=photo.scan_semantics,
+            association_state="",
+        )
+        built = build_local_csv_rows(
+            self._session(),
+            complete_photos=[legacy],
+            inventory_id="inventory-1",
+            aisle_id="aisle-1",
+            device_id="device",
+            export_id="export-legacy",
+            exported_at="2026-01-01T00:00:02Z",
+        )
+        self.assertEqual(built.rows[0]["detection_status"], "RESOLVED")
+        self.assertEqual(built.rows[0]["requires_review"], "true")
 
     def test_confirmed_association_without_error_not_requires_review(self) -> None:
         photo = self._photo(

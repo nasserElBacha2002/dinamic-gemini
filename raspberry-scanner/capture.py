@@ -194,6 +194,7 @@ class CaptureService:
             )
             self._photo_worker.start()
         self._restore_active_session_if_present()
+        self._restore_recoverable_session_if_present()
 
     def start(self, aisle_code: object, *, inventory_id: object | None = None) -> dict[str, object]:
         code = _validate_aisle_code(aisle_code)
@@ -1059,6 +1060,21 @@ class CaptureService:
             archived_filename=self._archived_filename,
         )
         self._session_store.save(state)
+
+    def _restore_recoverable_session_if_present(self) -> None:
+        if self._session_store is None:
+            return
+        with self._lock:
+            if self._state != "IDLE":
+                return
+        stored = self._session_store.load_recoverable()
+        if stored is None:
+            return
+        with self._lock:
+            if self._state != "IDLE":
+                return
+            self._apply_session_state(stored)
+            self._accepting_records = False
 
     def _restore_active_session_if_present(self) -> None:
         if self._session_store is None:

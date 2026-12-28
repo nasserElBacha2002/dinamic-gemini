@@ -13,6 +13,8 @@ from durable_io import fsync_directory
 
 PhotoStatus = Literal["CAPTURING", "COMPLETE", "PHOTO_FAILED"]
 
+RECOVERABLE_CAPTURE_SESSION_STATES = frozenset({"FINISHED", "EXPORT_FAILED"})
+
 PHOTO_ASSOCIATION_PENDING = "PENDING"
 PHOTO_ASSOCIATION_CAPTURING = "CAPTURING"
 PHOTO_ASSOCIATION_COMPLETE = "COMPLETE"
@@ -261,6 +263,25 @@ class CaptureSessionStore:
         state = CaptureSessionState.from_dict(data)
         return self._apply_photo_overrides(state)
 
+    def _recoverable_path(self) -> Path:
+        return self._root / "recoverable-session.json"
+
+    def load_recoverable(self) -> CaptureSessionState | None:
+        try:
+            raw = self._recoverable_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        session_id = str(data.get("capture_session_id") or "").strip()
+        if not session_id:
+            return None
+        state = self.load_session(session_id)
+        if state is None or state.state not in RECOVERABLE_CAPTURE_SESSION_STATES:
+            return None
+        return state
+
     def load_active(self) -> CaptureSessionState | None:
         try:
             raw = self._active_path().read_text(encoding="utf-8")
@@ -285,8 +306,12 @@ class CaptureSessionStore:
                 self._active_path(),
                 {"capture_session_id": state.capture_session_id},
             )
-        elif state.state in {"FINISHED", "EXPORT_FAILED"}:
+        elif state.state in RECOVERABLE_CAPTURE_SESSION_STATES:
             self.clear_active_pointer()
+            self._write_json(
+                self._recoverable_path(),
+                {"capture_session_id": state.capture_session_id},
+            )
 
     def clear_active_pointer(self) -> None:
         try:

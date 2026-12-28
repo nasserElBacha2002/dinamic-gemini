@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import pytest
-
 from scanner_test_isolation import cleanup_all_registered_scanner_stacks
 
 

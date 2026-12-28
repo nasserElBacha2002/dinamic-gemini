@@ -377,6 +377,39 @@ class SessionPackageExportTests(unittest.TestCase):
         self.assertEqual(manifest["freeze_id"], "inv-context-rev-1")
         self.assertEqual(manifest["freeze_generation"], 1)
 
+    def test_export_failed_session_restored_after_service_restart(self) -> None:
+        export_dir = self.root / "exports-recover"
+        store = CaptureSessionStore(self.root / "sessions-recover")
+        photos_root = self.root / "photos-recover"
+        capture = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=2
+        )
+        capture.start("A1")
+        capture.record(position_reading(1))
+        capture.record(item_reading(2, valid))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        capture.finish()
+        capture.mark_export_failed("PACKAGE_EXPORT_FAILED: simulated")
+        reloaded = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        snapshot = reloaded.snapshot()
+        self.assertEqual(snapshot["state"], "EXPORT_FAILED")
+        self.assertEqual(snapshot["capture_session_id"], session_id)
+
     def test_export_failed_session_state_is_exportable(self) -> None:
         _, store, photos_root, session_id = build_finished_session(self.root)
         session = store.load_session(session_id)
