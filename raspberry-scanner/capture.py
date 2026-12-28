@@ -26,6 +26,7 @@ from capture_session_store import (
     PHOTO_ASSOCIATION_FAILED,
     PHOTO_ASSOCIATION_INTERRUPTED,
     PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    PHOTO_ASSOCIATION_PERSIST_FAILED,
     PHOTO_ASSOCIATION_QUEUE_SATURATED,
     CaptureSessionState,
     CaptureSessionStore,
@@ -71,7 +72,7 @@ class _PhotoCaptureJob:
     session_id: str
     event_id: str | None
     frame_received_at_utc: str
-    frame_received_at_monotonic: float
+    frame_received_at_monotonic: float | None
     enqueued_at_monotonic: float
 
 
@@ -389,8 +390,8 @@ class CaptureService:
                 job_to_enqueue = None
                 raise CaptureError(self._pipeline_fatal_error) from exc
             self._enrich_raw_locked(reading, enrichment_photo_id)
-        if job_to_enqueue is not None:
-            self._enqueue_photo_job(job_to_enqueue)
+            if job_to_enqueue is not None:
+                self._enqueue_photo_job_locked(job_to_enqueue)
 
     def _reserve_photo_association_locked(
         self,
@@ -401,12 +402,7 @@ class CaptureService:
     ) -> _PhotoReservation:
         if self._session_store is None or self._capture_session_id is None:
             return _PhotoReservation(None, None, False)
-        received_at_monotonic = getattr(reading, "received_at_monotonic", None)
-        frame_mono = (
-            received_at_monotonic
-            if received_at_monotonic is not None
-            else time.monotonic()
-        )
+        received_at_monotonic = reading.received_at_monotonic
         frame_utc = (
             datetime.fromtimestamp(reading.received_at, tz=timezone.utc)
             .isoformat()
@@ -414,13 +410,17 @@ class CaptureService:
             if reading.received_at
             else _utc_now_iso()
         )
-        timing_base = {
+        timing_base: dict[str, Any] = {
             "frame_received_at_utc": frame_utc,
-            "frame_received_at_monotonic": frame_mono,
+            "frame_latency_comparable": received_at_monotonic is not None,
             "timestamp_precision": "measured"
             if received_at_monotonic is not None
             else "estimated",
         }
+        if received_at_monotonic is not None:
+            timing_base["frame_received_at_monotonic"] = received_at_monotonic
+        else:
+            timing_base["latency_note"] = "serial_received_at_monotonic_missing"
         capture_photo_id = str(uuid.uuid4())
         sequence_number = self._next_sequence_number
         self._next_sequence_number += 1
@@ -472,12 +472,13 @@ class CaptureService:
             session_id=self._capture_session_id,
             event_id=reading.event_id,
             frame_received_at_utc=frame_utc,
-            frame_received_at_monotonic=frame_mono,
+            frame_received_at_monotonic=received_at_monotonic,
             enqueued_at_monotonic=time.monotonic(),
         )
         return _PhotoReservation(capture_photo_id, job, True)
 
-    def _enqueue_photo_job(self, job: _PhotoCaptureJob) -> None:
+    def _enqueue_photo_job_locked(self, job: _PhotoCaptureJob) -> None:
+        """Enqueue a reserved job; ``record()`` must hold ``self._lock``."""
         assert self._photo_queue is not None
         try:
             self._photo_queue.put(job, block=False)
@@ -490,22 +491,21 @@ class CaptureService:
                 job.capture_photo_id,
                 self._photo_queue.qsize(),
             )
-            with self._lock:
-                self._update_photo_record(
-                    job.capture_photo_id,
-                    status="PHOTO_FAILED",
-                    photo_sha256=None,
-                    photo_size_bytes=None,
-                    error="photo_queue_saturated",
-                    association_state=PHOTO_ASSOCIATION_QUEUE_SATURATED,
-                    photo_timing_patch={
-                        "enqueued_at_monotonic": job.enqueued_at_monotonic,
-                        "queue_wait_ms": 0.0,
-                    },
-                )
-                with self._pipeline_cond:
-                    self._pipeline_inflight -= 1
-                    self._pipeline_cond.notify_all()
+            self._update_photo_record(
+                job.capture_photo_id,
+                status="PHOTO_FAILED",
+                photo_sha256=None,
+                photo_size_bytes=None,
+                error="photo_queue_saturated",
+                association_state=PHOTO_ASSOCIATION_QUEUE_SATURATED,
+                photo_timing_patch={
+                    "enqueued_at_monotonic": job.enqueued_at_monotonic,
+                    "queue_wait_ms": 0.0,
+                },
+            )
+            with self._pipeline_cond:
+                self._pipeline_inflight -= 1
+                self._pipeline_cond.notify_all()
 
     def report_listener_error(self, exc: Exception) -> None:
         with self._lock:
@@ -678,13 +678,22 @@ class CaptureService:
                 capture_result.capture_started_monotonic,
                 capture_result.capture_finished_monotonic,
             )
-            total_latency_ms = _ms_between(
-                job.frame_received_at_monotonic, persisted_at
-            )
+            frame_latency_comparable = False
+            total_latency_ms: float | None = None
+            with self._lock:
+                frame_latency_comparable = self._photo_frame_latency_comparable_locked(
+                    job.capture_photo_id
+                )
+            if frame_latency_comparable and job.frame_received_at_monotonic is not None:
+                total_latency_ms = _ms_between(
+                    job.frame_received_at_monotonic, persisted_at
+                )
             association_state = PHOTO_ASSOCIATION_COMPLETE
             late_error: str | None = None
             if (
-                self._photo_late_threshold_ms > 0
+                frame_latency_comparable
+                and total_latency_ms is not None
+                and self._photo_late_threshold_ms > 0
                 and total_latency_ms > self._photo_late_threshold_ms
             ):
                 association_state = PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT
@@ -692,9 +701,22 @@ class CaptureService:
                     f"late_association_ms={total_latency_ms:.2f};"
                     f"threshold_ms={self._photo_late_threshold_ms:.2f}"
                 )
+            timing_patch: dict[str, Any] = {
+                "capture_started_at_monotonic": capture_result.capture_started_monotonic,
+                "capture_finished_at_monotonic": capture_result.capture_finished_monotonic,
+                "persisted_at_monotonic": persisted_at,
+                "capture_latency_ms": capture_latency_ms,
+                "timestamp_source": capture_result.timestamp_source,
+                "timestamp_precision": capture_result.timestamp_precision,
+            }
+            if total_latency_ms is not None:
+                timing_patch["total_latency_ms"] = total_latency_ms
+            else:
+                timing_patch["total_latency_ms_unavailable"] = True
             with self._lock:
-                self._photo_last_total_latency_ms = total_latency_ms
-                self._photo_total_latency_samples.append(total_latency_ms)
+                if total_latency_ms is not None:
+                    self._photo_last_total_latency_ms = total_latency_ms
+                    self._photo_total_latency_samples.append(total_latency_ms)
                 self._camera_state = "enabled"
                 self._update_photo_record(
                     job.capture_photo_id,
@@ -703,16 +725,17 @@ class CaptureService:
                     photo_size_bytes=len(jpeg),
                     error=late_error,
                     association_state=association_state,
-                    photo_timing_patch={
-                        "capture_started_at_monotonic": capture_result.capture_started_monotonic,
-                        "capture_finished_at_monotonic": capture_result.capture_finished_monotonic,
-                        "persisted_at_monotonic": persisted_at,
-                        "capture_latency_ms": capture_latency_ms,
-                        "total_latency_ms": total_latency_ms,
-                        "timestamp_source": capture_result.timestamp_source,
-                        "timestamp_precision": capture_result.timestamp_precision,
-                    },
+                    photo_timing_patch=timing_patch,
+                    persist=False,
                 )
+            try:
+                with self._lock:
+                    self._persist_session_locked()
+            except OSError as exc:
+                with self._lock:
+                    self._record_capture_persist_failure_locked(
+                        job, digest, len(jpeg), final_path, exc
+                    )
         except _CAMERA_OPERATION_ERRORS as exc:
             LOGGER.warning(
                 "photo capture failed session=%s photo=%s error=%s",
@@ -725,11 +748,23 @@ class CaptureService:
             with self._lock:
                 association = (
                     PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE
-                    if isinstance(exc, CameraError) and "not_found" in str(exc)
+                    if isinstance(exc, CameraError) and exc.code == "camera_not_found"
                     else PHOTO_ASSOCIATION_FAILED
                 )
                 if association == PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE:
                     self._camera_state = "unavailable"
+                fail_timing: dict[str, Any] = {
+                    "capture_finished_at_monotonic": failed_at,
+                }
+                if (
+                    self._photo_frame_latency_comparable_locked(job.capture_photo_id)
+                    and job.frame_received_at_monotonic is not None
+                ):
+                    fail_timing["total_latency_ms"] = _ms_between(
+                        job.frame_received_at_monotonic, failed_at
+                    )
+                else:
+                    fail_timing["total_latency_ms_unavailable"] = True
                 self._update_photo_record(
                     job.capture_photo_id,
                     status="PHOTO_FAILED",
@@ -737,18 +772,84 @@ class CaptureService:
                     photo_size_bytes=None,
                     error=f"{type(exc).__name__}: {exc}",
                     association_state=association,
-                    photo_timing_patch={
-                        "capture_finished_at_monotonic": failed_at,
-                        "total_latency_ms": _ms_between(
-                            job.frame_received_at_monotonic, failed_at
-                        ),
-                    },
+                    photo_timing_patch=fail_timing,
                 )
+
+    def _photo_frame_latency_comparable_locked(self, capture_photo_id: str) -> bool:
+        for record in self._photo_records:
+            if record.capture_photo_id == capture_photo_id:
+                timing = record.photo_timing or {}
+                return bool(timing.get("frame_latency_comparable", False))
+        return False
+
+    def _record_capture_persist_failure_locked(
+        self,
+        job: _PhotoCaptureJob,
+        digest: str,
+        size_bytes: int,
+        final_path: Path,
+        exc: OSError,
+    ) -> None:
+        message = (
+            f"metadata_persist_failed: {type(exc).__name__}: {exc};"
+            f"path={final_path};sha256={digest}"
+        )
+        self._update_photo_record(
+            job.capture_photo_id,
+            status="PHOTO_FAILED",
+            photo_sha256=digest,
+            photo_size_bytes=size_bytes,
+            error=message,
+            association_state=PHOTO_ASSOCIATION_PERSIST_FAILED,
+            persist=False,
+        )
+        try:
+            self._persist_session_locked()
+        except OSError as persist_exc:
+            LOGGER.exception(
+                "photo metadata persist failure could not be saved session=%s photo=%s",
+                job.session_id,
+                job.capture_photo_id,
+            )
+            durable_record: PhotoCaptureRecord | None = None
+            for record in self._photo_records:
+                if record.capture_photo_id == job.capture_photo_id:
+                    durable_record = record
+                    break
+            if durable_record is not None and self._session_store is not None:
+                try:
+                    self._session_store.save_photo_record_override(
+                        job.session_id, durable_record
+                    )
+                except OSError:
+                    LOGGER.exception(
+                        "photo metadata override could not be saved session=%s photo=%s",
+                        job.session_id,
+                        job.capture_photo_id,
+                    )
+                    self._photo_worker_degradation = (
+                        f"metadata_persist_failed_unrecoverable:"
+                        f"{type(persist_exc).__name__}"
+                    )
+                else:
+                    self._photo_worker_degradation = "metadata_persist_failed_with_override"
 
     def _mark_photo_job_interrupted(
         self, job: _PhotoCaptureJob, exc: BaseException
     ) -> None:
         with self._lock:
+            for record in self._photo_records:
+                if record.capture_photo_id != job.capture_photo_id:
+                    continue
+                if record.photo_sha256:
+                    return
+                if record.association_state in {
+                    PHOTO_ASSOCIATION_PERSIST_FAILED,
+                    PHOTO_ASSOCIATION_COMPLETE,
+                    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+                }:
+                    return
+                break
             self._photo_worker_degradation = f"worker_error:{type(exc).__name__}"
             self._update_photo_record(
                 job.capture_photo_id,
@@ -824,6 +925,7 @@ class CaptureService:
         error: str | None,
         association_state: str | None = None,
         photo_timing_patch: dict[str, Any] | None = None,
+        persist: bool = True,
     ) -> None:
         updated: list[PhotoCaptureRecord] = []
         for record in self._photo_records:
@@ -855,7 +957,8 @@ class CaptureService:
                 )
             )
         self._photo_records = updated
-        self._persist_session_locked()
+        if persist:
+            self._persist_session_locked()
 
     def _photo_pipeline_metrics_locked(self) -> dict[str, object]:
         completed = sum(1 for p in self._photo_records if p.status == "COMPLETE")

@@ -17,10 +17,14 @@ from camera import CameraError, FakeCamera
 from capture import CaptureService
 from capture_session_store import (
     PHOTO_ASSOCIATION_CAMERA_DISABLED,
+    PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE,
+    PHOTO_ASSOCIATION_FAILED,
     PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    PHOTO_ASSOCIATION_PERSIST_FAILED,
     PHOTO_ASSOCIATION_QUEUE_SATURATED,
     CaptureSessionStore,
 )
+from unittest.mock import patch
 from inventory_context_fixture import install_test_inventory_context
 from raw_capture_store import RawCaptureEventStore
 from scanner_service import Reading, ScannerSession
@@ -87,7 +91,7 @@ class Din738PhotoCorrelationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
 
-    def _position(self, seq: int) -> Reading:
+    def _position(self, seq: int, *, event_id: str | None = None) -> Reading:
         return Reading(
             seq,
             "json-not-exported",
@@ -108,6 +112,7 @@ class Din738PhotoCorrelationTests(unittest.TestCase):
                 },
             },
             received_at_monotonic=time.monotonic(),
+            event_id=event_id,
         )
 
     def test_camera_disabled_explicit_state(self) -> None:
@@ -191,6 +196,189 @@ class Din738PhotoCorrelationTests(unittest.TestCase):
         photos = capture.snapshot()["photos"]
         self.assertEqual(len(photos), 1000)
         self.assertEqual({p["event_id"] for p in photos}, {e.event_id for e in events})
+        self.assertFalse(any(p["status"] == "CAPTURING" for p in photos))
+        events_by_id = {e.event_id: e for e in events}
+        for photo in photos:
+            event_id = photo.get("event_id")
+            assert event_id
+            enrichment = events_by_id[event_id].enrichment
+            assert enrichment is not None
+            self.assertEqual(enrichment.get("capture_photo_id"), photo["capture_photo_id"])
+            if photo["status"] == "COMPLETE":
+                path = self.root / "photos" / session_id / str(photo["file_name"])
+                self.assertTrue(path.is_file())
+
+    def test_duplicate_scans_get_distinct_photo_ids(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera())
+        capture.start("A1")
+        capture.record(self._position(1))
+        capture.record(self._position(2))
+        capture.wait_for_photo_pipeline_idle()
+        ids = [p["capture_photo_id"] for p in capture.snapshot()["photos"]]
+        self.assertEqual(len(ids), 2)
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_raw_enrichment_links_capture_photo_id(self) -> None:
+        raw_store = RawCaptureEventStore(self.root / "raw", "din738")
+        capture = build_capture_service(self.root, FakeCamera(), raw_store=raw_store)
+        capture.start("A1")
+        line = _scan_lines("SKU-ENRICH")[0]
+        event_id = capture.ingest_serial_line(line, 1)
+        capture.record(self._position(1, event_id=event_id))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = str(capture.snapshot()["capture_session_id"])
+        events = raw_store.merged_events(session_id)
+        self.assertEqual(
+            events[0].enrichment.get("capture_photo_id"),
+            capture.snapshot()["photos"][0]["capture_photo_id"],
+        )
+
+    def test_missing_monotonic_skips_late_association(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera(delay_seconds=0.12), late_ms=5.0)
+        capture.start("A1")
+        reading = Reading(
+            1,
+            "json-not-exported",
+            time.time(),
+            self._position(1).decision,
+        )
+        capture.record(reading)
+        capture.wait_for_photo_pipeline_idle()
+        photo = capture.snapshot()["photos"][0]
+        self.assertFalse(photo.get("photo_timing", {}).get("frame_latency_comparable", True))
+        self.assertNotEqual(
+            photo.get("association_state"), PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT
+        )
+
+    def test_camera_not_found_vs_timeout_codes(self) -> None:
+        class TimeoutCamera:
+            def capture_jpeg_timed(self):
+                raise CameraError("camera_capture_timeout", code="camera_capture_timeout")
+
+        capture = build_capture_service(self.root, TimeoutCamera())
+        capture.start("A1")
+        capture.record(self._position(1))
+        capture.wait_for_photo_pipeline_idle()
+        photo = capture.snapshot()["photos"][0]
+        self.assertEqual(photo["status"], "PHOTO_FAILED")
+        self.assertEqual(photo["association_state"], PHOTO_ASSOCIATION_FAILED)
+
+        nf_root = self.root / "nf"
+        class NotFoundCamera:
+            def capture_jpeg_timed(self):
+                raise CameraError("rpicam_not_found", code="camera_not_found")
+
+        capture2 = build_capture_service(nf_root, NotFoundCamera())
+        capture2.start("A1")
+        capture2.record(self._position(1))
+        capture2.wait_for_photo_pipeline_idle()
+        self.assertEqual(
+            capture2.snapshot()["photos"][0]["association_state"],
+            PHOTO_ASSOCIATION_CAMERA_UNAVAILABLE,
+        )
+
+    def test_metadata_persist_failure_keeps_photo_hash(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera())
+        store = capture._session_store
+        assert store is not None
+        real_save = store.save
+        failed_once = {"done": False}
+
+        def flaky_save(state) -> None:
+            for photo in state.photos:
+                if (
+                    photo.status == "COMPLETE"
+                    and photo.photo_sha256
+                    and photo.association_state != PHOTO_ASSOCIATION_PERSIST_FAILED
+                ):
+                    if not failed_once["done"]:
+                        failed_once["done"] = True
+                        raise OSError("disk full")
+            real_save(state)
+
+        capture.start("A1")
+        with patch.object(store, "save", side_effect=flaky_save):
+            capture.record(self._position(1))
+            capture.wait_for_photo_pipeline_idle()
+        photo = capture.snapshot()["photos"][0]
+        self.assertEqual(photo["association_state"], PHOTO_ASSOCIATION_PERSIST_FAILED)
+        self.assertIsNotNone(photo.get("photo_sha256"))
+        self.assertIn("metadata_persist_failed", str(photo.get("error")))
+
+    def test_metadata_persist_failure_durable_after_double_save_error(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera())
+        store = capture._session_store
+        assert store is not None
+        real_save = store.save
+
+        def flaky_save(state) -> None:
+            if any(
+                photo.photo_sha256
+                and (
+                    photo.status == "COMPLETE"
+                    or photo.association_state == PHOTO_ASSOCIATION_PERSIST_FAILED
+                )
+                for photo in state.photos
+            ):
+                raise OSError("disk full")
+            real_save(state)
+
+        capture.start("A1")
+        with patch.object(store, "save", side_effect=flaky_save):
+            capture.record(self._position(1))
+            capture.wait_for_photo_pipeline_idle()
+        session_id = str(capture.snapshot()["capture_session_id"])
+        reloaded = store.load_session(session_id)
+        assert reloaded is not None
+        self.assertEqual(reloaded.photos[0].association_state, PHOTO_ASSOCIATION_PERSIST_FAILED)
+        self.assertEqual(reloaded.photos[0].status, "PHOTO_FAILED")
+        self.assertIsNotNone(reloaded.photos[0].photo_sha256)
+        self.assertNotEqual(reloaded.photos[0].association_state, "CAPTURING")
+
+    def test_finish_waits_when_enqueue_inflight_reserved(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera(delay_seconds=0.05))
+        capture.start("A1")
+        gate = threading.Event()
+        assert capture._photo_queue is not None
+        real_put = capture._photo_queue.put
+
+        def gated_put(item, block=True, timeout=None) -> None:
+            if item is not None:
+                gate.wait(5.0)
+            real_put(item, block=block, timeout=timeout)
+
+        capture._photo_queue.put = gated_put  # type: ignore[method-assign]
+        record_thread = threading.Thread(target=lambda: capture.record(self._position(1)))
+        record_thread.start()
+        time.sleep(0.05)
+        finish_done = threading.Event()
+
+        def run_finish() -> None:
+            capture.finish()
+            finish_done.set()
+
+        finish_thread = threading.Thread(target=run_finish)
+        finish_thread.start()
+        time.sleep(0.1)
+        self.assertFalse(finish_done.is_set())
+        gate.set()
+        finish_thread.join(timeout=5.0)
+        record_thread.join(timeout=5.0)
+        self.assertTrue(finish_done.is_set())
+
+    def test_crash_recovery_preserves_association_state(self) -> None:
+        capture = build_capture_service(self.root, FakeCamera())
+        capture.start("A1")
+        capture.record(self._position(1))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = str(capture.snapshot()["capture_session_id"])
+        expected_assoc = capture.snapshot()["photos"][0]["association_state"]
+        store = capture._session_store
+        assert store is not None
+        reloaded = store.load_session(session_id)
+        assert reloaded is not None
+        self.assertEqual(reloaded.photos[0].association_state, expected_assoc)
+        self.assertEqual(reloaded.photos[0].status, "COMPLETE")
 
 
 if __name__ == "__main__":

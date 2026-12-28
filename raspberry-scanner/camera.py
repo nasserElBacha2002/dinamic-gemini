@@ -19,6 +19,10 @@ PACKAGE_PHOTO_JPEG_QUALITY = 82
 class CameraError(RuntimeError):
     """Camera could not produce a JPEG frame."""
 
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code or message
+
 
 class CameraConfigurationError(ValueError):
     """Invalid or unsupported camera configuration at process startup."""
@@ -147,7 +151,7 @@ class RpicamStillCamera:
 
     def capture_jpeg_timed(self) -> CaptureJpegResult:
         if shutil.which(self._command) is None:
-            raise CameraError(f"{self._command}_not_found")
+            raise CameraError(f"{self._command}_not_found", code="camera_not_found")
         cmd = self.build_command()
         started = time.monotonic()
         try:
@@ -158,7 +162,9 @@ class RpicamStillCamera:
                 timeout=self._process_timeout_seconds,
             )
         except subprocess.TimeoutExpired as exc:
-            raise CameraError("camera_capture_timeout") from exc
+            raise CameraError(
+                "camera_capture_timeout", code="camera_capture_timeout"
+            ) from exc
         finished = time.monotonic()
         if completed.returncode != 0:
             stderr = (completed.stderr or b"").decode("utf-8", errors="replace").strip()
