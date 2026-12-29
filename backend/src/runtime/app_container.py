@@ -225,6 +225,7 @@ from src.runtime.container.repository_builders import (
     build_live_stream_repository,
     build_local_csv_import_repository,
     build_local_inventory_package_repository,
+    build_raspberry_scanner_repository,
     build_manual_position_override_repository,
     build_mobile_preliminary_detection_repository,
     build_ordered_capture_session_repository,
@@ -295,6 +296,7 @@ class AppContainer:
         self._local_csv_import_repo: LocalCsvImportRepository | None = None
         self._local_csv_result_writer = None
         self._local_inventory_package_repo = None
+        self._raspberry_scanner_repo = None
         self._client_repo: ClientRepository | None = None
         self._client_supplier_repo: ClientSupplierRepository | None = None
         self._aisle_repo: AisleRepository | None = None
@@ -446,6 +448,7 @@ class AppContainer:
         self._local_csv_import_repo = None
         self._local_csv_result_writer = None
         self._local_inventory_package_repo = None
+        self._raspberry_scanner_repo = None
         self._client_repo = None
         self._client_supplier_repo = None
         self._aisle_repo = None
@@ -898,6 +901,14 @@ class AppContainer:
             csv_import_repo=self.get_local_csv_import_repo(),
         )
         return self._local_inventory_package_repo
+
+    def get_raspberry_scanner_repo(self):
+        if self._raspberry_scanner_repo is not None:
+            return self._raspberry_scanner_repo
+        self._raspberry_scanner_repo = build_raspberry_scanner_repository(
+            self._build_sql_repository_or_memory
+        )
+        return self._raspberry_scanner_repo
 
     def get_client_repo(self) -> ClientRepository:
         if self._client_repo is not None:

@@ -39,6 +39,7 @@ from src.api.routes.v3.clients import router as v3_clients_router
 from src.api.routes.v3.config import router as v3_config_router
 from src.api.routes.v3.label_portal import router as v3_label_portal_router
 from src.api.routes.v3.observability import router as v3_observability_router
+from src.api.routes.v3.raspberry_online_device import router as raspberry_online_device_router
 from src.api.routes.v3.raspberry_recognition_config import (
     raspberry_router,
 )
@@ -181,6 +182,7 @@ app.include_router(internal_mediamtx_auth_router)
 app.include_router(v3_clients_router)
 app.include_router(raspberry_recognition_config_router)
 app.include_router(raspberry_router)
+app.include_router(raspberry_online_device_router)
 app.include_router(v3_analytics_router)
 app.include_router(v3_review_queue_router)
 app.include_router(v3_observability_router)

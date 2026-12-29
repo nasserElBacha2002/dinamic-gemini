@@ -124,6 +124,31 @@ def build_local_csv_import_repository(
     )
 
 
+def build_raspberry_scanner_repository(build_repo: BuildSqlOrMemory):
+    from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
+
+    def _sql(client: SqlServerClient) -> RaspberryScannerRepository:
+        from src.infrastructure.repositories.sql_raspberry_scanner_repository import (
+            SqlRaspberryScannerRepository,
+        )
+
+        return SqlRaspberryScannerRepository(client)
+
+    def _memory() -> RaspberryScannerRepository:
+        from src.infrastructure.repositories.memory_raspberry_scanner_repository import (
+            MemoryRaspberryScannerRepository,
+        )
+
+        return MemoryRaspberryScannerRepository()
+
+    return build_repo(
+        backend_info_name="RaspberryScannerRepository",
+        sql_error_subject="raspberry scanner repo",
+        build_sql=_sql,
+        build_memory=_memory,
+    )
+
+
 def build_local_inventory_package_repository(
     build_repo: BuildSqlOrMemory,
     *,

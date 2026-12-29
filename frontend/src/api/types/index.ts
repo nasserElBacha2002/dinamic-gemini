@@ -15,3 +15,4 @@ export * from './processing';
 export * from './aisleLocations';
 export * from './localInventoryPackages';
 export * from './dinamicScannerTxtImports';
+export * from './raspberryScannerDevices';

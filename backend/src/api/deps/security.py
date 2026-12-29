@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import secrets
+from dataclasses import dataclass
 
 from fastapi import Depends, Header, HTTPException, Query, status
 
@@ -98,26 +99,110 @@ def require_raspberry_offline_export_scope(
     return scoped_client
 
 
+@dataclass(frozen=True)
+class RaspberryDeviceAuth:
+    """Resolved device identity after X-Device-Token validation (DIN-757)."""
+
+    device_id: str | None
+    client_id: str | None
+    uses_per_device_token: bool
+
+
+def _unauthorized_device() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Raspberry device authentication is not configured or missing",
+        headers={"WWW-Authenticate": "Device-Token"},
+    )
+
+
+def _invalid_device_token() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid Raspberry device token",
+        headers={"WWW-Authenticate": "Device-Token"},
+    )
+
+
+def resolve_raspberry_device_auth(
+    *,
+    x_device_token: str | None,
+    x_device_id: str | None = None,
+) -> RaspberryDeviceAuth:
+    from src.application.services.raspberry_device_token_crypto import (
+        hash_raspberry_device_token,
+    )
+    from src.config import load_settings
+    from src.runtime.app_container import get_app_container
+
+    token = (x_device_token or "").strip()
+    if not token:
+        raise _unauthorized_device()
+    device_id_hdr = (x_device_id or "").strip() or None
+    repo = get_app_container().get_raspberry_scanner_repo()
+    hashed = hash_raspberry_device_token(token)
+    by_hash = repo.get_device_by_token_hash(hashed)
+    if by_hash is not None and not by_hash.is_revoked:
+        if device_id_hdr and device_id_hdr != by_hash.device_id:
+            raise _invalid_device_token()
+        resolved_id = device_id_hdr or by_hash.device_id
+        return RaspberryDeviceAuth(
+            device_id=resolved_id,
+            client_id=by_hash.client_id,
+            uses_per_device_token=True,
+        )
+    expected_token = (load_settings().raspberry_device_token or "").strip()
+    if not expected_token:
+        raise _unauthorized_device()
+    if not secrets.compare_digest(token.encode("utf-8"), expected_token.encode("utf-8")):
+        raise _invalid_device_token()
+    return RaspberryDeviceAuth(
+        device_id=device_id_hdr,
+        client_id=None,
+        uses_per_device_token=False,
+    )
+
+
 def require_raspberry_device_token(
     x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
+    x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
 ) -> None:
-    from src.config import load_settings
+    resolve_raspberry_device_auth(
+        x_device_token=x_device_token,
+        x_device_id=x_device_id,
+    )
 
-    expected_token = (load_settings().raspberry_device_token or "").strip()
-    if not expected_token or not x_device_token:
+
+def require_registered_raspberry_device(
+    x_device_token: str | None = Header(default=None, alias="X-Device-Token"),
+    x_device_id: str | None = Header(default=None, alias="X-Device-Id"),
+) -> RaspberryDeviceAuth:
+    auth = resolve_raspberry_device_auth(
+        x_device_token=x_device_token,
+        x_device_id=x_device_id,
+    )
+    if not auth.device_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Raspberry device authentication is not configured or missing",
+            detail="X-Device-Id is required for registered Raspberry device operations",
             headers={"WWW-Authenticate": "Device-Token"},
         )
-    if not secrets.compare_digest(
-        x_device_token.encode("utf-8"), expected_token.encode("utf-8")
-    ):
+    from src.runtime.app_container import get_app_container
+
+    device = get_app_container().get_raspberry_scanner_repo().get_device_by_id(
+        auth.device_id
+    )
+    if device is None or device.is_revoked:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid Raspberry device token",
+            detail="Raspberry device is not registered or was revoked",
             headers={"WWW-Authenticate": "Device-Token"},
         )
+    return RaspberryDeviceAuth(
+        device_id=device.device_id,
+        client_id=device.client_id,
+        uses_per_device_token=auth.uses_per_device_token,
+    )
 
 
 def get_access_principal(

@@ -2553,5 +2553,21 @@
     "result_status": "Status",
     "disabled_title": "Positioning labels disabled",
     "disabled_message": "This module is disabled in the current environment."
+  },
+  "raspberryScanner": {
+    "title": "Raspberry Scanner (remote)",
+    "device": "Device",
+    "package": "Finished local package",
+    "targetInventory": "Target inventory in Gemini",
+    "online": "Online",
+    "offline": "Offline",
+    "lastHeartbeat": "Last heartbeat",
+    "requestImport": "Request remote import",
+    "confirmImport": "Confirm import",
+    "transferStatus": "Transfer status: {{status}}",
+    "remoteImport": {
+      "missingSelection": "Select a device and package",
+      "missingInventory": "Select a target inventory"
+    }
   }
 }
