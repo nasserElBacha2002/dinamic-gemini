@@ -51,6 +51,15 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _iso_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 @dataclass
 class CatalogSyncStateDocument:
     schema_version: int
@@ -236,9 +245,21 @@ class InventoryCatalogSyncService:
         self._credentials_provider = credentials_provider
         self._timeout_seconds = timeout_seconds
         self._sync_lock = threading.Lock()
+        self._state_persist_lock = threading.Lock()
         self._reachability_lock = threading.Lock()
         self._last_backoff_skip_logged_at = 0.0
         self._backend_reachable_memory: bool | None = None
+
+    def _mutate_persisted_state(
+        self,
+        mutator: Callable[[CatalogSyncStateDocument], CatalogSyncStateDocument],
+    ) -> CatalogSyncStateDocument:
+        with self._state_persist_lock:
+            current = self._state_repository.load()
+            updated = mutator(current)
+            if updated is not current:
+                self._state_repository.save(updated)
+            return updated
 
     def _compose_status(self, *, in_flight: bool | None = None) -> dict[str, object]:
         state = self._state_repository.load()
@@ -450,16 +471,25 @@ class InventoryCatalogSyncService:
         finally:
             self._sync_lock.release()
 
-    def record_backend_probe(self, *, reachable: bool | None) -> bool:
+    def record_backend_probe(
+        self,
+        *,
+        reachable: bool | None,
+        checked_at: str | None = None,
+    ) -> bool:
         """Persist reachability; return True when an offline→online transition occurs."""
-        checked_at = _utc_now_iso()
-        with self._reachability_lock:
-            previous = self._backend_reachable_memory
-            self._backend_reachable_memory = reachable
-            transitioned_online = reachable is True and previous is False
-        state = self._state_repository.load()
-        self._state_repository.save(
-            CatalogSyncStateDocument(
+        probe_at = checked_at or _utc_now_iso()
+        applied = False
+        transitioned_online = False
+
+        def mutator(state: CatalogSyncStateDocument) -> CatalogSyncStateDocument:
+            nonlocal applied
+            existing = _iso_timestamp(state.backend_api_checked_at)
+            incoming = _iso_timestamp(probe_at)
+            if existing and incoming and incoming < existing:
+                return state
+            applied = True
+            return CatalogSyncStateDocument(
                 schema_version=state.schema_version,
                 last_attempt_at=state.last_attempt_at,
                 last_success_at=state.last_success_at,
@@ -467,13 +497,20 @@ class InventoryCatalogSyncService:
                 last_error_message=state.last_error_message,
                 consecutive_failures=state.consecutive_failures,
                 backend_api_reachable=reachable,
-                backend_api_checked_at=checked_at,
+                backend_api_checked_at=probe_at,
                 provisional_pending_count=state.provisional_pending_count,
                 clients_reconciled=list(state.clients_reconciled),
                 last_outcome=state.last_outcome,
                 last_client_results=list(state.last_client_results),
             )
-        )
+
+        self._mutate_persisted_state(mutator)
+        if not applied:
+            return False
+        with self._reachability_lock:
+            previous = self._backend_reachable_memory
+            self._backend_reachable_memory = reachable
+            transitioned_online = reachable is True and previous is False
         return transitioned_online
 
     def note_backend_reachability_transition(self, *, reachable: bool) -> bool:
@@ -511,34 +548,47 @@ class InventoryCatalogSyncService:
         provisional_pending: int | None = None,
         client_results: list[dict[str, object]] | None = None,
     ) -> dict[str, object]:
-        state = self._state_repository.load()
         full_success = outcome == "success"
-        failures = 0 if full_success else state.consecutive_failures + 1
-        updated = CatalogSyncStateDocument(
-            schema_version=SYNC_STATE_SCHEMA_VERSION,
-            last_attempt_at=attempted_at,
-            last_success_at=attempted_at if full_success else state.last_success_at,
-            last_error_code=None if full_success else error_code,
-            last_error_message=None if full_success else error_message,
-            consecutive_failures=failures,
-            backend_api_reachable=(
+
+        def mutator(state: CatalogSyncStateDocument) -> CatalogSyncStateDocument:
+            failures = 0 if full_success else state.consecutive_failures + 1
+            next_backend_reachable = (
                 backend_api_reachable
                 if backend_api_reachable is not None
                 else state.backend_api_reachable
-            ),
-            backend_api_checked_at=backend_api_checked_at or state.backend_api_checked_at,
-            provisional_pending_count=(
-                provisional_pending
-                if provisional_pending is not None
-                else state.provisional_pending_count
-            ),
-            clients_reconciled=(
-                reconciled_clients if full_success and reconciled_clients is not None else state.clients_reconciled
-            ),
-            last_outcome=outcome,
-            last_client_results=client_results or state.last_client_results,
-        )
-        self._state_repository.save(updated)
+            )
+            next_backend_checked = state.backend_api_checked_at
+            if backend_api_checked_at:
+                existing = _iso_timestamp(state.backend_api_checked_at)
+                incoming = _iso_timestamp(backend_api_checked_at)
+                if not existing or not incoming or incoming >= existing:
+                    next_backend_checked = backend_api_checked_at
+                    if backend_api_reachable is not None:
+                        next_backend_reachable = backend_api_reachable
+            return CatalogSyncStateDocument(
+                schema_version=SYNC_STATE_SCHEMA_VERSION,
+                last_attempt_at=attempted_at,
+                last_success_at=attempted_at if full_success else state.last_success_at,
+                last_error_code=None if full_success else error_code,
+                last_error_message=None if full_success else error_message,
+                consecutive_failures=failures,
+                backend_api_reachable=next_backend_reachable,
+                backend_api_checked_at=next_backend_checked,
+                provisional_pending_count=(
+                    provisional_pending
+                    if provisional_pending is not None
+                    else state.provisional_pending_count
+                ),
+                clients_reconciled=(
+                    reconciled_clients
+                    if full_success and reconciled_clients is not None
+                    else state.clients_reconciled
+                ),
+                last_outcome=outcome,
+                last_client_results=client_results or state.last_client_results,
+            )
+
+        self._mutate_persisted_state(mutator)
         payload: dict[str, object] = {
             **self._compose_status(),
             "catalog_sync_ok": full_success,

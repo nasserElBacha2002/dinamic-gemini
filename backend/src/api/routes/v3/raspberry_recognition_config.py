@@ -1,6 +1,7 @@
 """Device-authenticated Raspberry recognition-config endpoints."""
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
 
 from src.api.constants.route_paths import (
     API_V3_CLIENTS_ROUTER_PREFIX,
@@ -104,6 +105,16 @@ def get_client_recognition_config(
         ],
         bundle_revision=bundle.bundle_revision,
     )
+
+
+@raspberry_router.head(
+    "/recognition-config",
+    summary="Lightweight authenticated availability probe for Raspberry devices",
+)
+def head_raspberry_recognition_config(
+    _authenticated: None = Depends(require_raspberry_device_token),
+) -> Response:
+    return Response(status_code=204)
 
 
 @raspberry_router.get(

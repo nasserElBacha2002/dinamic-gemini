@@ -33,6 +33,7 @@
   let imageRequestSeq = 0;
   let authBlockedUntil = 0;
   let catalogSyncReqSeq = 0;
+  let homePollSeq = 0;
 
   function panelAuthHeaders() {
     const token = sessionStorage.getItem(PANEL_TOKEN_KEY) || "";
@@ -190,13 +191,18 @@
     };
     setPill("local-status", localOk, "Placa conectada", "Datos desactualizados");
     const conn = lastHome?.connectivity || {};
-    const backendOk = conn.backend_reachable === true;
+    const backendReach =
+      conn.catalog_backend_api_reachable ?? conn.backend_reachable;
+    const backendOk = backendReach === true;
+    const checkedAt = conn.backend_checked_at || conn.catalog_backend_api_checked_at;
     const backendLabel =
-      conn.backend_reachable === true
+      backendReach === true
         ? "Dinamic Gemini OK"
-        : conn.backend_configured
+        : backendReach === false
           ? "Backend no disponible"
-          : "Sin backend configurado";
+          : conn.backend_configured
+            ? "Comprobando backend…"
+            : "Sin backend configurado";
     setPill("net-status", backendOk || !conn.backend_configured, backendLabel, backendLabel);
     const summary = conn.scanner_summary || {};
     const sev = summary.severity || "amber";
@@ -210,6 +216,13 @@
       $("last-sync").textContent =
         "Actualizado " +
         new Date(lastSync).toLocaleTimeString("es-AR", { hour12: false });
+    }
+    const probeEl = $("backend-probe-at");
+    if (probeEl) {
+      probeEl.textContent = checkedAt
+        ? "Última comprobación " +
+          new Date(checkedAt).toLocaleString("es-AR", { hour12: false })
+        : "Sin comprobación de backend";
     }
   }
 
@@ -412,12 +425,14 @@
     if (Date.now() < authBlockedUntil) return;
     if (pollInFlight) return pollInFlight;
     const controller = new AbortController();
+    const reqSeq = ++homePollSeq;
     pollInFlight = (async () => {
     try {
       const [home, state] = await Promise.all([
         json("/api/panel/home", { cache: "no-store", signal: controller.signal }),
         json("/api/state", { cache: "no-store", signal: controller.signal }),
       ]);
+      if (reqSeq !== homePollSeq) return;
       lastSync = Date.now();
       applyHome(home);
       applyCaptureControls(state);

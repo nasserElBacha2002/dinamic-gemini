@@ -172,64 +172,32 @@ def make_handler(
     started_mono = server_started_at_monotonic or time.monotonic()
     storage_root = panel_storage_root or export_directory or ROOT
     photos_root = package_photos_root
-    backend_probe_lock = threading.Lock()
-    backend_probe: dict[str, object] = {
-        "reachable": None,
-        "checked_at": None,
-    }
-
-    def _probe_backend_reachability() -> None:
-        credentials = _inventory_backend_credentials()
-        if credentials is None:
-            with backend_probe_lock:
-                backend_probe["reachable"] = None
-                backend_probe["checked_at"] = _utc_now_iso_panel()
-            return
-        base_url, device_token = credentials
-        reachable = False
-        try:
-            InventoryContextBackendClient(
-                base_url,
-                device_token,
-                timeout_seconds=5.0,
-            ).probe_backend_api()
-            reachable = True
-        except InventoryContextSyncError:
-            reachable = False
-        with backend_probe_lock:
-            backend_probe["reachable"] = reachable
-            backend_probe["checked_at"] = _utc_now_iso_panel()
-        if catalog_sync_service is not None:
-            if catalog_sync_service.record_backend_probe(reachable=reachable):
-                threading.Thread(
-                    target=lambda: catalog_sync_service.sync(
-                        trigger="reconnect",
-                        force=True,
-                    ),
-                    name="catalog-sync-reconnect",
-                    daemon=True,
-                ).start()
-
     def _utc_now_iso_panel() -> str:
         from datetime import datetime, timezone
 
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _panel_config_status() -> dict[str, object]:
-        with backend_probe_lock:
-            probe = dict(backend_probe)
         payload: dict[str, object] = {
             "backend_configured": bool(
                 (os.environ.get("DINAMIC_BACKEND_URL") or "").strip()
                 and (os.environ.get("DINAMIC_DEVICE_TOKEN") or "").strip()
             ),
-            "backend_reachable": probe.get("reachable"),
-            "backend_checked_at": probe.get("checked_at"),
             "panel_auth_required": panel_token_from_environment() is not None,
             **config_service.status(),
         }
         if catalog_sync_service is not None:
-            payload.update(catalog_sync_service.status())
+            catalog_status = catalog_sync_service.status()
+            payload.update(catalog_status)
+            payload["backend_reachable"] = catalog_status.get(
+                "catalog_backend_api_reachable"
+            )
+            payload["backend_checked_at"] = catalog_status.get(
+                "catalog_backend_api_checked_at"
+            )
+        else:
+            payload["backend_reachable"] = None
+            payload["backend_checked_at"] = None
         return payload
 
     panel_service = ScannerPanelService(
@@ -393,7 +361,6 @@ def make_handler(
                 return
 
             if path == "/api/panel/diagnostics":
-                _probe_backend_reachability()
                 capture = capture_service.snapshot()
                 session_snap = session.snapshot()
                 metrics = collect_diagnostics(
@@ -760,17 +727,20 @@ def make_handler(
                             if isinstance(requested_inventory, str)
                             else None
                         )
-                        if inventory_arg and not catalog_inventory_selectable(
-                            InventoryCatalogRepository(default_catalog_path()),
-                            inventory_id=inventory_arg,
-                            client_id=client_id,
-                        ):
-                            raise CaptureError("inventory_retired_from_selection")
                         try:
                             operational = operational_config_for_capture_start(
                                 inventory_id=inventory_arg,
                                 client_id=client_id,
                             )
+                            effective_client = (
+                                str(operational.client_id or client_id or "").strip() or None
+                            )
+                            if not catalog_inventory_selectable(
+                                InventoryCatalogRepository(default_catalog_path()),
+                                inventory_id=operational.inventory_id,
+                                client_id=effective_client,
+                            ):
+                                raise CaptureError("inventory_retired_from_selection")
                             begin_frozen_operational_context(operational)
                             recognition_service.begin_capture_freeze(
                                 inventory_id=operational.inventory_id,
@@ -1588,28 +1558,41 @@ def run_backend_connectivity_monitor(
                     reconnect_sync_lock.release()
 
 
+def run_catalog_sync_scheduler(
+    stop_event: threading.Event,
+    catalog_sync_service: InventoryCatalogSyncService,
+    *,
+    interval_seconds: int,
+    initial_delay_seconds: int,
+) -> None:
+    """Periodically reconcile the inventory catalog on its own schedule."""
+
+    if stop_event.wait(initial_delay_seconds):
+        return
+    catalog_interval = max(1, interval_seconds)
+    first_sync = True
+    while not stop_event.is_set():
+        trigger = "startup" if first_sync else "interval"
+        first_sync = False
+        try:
+            catalog_sync_service.sync(trigger=trigger)
+        except Exception as exc:
+            print(f"Inventory catalog auto-sync failed: {exc}")
+        if stop_event.wait(catalog_interval):
+            return
+
+
 def run_config_auto_sync(
     config_service: ConfigService,
     recognition_service: RecognitionService,
     stop_event: threading.Event,
     interval_seconds: int,
     initial_delay_seconds: int,
-    *,
-    catalog_sync_service: InventoryCatalogSyncService | None = None,
-    catalog_sync_interval_seconds: int | None = None,
 ) -> None:
     """Periodically refresh the local recognition snapshot without blocking the server."""
 
     if stop_event.wait(initial_delay_seconds):
         return
-
-    catalog_interval = max(
-        60,
-        catalog_sync_interval_seconds
-        or int(os.environ.get("DINAMIC_INVENTORY_CATALOG_SYNC_INTERVAL_SECONDS", "900")),
-    )
-    catalog_next_due = time.monotonic()
-    first_catalog_sync = True
 
     while not stop_event.is_set():
         try:
@@ -1617,17 +1600,6 @@ def run_config_auto_sync(
         except Exception as exc:
             # Auto-sync must never terminate the local scanner service.
             print(f"Config auto-sync failed: {exc}")
-        now = time.monotonic()
-        if catalog_sync_service is not None and (
-            first_catalog_sync or now >= catalog_next_due
-        ):
-            trigger = "startup" if first_catalog_sync else "interval"
-            first_catalog_sync = False
-            catalog_next_due = now + catalog_interval
-            try:
-                catalog_sync_service.sync(trigger=trigger)
-            except Exception as exc:
-                print(f"Inventory catalog auto-sync failed: {exc}")
         try:
             from inventory_context import (
                 InventoryContextError,
@@ -1886,7 +1858,7 @@ def main() -> None:
         daemon=True,
     )
 
-    sync_thread = threading.Thread(
+    recognition_sync_thread = threading.Thread(
         target=run_config_auto_sync,
         args=(
             config_service,
@@ -1895,11 +1867,18 @@ def main() -> None:
             sync_interval_seconds,
             sync_initial_delay_seconds,
         ),
+        name="recognition-config-auto-sync",
+        daemon=True,
+    )
+
+    catalog_sync_thread = threading.Thread(
+        target=run_catalog_sync_scheduler,
+        args=(sync_stop_event, catalog_sync_service),
         kwargs={
-            "catalog_sync_service": catalog_sync_service,
-            "catalog_sync_interval_seconds": catalog_sync_interval_seconds,
+            "interval_seconds": catalog_sync_interval_seconds,
+            "initial_delay_seconds": sync_initial_delay_seconds,
         },
-        name="config-auto-sync",
+        name="inventory-catalog-auto-sync",
         daemon=True,
     )
 
@@ -1925,7 +1904,8 @@ def main() -> None:
     )
 
     connectivity_thread.start()
-    sync_thread.start()
+    recognition_sync_thread.start()
+    catalog_sync_thread.start()
 
     print(
         f"Scanner local available at "
@@ -1940,8 +1920,9 @@ def main() -> None:
         sync_stop_event.set()
         session.stop()
         server.server_close()
-        sync_thread.join(timeout=2)
         connectivity_thread.join(timeout=2)
+        recognition_sync_thread.join(timeout=2)
+        catalog_sync_thread.join(timeout=2)
 
 
 if __name__ == "__main__":

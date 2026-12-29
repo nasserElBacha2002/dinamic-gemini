@@ -112,14 +112,17 @@ class InventoryContextBackendClient:
                 "client_id is required to list inventories",
                 code="INVENTORY_CLIENT_REQUIRED",
             )
-        collected: list[InventoryListEntry] = []
+        collected_by_id: dict[str, InventoryListEntry] = {}
         cursor: str | None = None
         seen_cursors: set[str] = set()
         page_guard = 0
         while True:
             page_guard += 1
             if page_guard > 256:
-                return InventoryListFetchResult(items=tuple(collected), complete=False)
+                return InventoryListFetchResult(
+                    items=tuple(collected_by_id.values()),
+                    complete=False,
+                )
             query_params: dict[str, str] = {"client_id": wanted}
             if cursor:
                 query_params["cursor"] = cursor
@@ -134,32 +137,43 @@ class InventoryContextBackendClient:
             raw_items = data.get("items")
             if not isinstance(raw_items, list):
                 raise InventoryContextSyncError("inventory list missing items")
-            seen_ids: set[str] = set()
             for row in raw_items:
                 entry = _inventory_list_entry(row, expected_client_id=wanted)
-                if entry is None:
+                existing = collected_by_id.get(entry.inventory_id)
+                if existing is not None:
+                    if not _inventory_entries_equivalent(existing, entry):
+                        raise InventoryContextSyncError(
+                            f"contradicting duplicate inventory list row for {entry.inventory_id}",
+                            code="INVENTORY_LIST_DUPLICATE_CONFLICT",
+                        )
                     continue
-                if entry.inventory_id in seen_ids:
-                    continue
-                seen_ids.add(entry.inventory_id)
-                collected.append(entry)
+                collected_by_id[entry.inventory_id] = entry
             next_cursor = data.get("next_cursor")
             has_more = data.get("has_more")
             if has_more is False:
-                return InventoryListFetchResult(items=tuple(collected), complete=True)
+                return InventoryListFetchResult(
+                    items=tuple(collected_by_id.values()),
+                    complete=True,
+                )
             if isinstance(next_cursor, str) and next_cursor.strip():
                 next_value = next_cursor.strip()
                 if next_value in seen_cursors:
                     return InventoryListFetchResult(
-                        items=tuple(collected),
+                        items=tuple(collected_by_id.values()),
                         complete=False,
                     )
                 seen_cursors.add(next_value)
                 cursor = next_value
                 continue
             if has_more is True:
-                return InventoryListFetchResult(items=tuple(collected), complete=False)
-            return InventoryListFetchResult(items=tuple(collected), complete=True)
+                return InventoryListFetchResult(
+                    items=tuple(collected_by_id.values()),
+                    complete=False,
+                )
+            return InventoryListFetchResult(
+                items=tuple(collected_by_id.values()),
+                complete=True,
+            )
 
     def probe_backend_api(self) -> None:
         """Lightweight authenticated availability check (HEAD, no snapshot body)."""
@@ -182,7 +196,7 @@ class InventoryContextBackendClient:
                 f"backend unavailable: {exc}",
                 code="INVENTORY_CONTEXT_UNAVAILABLE_OFFLINE",
             ) from exc
-        if status < 200 or status >= 500:
+        if status < 200 or status >= 300:
             raise InventoryContextSyncError(
                 f"backend returned HTTP {status}",
                 http_status=status,
@@ -245,17 +259,35 @@ def _http_sync_error(exc: urllib.error.HTTPError, *, url: str) -> InventoryConte
     )
 
 
+def _inventory_entries_equivalent(
+    left: InventoryListEntry,
+    right: InventoryListEntry,
+) -> bool:
+    return (
+        left.inventory_id == right.inventory_id
+        and left.name == right.name
+        and (left.client_id or "").strip() == (right.client_id or "").strip()
+        and left.status == right.status
+    )
+
+
 def _inventory_list_entry(
     row: Any,
     *,
     expected_client_id: str | None = None,
-) -> InventoryListEntry | None:
+) -> InventoryListEntry:
     if not isinstance(row, dict):
-        return None
+        raise InventoryContextSyncError(
+            "inventory list item must be an object",
+            code="INVENTORY_LIST_MALFORMED",
+        )
     inventory_id = str(row.get("id") or "").strip()
     name = str(row.get("name") or "").strip()
     if not inventory_id:
-        return None
+        raise InventoryContextSyncError(
+            "inventory list item missing id",
+            code="INVENTORY_LIST_MALFORMED",
+        )
     client_raw = row.get("client_id")
     client_id = str(client_raw).strip() if client_raw is not None else ""
     if expected_client_id:

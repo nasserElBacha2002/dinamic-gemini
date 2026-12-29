@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -640,3 +642,359 @@ class Din756OfflineListTests(unittest.TestCase):
         ids = {row["id"] for row in rows}
         self.assertIn("active", ids)
         self.assertNotIn("retired", ids)
+
+
+class Din756StrictListSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        os.environ["DINAMIC_INVENTORY_CATALOG_PATH"] = str(self.root / "catalog.json")
+        os.environ["DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH"] = str(
+            self.root / "sync-state.json"
+        )
+        self.catalog_repo = InventoryCatalogRepository(self.root / "catalog.json")
+        self.catalog_repo.save(
+            InventoryCatalogDocument(
+                catalog_schema_version=1,
+                inventories={
+                    "keep": InventoryCatalogEntry(
+                        inventory_id="keep",
+                        name="Keep",
+                        client_id="client-a",
+                        status="imported",
+                        selectable=True,
+                    )
+                },
+                contexts={},
+            )
+        )
+        self.state_repo = CatalogSyncStateRepository(default_catalog_sync_state_path())
+
+    def tearDown(self) -> None:
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_PATH", None)
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH", None)
+
+    def _service(self) -> InventoryCatalogSyncService:
+        return InventoryCatalogSyncService(
+            catalog_repository=self.catalog_repo,
+            state_repository=self.state_repo,
+            client_ids_provider=lambda: ("client-a",),
+            protected_inventory_ids_provider=lambda: frozenset(),
+            credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+            timeout_seconds=2.0,
+        )
+
+    def test_malformed_remote_list_does_not_retire_catalog(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                raise InventoryContextSyncError(
+                    "bad row",
+                    code="INVENTORY_LIST_MALFORMED",
+                )
+
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = self._service().sync(trigger="manual", force=True)
+
+        self.assertFalse(result["catalog_sync_ok"])
+        entry = self.catalog_repo.load().inventories["keep"]
+        self.assertTrue(entry.selectable)
+
+    def test_empty_authoritative_list_still_retires_missing(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                return InventoryListFetchResult(items=(), complete=True)
+
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = self._service().sync(trigger="manual", force=True)
+
+        self.assertTrue(result["catalog_sync_ok"])
+        self.assertFalse(self.catalog_repo.load().inventories["keep"].selectable)
+
+
+class Din756StateConcurrencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        os.environ["DINAMIC_INVENTORY_CATALOG_PATH"] = str(self.root / "catalog.json")
+        os.environ["DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH"] = str(
+            self.root / "sync-state.json"
+        )
+        self.catalog_repo = InventoryCatalogRepository(self.root / "catalog.json")
+        self.state_repo = CatalogSyncStateRepository(default_catalog_sync_state_path())
+
+    def tearDown(self) -> None:
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_PATH", None)
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH", None)
+
+    def _service(self) -> InventoryCatalogSyncService:
+        return InventoryCatalogSyncService(
+            catalog_repository=self.catalog_repo,
+            state_repository=self.state_repo,
+            client_ids_provider=lambda: ("client-a",),
+            protected_inventory_ids_provider=lambda: frozenset(),
+            credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+            timeout_seconds=2.0,
+        )
+
+    def test_stale_probe_does_not_overwrite_newer_connectivity(self) -> None:
+        service = self._service()
+        service.record_backend_probe(
+            reachable=True,
+            checked_at="2026-01-02T12:00:00Z",
+        )
+        service.record_backend_probe(
+            reachable=False,
+            checked_at="2026-01-01T12:00:00Z",
+        )
+        state = self.state_repo.load()
+        self.assertTrue(state.backend_api_reachable)
+        self.assertEqual(state.backend_api_checked_at, "2026-01-02T12:00:00Z")
+
+    def test_concurrent_probe_and_sync_preserves_both_domains(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                return InventoryListFetchResult(items=(), complete=True)
+
+        service = self._service()
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def run_probe() -> None:
+            try:
+                barrier.wait(timeout=5)
+                service.record_backend_probe(reachable=True)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_sync() -> None:
+            try:
+                barrier.wait(timeout=5)
+                with patch(
+                    "config.inventory_catalog_sync.InventoryContextBackendClient",
+                    return_value=FakeClient(),
+                ):
+                    service.sync(trigger="manual", force=True)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=run_probe),
+            threading.Thread(target=run_sync),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(errors)
+        state = self.state_repo.load()
+        self.assertIsNotNone(state.last_attempt_at)
+        self.assertTrue(state.backend_api_reachable)
+
+
+class Din756WorkerSchedulingTests(unittest.TestCase):
+    def test_catalog_and_recognition_workers_run_independently(self) -> None:
+        from app import run_catalog_sync_scheduler, run_config_auto_sync
+
+        stop = threading.Event()
+        catalog_times: list[float] = []
+        config_times: list[float] = []
+
+        class FakeCatalogService:
+            def sync(self, *, trigger: str, force: bool = False) -> dict[str, object]:
+                catalog_times.append(time.monotonic())
+                return {"catalog_sync_ok": True}
+
+        class FakeConfigService:
+            def sync(self) -> None:
+                config_times.append(time.monotonic())
+                time.sleep(0.4)
+
+        class FakeRecognition:
+            def operational_client_id_for_auto_sync(self) -> str | None:
+                return None
+
+        recognition_thread = threading.Thread(
+            target=run_config_auto_sync,
+            args=(FakeConfigService(), FakeRecognition(), stop, 1, 0),
+            daemon=True,
+        )
+        catalog_thread = threading.Thread(
+            target=run_catalog_sync_scheduler,
+            args=(stop, FakeCatalogService()),
+            kwargs={"interval_seconds": 1, "initial_delay_seconds": 0},
+            daemon=True,
+        )
+        recognition_thread.start()
+        catalog_thread.start()
+        time.sleep(3.5)
+        stop.set()
+        recognition_thread.join(timeout=5)
+        catalog_thread.join(timeout=5)
+        self.assertGreaterEqual(len(catalog_times), 2)
+        self.assertGreaterEqual(len(config_times), 2)
+
+
+class Din756CaptureStartRetiredTests(unittest.TestCase):
+    InventoryOperationalConfig: type
+
+    def setUp(self) -> None:
+        from app import make_handler
+        from camera import FakeCamera
+        from capture import CaptureService
+        from capture_session_store import CaptureSessionStore
+        from config.service import ConfigService
+        from inventory_context import InventoryOperationalConfig
+        from recognition import RecognitionService
+        from test_din737_frozen_capture_config import _revision_a_snapshot
+
+        Din756CaptureStartRetiredTests.InventoryOperationalConfig = InventoryOperationalConfig
+        tests_dir = Path(__file__).resolve().parent
+        if str(tests_dir) not in sys.path:
+            sys.path.insert(0, str(tests_dir))
+        from config.inventory_context_repository import InventoryContextRepository
+        from scanner_test_isolation import register_scanner_test_stack
+        from test_din737_frozen_capture_config import _StoppedScannerSession
+        self.root = Path(tempfile.mkdtemp())
+        os.environ["DINAMIC_EXPORT_DIRECTORY"] = str(self.root / "exports")
+        os.environ["DINAMIC_INVENTORY_CATALOG_PATH"] = str(self.root / "catalog.json")
+        os.environ.pop("DINAMIC_BACKEND_URL", None)
+        os.environ.pop("DINAMIC_DEVICE_TOKEN", None)
+        from config.repository import SnapshotRepository
+
+        config = ConfigService(SnapshotRepository(self.root / "snapshot.json"), None)
+        config._snapshot = _revision_a_snapshot()
+        recognition = RecognitionService(config)
+        recognition.select("c", "s", scanning=False)
+        retired_ctx = InventoryOperationalConfig.from_dict(
+            {
+                "inventory_id": "retired-inv",
+                "client_id": "c",
+                "aisles": [{"aisle_id": "aisle-1", "aisle_code": "A1"}],
+            }
+        )
+        catalog = InventoryCatalogRepository(self.root / "catalog.json")
+        catalog.save(
+            InventoryCatalogDocument(
+                catalog_schema_version=1,
+                inventories={
+                    "retired-inv": InventoryCatalogEntry(
+                        inventory_id="retired-inv",
+                        name="Retired",
+                        client_id="c",
+                        status="imported",
+                        selectable=False,
+                    ),
+                    "active-inv": InventoryCatalogEntry(
+                        inventory_id="active-inv",
+                        name="Active",
+                        client_id="c",
+                        status="imported",
+                        selectable=True,
+                    ),
+                },
+                contexts={
+                    "retired-inv": retired_ctx,
+                    "active-inv": InventoryOperationalConfig.from_dict(
+                        {
+                            "inventory_id": "active-inv",
+                            "client_id": "c",
+                            "aisles": [{"aisle_id": "aisle-1", "aisle_code": "A1"}],
+                        }
+                    ),
+                },
+            )
+        )
+        self.store = CaptureSessionStore(self.root / "sessions")
+        self.capture = CaptureService(
+            recognition,
+            self.root / "exports",
+            camera=FakeCamera(),
+            session_store=self.store,
+            photos_root=self.root / "photos",
+        )
+        self.session = _StoppedScannerSession()
+        self.handler_class = make_handler(
+            self.session,
+            config,
+            recognition,
+            self.capture,
+            self.root / "exports",
+            package_session_store=self.store,
+            package_photos_root=self.root / "photos",
+        )
+        register_scanner_test_stack(self.capture, self.session)
+        self.context_repo = InventoryContextRepository(self.root / "inventory-context.json")
+        os.environ["DINAMIC_INVENTORY_CONTEXT_PATH"] = str(self.root / "inventory-context.json")
+
+    def tearDown(self) -> None:
+        from scanner_test_isolation import cleanup_all_registered_scanner_stacks
+
+        cleanup_all_registered_scanner_stacks()
+        os.environ.pop("DINAMIC_EXPORT_DIRECTORY", None)
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_PATH", None)
+        os.environ.pop("DINAMIC_INVENTORY_CONTEXT_PATH", None)
+
+    def _post(self, path: str, payload: dict[str, object] | None) -> tuple[int, dict[str, object]]:
+        handler = object.__new__(self.handler_class)
+        status: list[int] = []
+        body = io.BytesIO()
+        handler.path = path
+        handler.wfile = body
+        encoded = json.dumps(payload or {}).encode("utf-8")
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.send_response = lambda value: status.append(int(value))
+        handler.send_header = lambda key, value: None
+        handler.end_headers = lambda: None
+        handler.do_POST()
+        raw = body.getvalue()
+        return status[0], json.loads(raw.decode("utf-8")) if raw else {}
+
+    def test_blocks_explicit_retired_inventory(self) -> None:
+        code, payload = self._post(
+            "/api/capture/start",
+            {"aisle_code": "A1", "inventory_id": "retired-inv"},
+        )
+        self.assertEqual(code, 400)
+        self.assertEqual(payload.get("error"), "inventory_retired_from_selection")
+
+    def test_blocks_retired_default_operational_context(self) -> None:
+        retired_ctx = self.InventoryOperationalConfig.from_dict(
+            {
+                "inventory_id": "retired-inv",
+                "client_id": "c",
+                "aisles": [{"aisle_id": "aisle-1", "aisle_code": "A1"}],
+            }
+        )
+        self.context_repo.save(retired_ctx)
+        code, payload = self._post("/api/capture/start", {"aisle_code": "A1"})
+        self.assertEqual(code, 400)
+        self.assertEqual(payload.get("error"), "inventory_retired_from_selection")
+
+    def test_allows_active_inventory(self) -> None:
+        active_ctx = self.InventoryOperationalConfig.from_dict(
+            {
+                "inventory_id": "active-inv",
+                "client_id": "c",
+                "aisles": [{"aisle_id": "aisle-1", "aisle_code": "A1"}],
+            }
+        )
+        self.context_repo.save(active_ctx)
+        code, _payload = self._post(
+            "/api/capture/start",
+            {"aisle_code": "A1", "inventory_id": "active-inv"},
+        )
+        self.assertEqual(code, 200)

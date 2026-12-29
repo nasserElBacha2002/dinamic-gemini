@@ -427,6 +427,9 @@ class ScannerPanelService:
                 ),
                 "backend_reachable": config_status.get("backend_reachable"),
                 "backend_checked_at": config_status.get("backend_checked_at"),
+                "catalog_backend_api_checked_at": config_status.get(
+                    "catalog_backend_api_checked_at"
+                ),
                 "catalog_sync_configured": config_status.get("catalog_sync_configured"),
                 "catalog_last_success_at": config_status.get("catalog_last_success_at"),
                 "catalog_last_attempt_at": config_status.get("catalog_last_attempt_at"),
