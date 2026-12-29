@@ -21,7 +21,10 @@
   <header class="top">
     <div>
       <h1>Dinamic Scanner V2</h1>
-      <div class="sub">Panel de adquisición local · <span id="last-sync" class="muted">—</span></div>
+      <div class="sub">
+        Panel de adquisición local · <span id="last-sync" class="muted">—</span>
+        · <span id="backend-probe-at" class="muted">—</span>
+      </div>
     </div>
     <div class="statusline">
       <span class="pill green" id="local-status"><i class="dot"></i> Placa conectada</span>
@@ -199,6 +202,17 @@
               <input id="new-inventory" placeholder="Nombre del inventario" autocomplete="off">
               <button type="button" id="create-inventory">Crear local</button>
             </div>
+          </div>
+        </div>
+        <div class="panel">
+          <h3>Sincronización de inventarios</h3>
+          <div class="list-item">
+            <div>
+              <b>Catálogo Dinamic Gemini</b>
+              <div class="muted" id="catalog-sync-status">—</div>
+              <div class="muted" id="catalog-sync-detail">—</div>
+            </div>
+            <button type="button" id="catalog-sync-now">Actualizar ahora</button>
           </div>
         </div>
         <div class="panel">
