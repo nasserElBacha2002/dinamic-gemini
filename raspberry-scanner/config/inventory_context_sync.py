@@ -33,6 +33,12 @@ class InventoryListEntry:
     status: str
 
 
+@dataclass(frozen=True)
+class InventoryListFetchResult:
+    items: tuple[InventoryListEntry, ...]
+    complete: bool
+
+
 def operational_config_from_recognition_bundle(data: Any) -> InventoryOperationalConfig:
     if not isinstance(data, dict):
         raise InventoryContextSyncError("recognition-config response must be a JSON object")
@@ -97,26 +103,54 @@ class InventoryContextBackendClient:
             raise InventoryContextSyncError(str(exc)) from exc
 
     def list_inventories(self, *, client_id: str) -> tuple[InventoryListEntry, ...]:
+        return self.fetch_inventories_for_client(client_id=client_id).items
+
+    def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
         wanted = (client_id or "").strip()
         if not wanted:
             raise InventoryContextSyncError(
                 "client_id is required to list inventories",
                 code="INVENTORY_CLIENT_REQUIRED",
             )
-        query = urllib.parse.urlencode({"client_id": wanted})
-        data = self._get_json(f"{self._base_url}/api/v3/raspberry/inventories?{query}")
-        if not isinstance(data, dict):
-            raise InventoryContextSyncError("inventory list response must be a JSON object")
-        raw_items = data.get("items")
-        if not isinstance(raw_items, list):
-            raise InventoryContextSyncError("inventory list missing items")
-        items: list[InventoryListEntry] = []
-        for row in raw_items:
-            entry = _inventory_list_entry(row)
-            if entry is None:
+        collected: list[InventoryListEntry] = []
+        cursor: str | None = None
+        page_guard = 0
+        while True:
+            page_guard += 1
+            if page_guard > 256:
+                return InventoryListFetchResult(items=tuple(collected), complete=False)
+            query_params: dict[str, str] = {"client_id": wanted}
+            if cursor:
+                query_params["cursor"] = cursor
+            query = urllib.parse.urlencode(query_params)
+            data = self._get_json(
+                f"{self._base_url}/api/v3/raspberry/inventories?{query}"
+            )
+            if not isinstance(data, dict):
+                raise InventoryContextSyncError(
+                    "inventory list response must be a JSON object"
+                )
+            raw_items = data.get("items")
+            if not isinstance(raw_items, list):
+                raise InventoryContextSyncError("inventory list missing items")
+            for row in raw_items:
+                entry = _inventory_list_entry(row)
+                if entry is not None:
+                    collected.append(entry)
+            next_cursor = data.get("next_cursor")
+            has_more = data.get("has_more")
+            if has_more is False:
+                return InventoryListFetchResult(items=tuple(collected), complete=True)
+            if isinstance(next_cursor, str) and next_cursor.strip():
+                cursor = next_cursor.strip()
                 continue
-            items.append(entry)
-        return tuple(items)
+            if has_more is True:
+                return InventoryListFetchResult(items=tuple(collected), complete=False)
+            return InventoryListFetchResult(items=tuple(collected), complete=True)
+
+    def probe_backend_api(self) -> None:
+        """Raise InventoryContextSyncError when the Dinamic API is unreachable or rejects auth."""
+        self._get_json(f"{self._base_url}/api/v3/raspberry/recognition-config")
 
     def _get_json(self, url: str) -> Any:
         request = urllib.request.Request(

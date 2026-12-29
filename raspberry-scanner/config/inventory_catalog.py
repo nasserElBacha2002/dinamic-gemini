@@ -30,6 +30,8 @@ class InventoryCatalogEntry:
     name: str
     client_id: str
     status: str
+    selectable: bool = True
+    linked_backend_inventory_id: str | None = None
 
     @classmethod
     def from_dict(cls, data: Any) -> InventoryCatalogEntry:
@@ -42,6 +44,12 @@ class InventoryCatalogEntry:
         name = str(data.get("name") or "").strip()
         client_id = str(data.get("client_id") or "").strip()
         status = str(data.get("status") or "imported").strip()
+        selectable_raw = data.get("selectable")
+        selectable = True if selectable_raw is None else bool(selectable_raw)
+        linked_raw = data.get("linked_backend_inventory_id")
+        linked_backend_inventory_id = (
+            str(linked_raw).strip() if linked_raw is not None and str(linked_raw).strip() else None
+        )
         if not inventory_id or not client_id:
             raise InventoryCatalogError(
                 "CATALOG_INVALID",
@@ -52,15 +60,22 @@ class InventoryCatalogEntry:
             name=name or inventory_id,
             client_id=client_id,
             status=status or "imported",
+            selectable=selectable,
+            linked_backend_inventory_id=linked_backend_inventory_id,
         )
 
-    def as_dict(self) -> dict[str, str]:
-        return {
+    def as_dict(self) -> dict[str, object]:
+        body: dict[str, object] = {
             "id": self.inventory_id,
             "name": self.name,
             "client_id": self.client_id,
             "status": self.status,
         }
+        if not self.selectable:
+            body["selectable"] = False
+        if self.linked_backend_inventory_id:
+            body["linked_backend_inventory_id"] = self.linked_backend_inventory_id
+        return body
 
 
 @dataclass
@@ -203,7 +218,12 @@ class InventoryCatalogRepository:
             except FileNotFoundError:
                 pass
 
-    def list_for_client(self, client_id: str) -> tuple[InventoryListEntry, ...]:
+    def list_for_client(
+        self,
+        client_id: str,
+        *,
+        selectable_only: bool = True,
+    ) -> tuple[InventoryListEntry, ...]:
         wanted = (client_id or "").strip()
         if not wanted:
             return ()
@@ -217,6 +237,7 @@ class InventoryCatalogRepository:
             )
             for entry in document.inventories.values()
             if entry.client_id == wanted
+            and (not selectable_only or entry.selectable)
         ]
         return tuple(sorted(items, key=lambda row: row.name.casefold()))
 
@@ -244,6 +265,7 @@ class InventoryCatalogRepository:
             name=label,
             client_id=wanted_client,
             status="local_provisional",
+            selectable=True,
         )
         context = InventoryOperationalConfig(
             inventory_id=inventory_id,
@@ -260,24 +282,32 @@ class InventoryCatalogRepository:
 def merge_inventory_list_items(
     *,
     catalog_items: list[dict[str, str | None]],
-    remote_items: list[dict[str, str | None]],
+    remote_items: list[dict[str, str | None]] | None,
 ) -> list[dict[str, str | None]]:
-    """Merge catalog and backend inventory rows by stable inventory id."""
+    """Merge catalog and backend rows by stable inventory id for selection UI."""
+    if remote_items is None:
+        return _sorted_inventory_rows(
+            [
+                dict(row)
+                for row in catalog_items
+                if row.get("selectable", True) is not False
+                and str(row.get("id") or "").strip()
+            ]
+        )
+
     merged: dict[str, dict[str, str | None]] = {}
+    catalog_by_id: dict[str, dict[str, str | None]] = {}
     for row in catalog_items:
         inventory_id = str(row.get("id") or "").strip()
         if inventory_id:
-            merged[inventory_id] = dict(row)
+            catalog_by_id[inventory_id] = dict(row)
+
     for row in remote_items:
         inventory_id = str(row.get("id") or "").strip()
         if not inventory_id:
             continue
-        existing = merged.get(inventory_id)
-        if existing is None:
-            merged[inventory_id] = dict(row)
-            continue
-        provisional = existing.get("status") == "local_provisional"
-        if provisional:
+        existing = catalog_by_id.get(inventory_id)
+        if existing is not None and existing.get("status") == "local_provisional":
             merged[inventory_id] = {
                 **dict(row),
                 "status": "local_provisional",
@@ -285,9 +315,47 @@ def merge_inventory_list_items(
             }
         else:
             merged[inventory_id] = dict(row)
+
+    for inventory_id, row in catalog_by_id.items():
+        if inventory_id in merged:
+            continue
+        if row.get("status") != "local_provisional":
+            continue
+        if row.get("selectable", True) is False:
+            continue
+        merged[inventory_id] = dict(row)
+
+    linked_pairs = [
+        (row.get("id"), row.get("linked_backend_inventory_id"))
+        for row in catalog_by_id.values()
+        if row.get("status") == "local_provisional"
+        and row.get("linked_backend_inventory_id")
+    ]
+    for provisional_id, backend_id in linked_pairs:
+        provisional_key = str(provisional_id or "").strip()
+        backend_key = str(backend_id or "").strip()
+        if not provisional_key or not backend_key:
+            continue
+        if backend_key in merged and provisional_key in merged:
+            merged.pop(provisional_key, None)
+
+    return _sorted_inventory_rows(list(merged.values()))
+
+
+def _sorted_inventory_rows(
+    rows: list[dict[str, str | None]],
+) -> list[dict[str, str | None]]:
+    keyed: dict[str, dict[str, str | None]] = {}
+    for row in rows:
+        inventory_id = str(row.get("id") or "").strip()
+        if inventory_id:
+            keyed[inventory_id] = row
     return [
-        merged[key]
-        for key in sorted(merged.keys(), key=lambda value: (merged[value].get("name") or value).casefold())
+        keyed[key]
+        for key in sorted(
+            keyed.keys(),
+            key=lambda value: (keyed[value].get("name") or value).casefold(),
+        )
     ]
 
 
@@ -312,6 +380,8 @@ def merge_catalog_documents(
                 name=existing.name or entry.name,
                 client_id=existing.client_id,
                 status="local_provisional",
+                selectable=True,
+                linked_backend_inventory_id=existing.linked_backend_inventory_id,
             )
             continue
         if entry.inventory_id in inventories:
@@ -331,3 +401,133 @@ def merge_catalog_documents(
         contexts=contexts,
     )
     return merged, stats
+
+
+@dataclass(frozen=True)
+class CatalogReconcileStats:
+    inventories_added: int = 0
+    inventories_updated: int = 0
+    inventories_retired_from_selection: int = 0
+    inventories_reactivated: int = 0
+
+
+def reconcile_client_inventories(
+    document: InventoryCatalogDocument,
+    *,
+    client_id: str,
+    remote_items: tuple[InventoryListEntry, ...],
+    protected_inventory_ids: frozenset[str],
+) -> tuple[InventoryCatalogDocument, CatalogReconcileStats]:
+    """Apply an authoritative backend list for one client without deleting history."""
+    wanted_client = (client_id or "").strip()
+    if not wanted_client:
+        return document, CatalogReconcileStats()
+
+    remote_by_id = {
+        entry.inventory_id: entry
+        for entry in remote_items
+        if (entry.client_id or "").strip() in {"", wanted_client}
+    }
+    inventories = dict(document.inventories)
+    stats = CatalogReconcileStats()
+
+    for remote in remote_by_id.values():
+        existing = inventories.get(remote.inventory_id)
+        remote_status = (remote.status or "imported").strip() or "imported"
+        if existing is None:
+            inventories[remote.inventory_id] = InventoryCatalogEntry(
+                inventory_id=remote.inventory_id,
+                name=remote.name or remote.inventory_id,
+                client_id=wanted_client,
+                status=remote_status,
+                selectable=True,
+            )
+            stats = CatalogReconcileStats(
+                inventories_added=stats.inventories_added + 1,
+                inventories_updated=stats.inventories_updated,
+                inventories_retired_from_selection=stats.inventories_retired_from_selection,
+                inventories_reactivated=stats.inventories_reactivated,
+            )
+            continue
+        if existing.client_id != wanted_client:
+            continue
+        if existing.status == "local_provisional":
+            inventories[remote.inventory_id] = InventoryCatalogEntry(
+                inventory_id=existing.inventory_id,
+                name=existing.name or remote.name,
+                client_id=existing.client_id,
+                status="local_provisional",
+                selectable=True,
+                linked_backend_inventory_id=existing.linked_backend_inventory_id,
+            )
+            stats = CatalogReconcileStats(
+                inventories_added=stats.inventories_added,
+                inventories_updated=stats.inventories_updated + 1,
+                inventories_retired_from_selection=stats.inventories_retired_from_selection,
+                inventories_reactivated=stats.inventories_reactivated,
+            )
+            continue
+        reactivated = not existing.selectable
+        inventories[remote.inventory_id] = InventoryCatalogEntry(
+            inventory_id=existing.inventory_id,
+            name=remote.name or existing.name,
+            client_id=existing.client_id,
+            status=remote_status,
+            selectable=True,
+            linked_backend_inventory_id=existing.linked_backend_inventory_id,
+        )
+        stats = CatalogReconcileStats(
+            inventories_added=stats.inventories_added,
+            inventories_updated=stats.inventories_updated + 1,
+            inventories_retired_from_selection=stats.inventories_retired_from_selection,
+            inventories_reactivated=stats.inventories_reactivated + (1 if reactivated else 0),
+        )
+
+    for inventory_id, entry in list(inventories.items()):
+        if entry.client_id != wanted_client:
+            continue
+        if inventory_id in remote_by_id:
+            continue
+        if inventory_id in protected_inventory_ids:
+            continue
+        if entry.status == "local_provisional":
+            continue
+        if not entry.selectable:
+            continue
+        inventories[inventory_id] = InventoryCatalogEntry(
+            inventory_id=entry.inventory_id,
+            name=entry.name,
+            client_id=entry.client_id,
+            status=entry.status,
+            selectable=False,
+            linked_backend_inventory_id=entry.linked_backend_inventory_id,
+        )
+        stats = CatalogReconcileStats(
+            inventories_added=stats.inventories_added,
+            inventories_updated=stats.inventories_updated,
+            inventories_retired_from_selection=stats.inventories_retired_from_selection + 1,
+            inventories_reactivated=stats.inventories_reactivated,
+        )
+
+    return (
+        InventoryCatalogDocument(
+            catalog_schema_version=document.catalog_schema_version,
+            inventories=inventories,
+            contexts=dict(document.contexts),
+        ),
+        stats,
+    )
+
+
+def catalog_entry_as_list_row(entry: InventoryCatalogEntry) -> dict[str, str | None]:
+    row: dict[str, str | None] = {
+        "id": entry.inventory_id,
+        "name": entry.name,
+        "client_id": entry.client_id,
+        "status": entry.status,
+    }
+    if not entry.selectable:
+        row["selectable"] = False  # type: ignore[assignment]
+    if entry.linked_backend_inventory_id:
+        row["linked_backend_inventory_id"] = entry.linked_backend_inventory_id
+    return row

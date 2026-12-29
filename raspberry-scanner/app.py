@@ -33,6 +33,13 @@ from config.inventory_catalog import (
     default_catalog_path,
     merge_inventory_list_items,
 )
+from config.inventory_catalog_sync import (
+    CatalogSyncStateRepository,
+    InventoryCatalogSyncService,
+    catalog_inventory_list_rows,
+    collect_protected_inventory_ids,
+    default_catalog_sync_state_path,
+)
 from config.capture_binding import release_capture_freeze_if_terminal
 from config.coordination import CONFIG_CATALOG_LOCK
 from config.offline_package import OfflinePackageError, OfflinePackageImporter
@@ -42,6 +49,7 @@ from inventory_context import (
     clear_frozen_operational_context,
     inventory_context_status,
     operational_config_for_capture_start,
+    peek_frozen_operational_context,
     peek_inventory_operational_config,
     restore_frozen_operational_context_from_selection,
     sync_or_load_inventory_context,
@@ -86,8 +94,9 @@ def _inventory_backend_credentials() -> tuple[str, str] | None:
 
 def _catalog_inventory_entries(client_id: str) -> list[dict[str, str | None]]:
     try:
-        rows = InventoryCatalogRepository(default_catalog_path()).list_for_client(
-            client_id
+        return catalog_inventory_list_rows(
+            client_id,
+            InventoryCatalogRepository(default_catalog_path()),
         )
     except InventoryCatalogError as exc:
         LOGGER.warning("inventory catalog unavailable: %s", exc)
@@ -95,15 +104,6 @@ def _catalog_inventory_entries(client_id: str) -> list[dict[str, str | None]]:
     except OSError as exc:
         LOGGER.warning("inventory catalog unreadable: %s", exc)
         return []
-    return [
-        {
-            "id": row.inventory_id,
-            "name": row.name,
-            "client_id": row.client_id,
-            "status": row.status,
-        }
-        for row in rows
-    ]
 
 
 def _extract_multipart_file(body: bytes, content_type: str) -> bytes:
@@ -143,6 +143,7 @@ def make_handler(
     raw_event_store: RawCaptureEventStore | None = None,
     panel_storage_root: Path | None = None,
     server_started_at_monotonic: float | None = None,
+    catalog_sync_service: InventoryCatalogSyncService | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     selection_operation_lock = threading.Lock()
     started_mono = server_started_at_monotonic or time.monotonic()
@@ -155,22 +156,41 @@ def make_handler(
     }
 
     def _probe_backend_reachability() -> None:
-        base = (os.environ.get("DINAMIC_BACKEND_URL") or "").strip().rstrip("/")
-        if not base:
+        credentials = _inventory_backend_credentials()
+        if credentials is None:
+            with backend_probe_lock:
+                backend_probe["reachable"] = None
+                backend_probe["checked_at"] = _utc_now_iso_panel()
             return
+        base_url, device_token = credentials
         reachable = False
         try:
-            import urllib.error
-            import urllib.request
-
-            request = urllib.request.Request(base + "/", method="HEAD")
-            with urllib.request.urlopen(request, timeout=3) as response:
-                reachable = 200 <= int(response.status) < 500
-        except (urllib.error.URLError, OSError, ValueError):
+            InventoryContextBackendClient(
+                base_url,
+                device_token,
+                timeout_seconds=5.0,
+            ).probe_backend_api()
+            reachable = True
+        except InventoryContextSyncError:
             reachable = False
         with backend_probe_lock:
+            previous = backend_probe.get("reachable")
             backend_probe["reachable"] = reachable
             backend_probe["checked_at"] = _utc_now_iso_panel()
+        if (
+            catalog_sync_service is not None
+            and reachable
+            and previous is False
+            and catalog_sync_service.note_backend_reachability_transition(reachable=True)
+        ):
+            threading.Thread(
+                target=lambda: catalog_sync_service.sync(trigger="reconnect", force=True),
+                name="catalog-sync-reconnect",
+                daemon=True,
+            ).start()
+        if not reachable:
+            if catalog_sync_service is not None:
+                catalog_sync_service.note_backend_reachability_transition(reachable=False)
 
     def _utc_now_iso_panel() -> str:
         from datetime import datetime, timezone
@@ -186,7 +206,7 @@ def make_handler(
                     daemon=True,
                 ).start()
             probe = dict(backend_probe)
-        return {
+        payload: dict[str, object] = {
             "backend_configured": bool(
                 (os.environ.get("DINAMIC_BACKEND_URL") or "").strip()
                 and (os.environ.get("DINAMIC_DEVICE_TOKEN") or "").strip()
@@ -196,6 +216,9 @@ def make_handler(
             "panel_auth_required": panel_token_from_environment() is not None,
             **config_service.status(),
         }
+        if catalog_sync_service is not None:
+            payload.update(catalog_sync_service.status())
+        return payload
 
     panel_service = ScannerPanelService(
         PanelDeps(
@@ -421,9 +444,12 @@ def make_handler(
                 return
 
             if path == "/api/config":
+                config_payload: dict[str, object] = dict(config_service.status())
+                if catalog_sync_service is not None:
+                    config_payload.update(catalog_sync_service.status())
                 self._send_json(
                     HTTPStatus.OK,
-                    config_service.status(),
+                    config_payload,
                 )
                 return
 
@@ -580,6 +606,19 @@ def make_handler(
                 self._send_json(
                     HTTPStatus.OK,
                     config_service.sync(),
+                )
+                return
+
+            if path == "/api/catalog/sync":
+                if catalog_sync_service is None:
+                    self._send_json(
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                        {"error": "catalog_sync_unavailable"},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    catalog_sync_service.sync(trigger="manual", force=True),
                 )
                 return
 
@@ -1476,11 +1515,22 @@ def run_config_auto_sync(
     stop_event: threading.Event,
     interval_seconds: int,
     initial_delay_seconds: int,
+    *,
+    catalog_sync_service: InventoryCatalogSyncService | None = None,
+    catalog_sync_interval_seconds: int | None = None,
 ) -> None:
     """Periodically refresh the local recognition snapshot without blocking the server."""
 
     if stop_event.wait(initial_delay_seconds):
         return
+
+    catalog_interval = max(
+        60,
+        catalog_sync_interval_seconds
+        or int(os.environ.get("DINAMIC_INVENTORY_CATALOG_SYNC_INTERVAL_SECONDS", "900")),
+    )
+    catalog_next_due = time.monotonic()
+    first_catalog_sync = True
 
     while not stop_event.is_set():
         try:
@@ -1488,6 +1538,17 @@ def run_config_auto_sync(
         except Exception as exc:
             # Auto-sync must never terminate the local scanner service.
             print(f"Config auto-sync failed: {exc}")
+        now = time.monotonic()
+        if catalog_sync_service is not None and (
+            first_catalog_sync or now >= catalog_next_due
+        ):
+            trigger = "startup" if first_catalog_sync else "interval"
+            first_catalog_sync = False
+            catalog_next_due = now + catalog_interval
+            try:
+                catalog_sync_service.sync(trigger=trigger)
+            except Exception as exc:
+                print(f"Inventory catalog auto-sync failed: {exc}")
         try:
             from inventory_context import (
                 InventoryContextError,
@@ -1611,9 +1672,10 @@ def main() -> None:
         snapshot_repository,
         backend_client,
     )
+    catalog_repository = InventoryCatalogRepository(default_catalog_path())
     offline_package_importer = OfflinePackageImporter(
         snapshot_repository,
-        InventoryCatalogRepository(default_catalog_path()),
+        catalog_repository,
     )
     recognition_service = RecognitionService(config_service)
     export_directory = Path(
@@ -1657,6 +1719,36 @@ def main() -> None:
         raw_event_store=raw_event_store,
         photos_root=photos_root,
     )
+
+    def _catalog_client_ids() -> tuple[str, ...]:
+        snapshot = config_service.snapshot()
+        if snapshot is None:
+            return ()
+        return tuple(client.client_id for client in snapshot.clients)
+
+    def _protected_inventory_ids() -> frozenset[str]:
+        frozen = peek_frozen_operational_context()
+        selection = recognition_service.selection()
+        selected_inventory = selection.get("inventory_id")
+        return collect_protected_inventory_ids(
+            capture_snapshot=capture_service.snapshot,
+            frozen_inventory_id=lambda: frozen.inventory_id if frozen else None,
+            session_store_root=session_store.root,
+            selection_inventory_id=lambda: (
+                str(selected_inventory).strip()
+                if isinstance(selected_inventory, str) and selected_inventory.strip()
+                else None
+            ),
+        )
+
+    catalog_sync_service = InventoryCatalogSyncService(
+        catalog_repository=catalog_repository,
+        state_repository=CatalogSyncStateRepository(default_catalog_sync_state_path()),
+        client_ids_provider=_catalog_client_ids,
+        protected_inventory_ids_provider=_protected_inventory_ids,
+        credentials_provider=_inventory_backend_credentials,
+    )
+
     restored = capture_service.snapshot()
     selection_payload = restored.get("selection")
     if restored.get("state") in {"ACTIVE", "FINISHED", "EXPORT_FAILED"} and isinstance(
@@ -1690,7 +1782,25 @@ def main() -> None:
         capture_service.photo_pipeline_telemetry,
     )
 
+    if capture_service.snapshot().get("state") == "ACTIVE":
+        resumed = session.start()
+        if not resumed.get("scanning"):
+            LOGGER.error(
+                "scanner resume failed for restored active capture: %s",
+                resumed.get("error"),
+            )
+
     sync_stop_event = threading.Event()
+
+    catalog_sync_interval_seconds = max(
+        60,
+        int(
+            os.environ.get(
+                "DINAMIC_INVENTORY_CATALOG_SYNC_INTERVAL_SECONDS",
+                str(sync_interval_seconds),
+            )
+        ),
+    )
 
     sync_thread = threading.Thread(
         target=run_config_auto_sync,
@@ -1701,6 +1811,10 @@ def main() -> None:
             sync_interval_seconds,
             sync_initial_delay_seconds,
         ),
+        kwargs={
+            "catalog_sync_service": catalog_sync_service,
+            "catalog_sync_interval_seconds": catalog_sync_interval_seconds,
+        },
         name="config-auto-sync",
         daemon=True,
     )
@@ -1722,6 +1836,7 @@ def main() -> None:
             raw_event_store=raw_event_store,
             panel_storage_root=export_directory.parent,
             server_started_at_monotonic=server_started,
+            catalog_sync_service=catalog_sync_service,
         ),
     )
 

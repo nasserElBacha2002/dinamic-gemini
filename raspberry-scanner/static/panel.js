@@ -192,9 +192,9 @@
     const backendOk = conn.backend_reachable === true;
     const backendLabel =
       conn.backend_reachable === true
-        ? "Internet OK"
+        ? "Dinamic Gemini OK"
         : conn.backend_configured
-          ? "Sin conexión backend"
+          ? "Backend no disponible"
           : "Sin backend configurado";
     setPill("net-status", backendOk || !conn.backend_configured, backendLabel, backendLabel);
     const summary = conn.scanner_summary || {};
@@ -212,8 +212,42 @@
     }
   }
 
+  function formatCatalogSyncLine(cfg) {
+    if (!cfg || !cfg.catalog_sync_configured) {
+      return { status: "Sin sincronización remota configurada", detail: "—" };
+    }
+    if (cfg.catalog_last_success_at) {
+      const when = new Date(cfg.catalog_last_success_at).toLocaleString("es-AR", {
+        hour12: false,
+      });
+      const pending = cfg.catalog_provisional_pending_count ?? 0;
+      return {
+        status: `Última sync exitosa: ${when}`,
+        detail:
+          pending > 0
+            ? `${pending} inventario(s) local(es) provisional(es) pendiente(s)`
+            : "Catálogo al día con el servidor",
+      };
+    }
+    if (cfg.catalog_last_error_code) {
+      return {
+        status: "Error en la última sincronización",
+        detail: String(cfg.catalog_last_error_message || cfg.catalog_last_error_code),
+      };
+    }
+    return { status: "Todavía no hubo una sincronización exitosa", detail: "—" };
+  }
+
+  function updateCatalogSyncPanel(cfg) {
+    if (!$("catalog-sync-status")) return;
+    const lines = formatCatalogSyncLine(cfg);
+    $("catalog-sync-status").textContent = lines.status;
+    if ($("catalog-sync-detail")) $("catalog-sync-detail").textContent = lines.detail;
+  }
+
   function applyHome(data) {
     lastHome = data;
+    updateCatalogSyncPanel(data.connectivity || {});
     const c = data.counters || {};
     $("total").textContent = fmt(c.raw_physical_total);
     $("recognized").textContent = fmt(c.recognized);
@@ -574,11 +608,17 @@
     }`;
   }
 
+  async function settingsView() {
+    const cfg = await json("/api/config");
+    updateCatalogSyncPanel(cfg);
+  }
+
   function refreshView() {
     if (view === "raw") rawView().catch((e) => toast(e.message));
     if (view === "photos") galleryView().catch((e) => toast(e.message));
     if (view === "history") historyView().catch((e) => toast(e.message));
     if (view === "diagnostics") diagnosticsView().catch((e) => toast(e.message));
+    if (view === "settings") settingsView().catch((e) => toast(e.message));
   }
 
   async function showEventDetail(eventId) {
@@ -723,6 +763,24 @@
     $("new-inventory").value = "";
     toast("Inventario local creado");
   };
+
+  if ($("catalog-sync-now"))
+    $("catalog-sync-now").onclick = async () => {
+      try {
+        const data = await json("/api/catalog/sync", { method: "POST" });
+        updateCatalogSyncPanel(data);
+        if (data.catalog_sync_ok === false && data.catalog_sync_error) {
+          toast("Sync fallida: " + data.catalog_sync_error);
+        } else if (data.catalog_sync_skipped) {
+          toast("Sync omitida (" + (data.catalog_sync_skip_reason || "—") + ")");
+        } else {
+          toast("Catálogo actualizado");
+          if ($("client").value) await loadInventories($("client").value, currentInventory);
+        }
+      } catch (e) {
+        toast(String(e.message || e));
+      }
+    };
 
   $("import-config").onclick = async () => {
     const file = $("offline-file").files[0];

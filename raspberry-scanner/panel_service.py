@@ -208,6 +208,10 @@ class ScannerPanelService:
         *,
         active_snapshot: dict[str, object] | None = None,
     ) -> list[PhotoCaptureRecord]:
+        if self._deps.session_store is not None:
+            stored = self._deps.session_store.load_session(capture_session_id)
+            if stored is not None:
+                return list(stored.photos)
         if active_snapshot and active_snapshot.get("capture_session_id") == capture_session_id:
             raw_photos = active_snapshot.get("photos")
             if isinstance(raw_photos, list):
@@ -216,12 +220,7 @@ class ScannerPanelService:
                     for item in raw_photos
                     if isinstance(item, dict)
                 ]
-        if self._deps.session_store is None:
-            return []
-        stored = self._deps.session_store.load_session(capture_session_id)
-        if stored is None:
-            return []
-        return list(stored.photos)
+        return []
 
     def _resolve_session_id(self, requested: str | None) -> str | None:
         snap = self._deps.capture_snapshot()
@@ -418,15 +417,27 @@ class ScannerPanelService:
         inventory_name = inv_ctx.get("inventory_id") or capture.get("inventory_id")
         scanner_summary = _scanner_operational_summary(session)
         pipeline = capture.get("photo_pipeline") if isinstance(capture.get("photo_pipeline"), dict) else {}
+        config_status = self._deps.config_status()
         return {
             "server_time": _utc_now_iso(),
             "connectivity": {
                 "local_server": True,
                 "backend_configured": bool(
-                    self._deps.config_status().get("backend_configured")
+                    config_status.get("backend_configured")
                 ),
-                "backend_reachable": self._deps.config_status().get("backend_reachable"),
-                "backend_checked_at": self._deps.config_status().get("backend_checked_at"),
+                "backend_reachable": config_status.get("backend_reachable"),
+                "backend_checked_at": config_status.get("backend_checked_at"),
+                "catalog_sync_configured": config_status.get("catalog_sync_configured"),
+                "catalog_last_success_at": config_status.get("catalog_last_success_at"),
+                "catalog_last_attempt_at": config_status.get("catalog_last_attempt_at"),
+                "catalog_last_error_code": config_status.get("catalog_last_error_code"),
+                "catalog_last_error_message": config_status.get("catalog_last_error_message"),
+                "catalog_provisional_pending_count": config_status.get(
+                    "catalog_provisional_pending_count"
+                ),
+                "catalog_backend_api_reachable": config_status.get(
+                    "catalog_backend_api_reachable"
+                ),
                 "scanner": session.get("scanner_state"),
                 "scanner_summary": scanner_summary,
                 "scanning": session.get("scanning"),
