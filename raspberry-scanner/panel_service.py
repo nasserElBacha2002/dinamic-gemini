@@ -438,6 +438,12 @@ class ScannerPanelService:
                 "catalog_backend_api_reachable": config_status.get(
                     "catalog_backend_api_reachable"
                 ),
+                "catalog_sync_in_flight": config_status.get("catalog_sync_in_flight"),
+                "catalog_sync_in_backoff": config_status.get("catalog_sync_in_backoff"),
+                "catalog_last_outcome": config_status.get("catalog_last_outcome"),
+                "catalog_last_client_results": config_status.get(
+                    "catalog_last_client_results"
+                ),
                 "scanner": session.get("scanner_state"),
                 "scanner_summary": scanner_summary,
                 "scanning": session.get("scanning"),

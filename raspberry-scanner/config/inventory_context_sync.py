@@ -114,6 +114,7 @@ class InventoryContextBackendClient:
             )
         collected: list[InventoryListEntry] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         page_guard = 0
         while True:
             page_guard += 1
@@ -133,24 +134,60 @@ class InventoryContextBackendClient:
             raw_items = data.get("items")
             if not isinstance(raw_items, list):
                 raise InventoryContextSyncError("inventory list missing items")
+            seen_ids: set[str] = set()
             for row in raw_items:
-                entry = _inventory_list_entry(row)
-                if entry is not None:
-                    collected.append(entry)
+                entry = _inventory_list_entry(row, expected_client_id=wanted)
+                if entry is None:
+                    continue
+                if entry.inventory_id in seen_ids:
+                    continue
+                seen_ids.add(entry.inventory_id)
+                collected.append(entry)
             next_cursor = data.get("next_cursor")
             has_more = data.get("has_more")
             if has_more is False:
                 return InventoryListFetchResult(items=tuple(collected), complete=True)
             if isinstance(next_cursor, str) and next_cursor.strip():
-                cursor = next_cursor.strip()
+                next_value = next_cursor.strip()
+                if next_value in seen_cursors:
+                    return InventoryListFetchResult(
+                        items=tuple(collected),
+                        complete=False,
+                    )
+                seen_cursors.add(next_value)
+                cursor = next_value
                 continue
             if has_more is True:
                 return InventoryListFetchResult(items=tuple(collected), complete=False)
             return InventoryListFetchResult(items=tuple(collected), complete=True)
 
     def probe_backend_api(self) -> None:
-        """Raise InventoryContextSyncError when the Dinamic API is unreachable or rejects auth."""
-        self._get_json(f"{self._base_url}/api/v3/raspberry/recognition-config")
+        """Lightweight authenticated availability check (HEAD, no snapshot body)."""
+        url = f"{self._base_url}/api/v3/raspberry/recognition-config"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "X-Device-Token": self._device_token,
+            },
+            method="HEAD",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout_seconds) as response:
+                status = int(response.status)
+        except urllib.error.HTTPError as exc:
+            raise _http_sync_error(exc, url=url) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise InventoryContextSyncError(
+                f"backend unavailable: {exc}",
+                code="INVENTORY_CONTEXT_UNAVAILABLE_OFFLINE",
+            ) from exc
+        if status < 200 or status >= 500:
+            raise InventoryContextSyncError(
+                f"backend returned HTTP {status}",
+                http_status=status,
+                code="INVENTORY_CONTEXT_SYNC_FAILED",
+            )
 
     def _get_json(self, url: str) -> Any:
         request = urllib.request.Request(
@@ -208,7 +245,11 @@ def _http_sync_error(exc: urllib.error.HTTPError, *, url: str) -> InventoryConte
     )
 
 
-def _inventory_list_entry(row: Any) -> InventoryListEntry | None:
+def _inventory_list_entry(
+    row: Any,
+    *,
+    expected_client_id: str | None = None,
+) -> InventoryListEntry | None:
     if not isinstance(row, dict):
         return None
     inventory_id = str(row.get("id") or "").strip()
@@ -217,9 +258,33 @@ def _inventory_list_entry(row: Any) -> InventoryListEntry | None:
         return None
     client_raw = row.get("client_id")
     client_id = str(client_raw).strip() if client_raw is not None else ""
+    if expected_client_id:
+        wanted = expected_client_id.strip()
+        if client_id and client_id != wanted:
+            raise InventoryContextSyncError(
+                f"inventory list item client_id mismatch for {inventory_id}",
+                code="INVENTORY_LIST_CLIENT_MISMATCH",
+            )
     return InventoryListEntry(
         inventory_id=inventory_id,
         name=name or inventory_id,
         client_id=client_id or None,
         status=str(row.get("status") or "").strip(),
     )
+
+
+def validate_inventory_list_fetch(
+    *,
+    client_id: str,
+    fetch: InventoryListFetchResult,
+) -> InventoryListFetchResult:
+    wanted = (client_id or "").strip()
+    items: list[InventoryListEntry] = []
+    for entry in fetch.items:
+        if entry.client_id and entry.client_id.strip() != wanted:
+            raise InventoryContextSyncError(
+                f"inventory list contains foreign client row {entry.inventory_id}",
+                code="INVENTORY_LIST_CLIENT_MISMATCH",
+            )
+        items.append(entry)
+    return InventoryListFetchResult(items=tuple(items), complete=fetch.complete)

@@ -454,11 +454,11 @@ def reconcile_client_inventories(
         if existing.status == "local_provisional":
             inventories[remote.inventory_id] = InventoryCatalogEntry(
                 inventory_id=existing.inventory_id,
-                name=existing.name or remote.name,
+                name=remote.name or existing.name,
                 client_id=existing.client_id,
-                status="local_provisional",
+                status=remote_status,
                 selectable=True,
-                linked_backend_inventory_id=existing.linked_backend_inventory_id,
+                linked_backend_inventory_id=None,
             )
             stats = CatalogReconcileStats(
                 inventories_added=stats.inventories_added,
@@ -517,6 +517,26 @@ def reconcile_client_inventories(
         ),
         stats,
     )
+
+
+def catalog_inventory_selectable(
+    repository: InventoryCatalogRepository,
+    *,
+    inventory_id: str,
+    client_id: str | None = None,
+) -> bool:
+    wanted_id = (inventory_id or "").strip()
+    if not wanted_id:
+        return False
+    try:
+        entry = repository.load().inventories.get(wanted_id)
+    except (InventoryCatalogError, OSError):
+        return False
+    if entry is None:
+        return True
+    if client_id and entry.client_id != client_id.strip():
+        return False
+    return entry.selectable
 
 
 def catalog_entry_as_list_row(entry: InventoryCatalogEntry) -> dict[str, str | None]:

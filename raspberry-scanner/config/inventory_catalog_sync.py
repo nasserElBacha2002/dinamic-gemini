@@ -24,6 +24,8 @@ from config.inventory_catalog import (
 from config.inventory_context_sync import (
     InventoryContextBackendClient,
     InventoryContextSyncError,
+    InventoryListFetchResult,
+    validate_inventory_list_fetch,
 )
 from durable_io import fsync_directory
 from panel_security import redact_secret
@@ -61,6 +63,8 @@ class CatalogSyncStateDocument:
     backend_api_checked_at: str | None
     provisional_pending_count: int
     clients_reconciled: list[str]
+    last_outcome: str | None
+    last_client_results: list[dict[str, object]]
 
     @classmethod
     def empty(cls) -> CatalogSyncStateDocument:
@@ -75,6 +79,8 @@ class CatalogSyncStateDocument:
             backend_api_checked_at=None,
             provisional_pending_count=0,
             clients_reconciled=[],
+            last_outcome=None,
+            last_client_results=[],
         )
 
     @classmethod
@@ -90,6 +96,12 @@ class CatalogSyncStateDocument:
             if isinstance(clients_raw, list)
             else []
         )
+        raw_client_results = data.get("last_client_results")
+        client_results: list[dict[str, object]] = []
+        if isinstance(raw_client_results, list):
+            for row in raw_client_results:
+                if isinstance(row, dict):
+                    client_results.append(dict(row))
         return cls(
             schema_version=SYNC_STATE_SCHEMA_VERSION,
             last_attempt_at=_optional_str(data.get("last_attempt_at")),
@@ -105,6 +117,8 @@ class CatalogSyncStateDocument:
             backend_api_checked_at=_optional_str(data.get("backend_api_checked_at")),
             provisional_pending_count=int(data.get("provisional_pending_count") or 0),
             clients_reconciled=clients,
+            last_outcome=_optional_str(data.get("last_outcome")),
+            last_client_results=client_results,
         )
 
     def as_dict(self) -> dict[str, object]:
@@ -119,6 +133,8 @@ class CatalogSyncStateDocument:
             "backend_api_checked_at": self.backend_api_checked_at,
             "provisional_pending_count": self.provisional_pending_count,
             "clients_reconciled": sorted(set(self.clients_reconciled)),
+            "last_outcome": self.last_outcome,
+            "last_client_results": self.last_client_results,
         }
 
 
@@ -178,44 +194,28 @@ def _count_provisional(document: InventoryCatalogDocument) -> int:
     )
 
 
-def collect_protected_inventory_ids(
+def collect_retirement_exempt_inventory_ids(
     *,
     capture_snapshot: Callable[[], dict[str, object]] | None = None,
     frozen_inventory_id: Callable[[], str | None] | None = None,
-    session_store_root: Path | None = None,
-    selection_inventory_id: Callable[[], str | None] | None = None,
 ) -> frozenset[str]:
+    """Inventories that must not be retired from selection during active/frozen capture."""
     protected: set[str] = set()
     if capture_snapshot is not None:
         snap = capture_snapshot()
-        inv = snap.get("inventory_id")
-        if isinstance(inv, str) and inv.strip():
-            protected.add(inv.strip())
         state = str(snap.get("state") or "")
+        inv = snap.get("inventory_id")
         if state == "ACTIVE" and isinstance(inv, str) and inv.strip():
             protected.add(inv.strip())
     if frozen_inventory_id is not None:
         frozen = frozen_inventory_id()
         if frozen:
             protected.add(frozen.strip())
-    if selection_inventory_id is not None:
-        selected = selection_inventory_id()
-        if selected:
-            protected.add(selected.strip())
-    if session_store_root is not None and session_store_root.is_dir():
-        for path in session_store_root.glob("*.json"):
-            if path.name in {"_active.json", "recoverable-session.json"}:
-                continue
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if not isinstance(data, dict):
-                continue
-            inv = data.get("inventory_id")
-            if isinstance(inv, str) and inv.strip():
-                protected.add(inv.strip())
     return frozenset(protected)
+
+
+# Backwards-compatible alias for tests and older imports.
+collect_protected_inventory_ids = collect_retirement_exempt_inventory_ids
 
 
 class InventoryCatalogSyncService:
@@ -235,31 +235,39 @@ class InventoryCatalogSyncService:
         self._protected_inventory_ids_provider = protected_inventory_ids_provider
         self._credentials_provider = credentials_provider
         self._timeout_seconds = timeout_seconds
-        self._lock = threading.Lock()
         self._sync_lock = threading.Lock()
+        self._reachability_lock = threading.Lock()
         self._last_backoff_skip_logged_at = 0.0
-        self._previous_backend_reachable: bool | None = None
+        self._backend_reachable_memory: bool | None = None
+
+    def _compose_status(self, *, in_flight: bool | None = None) -> dict[str, object]:
+        state = self._state_repository.load()
+        try:
+            catalog = self._catalog_repository.load()
+            provisional = _count_provisional(catalog)
+        except Exception:
+            provisional = state.provisional_pending_count
+        sync_in_flight = in_flight if in_flight is not None else self._sync_lock.locked()
+        in_backoff = self._in_backoff(state)
+        return {
+            "catalog_sync_configured": self._credentials_provider() is not None,
+            "catalog_last_attempt_at": state.last_attempt_at,
+            "catalog_last_success_at": state.last_success_at,
+            "catalog_last_error_code": state.last_error_code,
+            "catalog_last_error_message": state.last_error_message,
+            "catalog_consecutive_failures": state.consecutive_failures,
+            "catalog_backend_api_reachable": state.backend_api_reachable,
+            "catalog_backend_api_checked_at": state.backend_api_checked_at,
+            "catalog_provisional_pending_count": provisional,
+            "catalog_clients_reconciled": list(state.clients_reconciled),
+            "catalog_last_outcome": state.last_outcome,
+            "catalog_last_client_results": list(state.last_client_results),
+            "catalog_sync_in_flight": sync_in_flight,
+            "catalog_sync_in_backoff": in_backoff,
+        }
 
     def status(self) -> dict[str, object]:
-        with self._lock:
-            state = self._state_repository.load()
-            try:
-                catalog = self._catalog_repository.load()
-                provisional = _count_provisional(catalog)
-            except Exception:
-                provisional = state.provisional_pending_count
-            return {
-                "catalog_sync_configured": self._credentials_provider() is not None,
-                "catalog_last_attempt_at": state.last_attempt_at,
-                "catalog_last_success_at": state.last_success_at,
-                "catalog_last_error_code": state.last_error_code,
-                "catalog_last_error_message": state.last_error_message,
-                "catalog_consecutive_failures": state.consecutive_failures,
-                "catalog_backend_api_reachable": state.backend_api_reachable,
-                "catalog_backend_api_checked_at": state.backend_api_checked_at,
-                "catalog_provisional_pending_count": provisional,
-                "catalog_clients_reconciled": list(state.clients_reconciled),
-            }
+        return self._compose_status()
 
     def sync(self, *, trigger: str = "manual", force: bool = False) -> dict[str, object]:
         attempted_at = _utc_now_iso()
@@ -267,7 +275,7 @@ class InventoryCatalogSyncService:
         if credentials is None:
             return self._finalize_attempt(
                 attempted_at=attempted_at,
-                success=False,
+                outcome="failed",
                 error_code="INVENTORY_CATALOG_SYNC_NOT_CONFIGURED",
                 error_message="DINAMIC_BACKEND_URL and DINAMIC_DEVICE_TOKEN are required",
                 trigger=trigger,
@@ -277,22 +285,22 @@ class InventoryCatalogSyncService:
             now = time.monotonic()
             if now - self._last_backoff_skip_logged_at > 60.0:
                 self._last_backoff_skip_logged_at = now
-            with self._lock:
-                return {
-                    **self.status(),
-                    "catalog_sync_skipped": True,
-                    "catalog_sync_skip_reason": "backoff",
-                    "catalog_sync_trigger": trigger,
-                }
+            return {
+                **self._compose_status(),
+                "catalog_sync_skipped": True,
+                "catalog_sync_skip_reason": "backoff",
+                "catalog_sync_trigger": trigger,
+                "catalog_sync_ok": False,
+            }
 
         if not self._sync_lock.acquire(blocking=False):
-            with self._lock:
-                return {
-                    **self.status(),
-                    "catalog_sync_skipped": True,
-                    "catalog_sync_skip_reason": "in_flight",
-                    "catalog_sync_trigger": trigger,
-                }
+            return {
+                **self._compose_status(in_flight=True),
+                "catalog_sync_skipped": True,
+                "catalog_sync_skip_reason": "in_flight",
+                "catalog_sync_trigger": trigger,
+                "catalog_sync_ok": False,
+            }
 
         try:
             base_url, device_token = credentials
@@ -312,7 +320,7 @@ class InventoryCatalogSyncService:
             except InventoryContextSyncError as exc:
                 return self._finalize_attempt(
                     attempted_at=attempted_at,
-                    success=False,
+                    outcome="failed",
                     error_code=exc.code or "INVENTORY_CATALOG_BACKEND_UNAVAILABLE",
                     error_message=redact_secret(str(exc)),
                     trigger=trigger,
@@ -323,10 +331,12 @@ class InventoryCatalogSyncService:
             client_ids = self._client_ids_provider()
             protected = self._protected_inventory_ids_provider()
             remote_by_client: dict[str, InventoryListFetchResult] = {}
+            client_results: list[dict[str, object]] = []
 
             for client_id in client_ids:
                 try:
                     fetch = client.fetch_inventories_for_client(client_id=client_id)
+                    fetch = validate_inventory_list_fetch(client_id=client_id, fetch=fetch)
                 except InventoryContextSyncError as exc:
                     if exc.code in {
                         "INVENTORY_CONTEXT_AUTH_FAILED",
@@ -334,23 +344,60 @@ class InventoryCatalogSyncService:
                     }:
                         return self._finalize_attempt(
                             attempted_at=attempted_at,
-                            success=False,
+                            outcome="failed",
                             error_code=exc.code,
                             error_message=redact_secret(str(exc)),
                             trigger=trigger,
                             backend_api_reachable=api_reachable,
                             backend_api_checked_at=api_checked_at,
+                            client_results=[
+                                {
+                                    "client_id": client_id,
+                                    "outcome": "auth_failed",
+                                    "error_code": exc.code,
+                                }
+                            ],
                         )
+                    client_results.append(
+                        {
+                            "client_id": client_id,
+                            "outcome": "fetch_failed",
+                            "error_code": exc.code or "INVENTORY_CONTEXT_SYNC_FAILED",
+                        }
+                    )
+                    continue
+                if not fetch.complete:
+                    client_results.append(
+                        {"client_id": client_id, "outcome": "incomplete_list"}
+                    )
                     continue
                 remote_by_client[client_id] = fetch
+                client_results.append(
+                    {
+                        "client_id": client_id,
+                        "outcome": "reconciled",
+                        "inventory_count": len(fetch.items),
+                    }
+                )
+
+            if client_ids and not remote_by_client:
+                return self._finalize_attempt(
+                    attempted_at=attempted_at,
+                    outcome="failed",
+                    error_code="INVENTORY_CATALOG_NO_CLIENT_RECONCILED",
+                    error_message="no client inventory list could be reconciled",
+                    trigger=trigger,
+                    backend_api_reachable=api_reachable,
+                    backend_api_checked_at=api_checked_at,
+                    client_results=client_results,
+                )
 
             aggregate = CatalogReconcileStats()
             reconciled_clients: list[str] = []
+            document = InventoryCatalogDocument.empty()
             with CONFIG_CATALOG_LOCK:
                 document = self._catalog_repository.load()
                 for client_id, fetch in remote_by_client.items():
-                    if not fetch.complete:
-                        continue
                     document, stats = reconcile_client_inventories(
                         document,
                         client_id=client_id,
@@ -368,24 +415,34 @@ class InventoryCatalogSyncService:
                         + stats.inventories_reactivated,
                     )
                     reconciled_clients.append(client_id)
-                self._catalog_repository.save(document)
+                if remote_by_client:
+                    self._catalog_repository.save(document)
 
+            partial = bool(client_ids) and len(reconciled_clients) < len(client_ids)
+            outcome = "partial" if partial else "success"
             return self._finalize_attempt(
                 attempted_at=attempted_at,
-                success=True,
-                error_code=None,
-                error_message=None,
+                outcome=outcome,
+                error_code=(
+                    "INVENTORY_CATALOG_PARTIAL_SYNC" if partial else None
+                ),
+                error_message=(
+                    "one or more clients could not be reconciled"
+                    if partial
+                    else None
+                ),
                 trigger=trigger,
                 backend_api_reachable=api_reachable,
                 backend_api_checked_at=api_checked_at,
                 reconciled_clients=reconciled_clients,
                 reconcile_stats=aggregate,
                 provisional_pending=_count_provisional(document),
+                client_results=client_results,
             )
         except Exception as exc:
             return self._finalize_attempt(
                 attempted_at=attempted_at,
-                success=False,
+                outcome="failed",
                 error_code="INVENTORY_CATALOG_SYNC_FAILED",
                 error_message=redact_secret(f"{type(exc).__name__}: {exc}"),
                 trigger=trigger,
@@ -393,14 +450,37 @@ class InventoryCatalogSyncService:
         finally:
             self._sync_lock.release()
 
-    def note_backend_reachability_transition(self, *, reachable: bool) -> bool:
-        """Return True when connectivity just recovered and a sync should run."""
-        previous = self._previous_backend_reachable
-        self._previous_backend_reachable = reachable
-        return reachable and previous is False
-
-    def _in_backoff(self) -> bool:
+    def record_backend_probe(self, *, reachable: bool | None) -> bool:
+        """Persist reachability; return True when an offline→online transition occurs."""
+        checked_at = _utc_now_iso()
+        with self._reachability_lock:
+            previous = self._backend_reachable_memory
+            self._backend_reachable_memory = reachable
+            transitioned_online = reachable is True and previous is False
         state = self._state_repository.load()
+        self._state_repository.save(
+            CatalogSyncStateDocument(
+                schema_version=state.schema_version,
+                last_attempt_at=state.last_attempt_at,
+                last_success_at=state.last_success_at,
+                last_error_code=state.last_error_code,
+                last_error_message=state.last_error_message,
+                consecutive_failures=state.consecutive_failures,
+                backend_api_reachable=reachable,
+                backend_api_checked_at=checked_at,
+                provisional_pending_count=state.provisional_pending_count,
+                clients_reconciled=list(state.clients_reconciled),
+                last_outcome=state.last_outcome,
+                last_client_results=list(state.last_client_results),
+            )
+        )
+        return transitioned_online
+
+    def note_backend_reachability_transition(self, *, reachable: bool) -> bool:
+        return self.record_backend_probe(reachable=reachable)
+
+    def _in_backoff(self, state: CatalogSyncStateDocument | None = None) -> bool:
+        state = state or self._state_repository.load()
         failures = max(0, state.consecutive_failures)
         if failures < 1:
             return False
@@ -420,7 +500,7 @@ class InventoryCatalogSyncService:
         self,
         *,
         attempted_at: str,
-        success: bool,
+        outcome: str,
         error_code: str | None,
         error_message: str | None,
         trigger: str,
@@ -429,15 +509,17 @@ class InventoryCatalogSyncService:
         reconciled_clients: list[str] | None = None,
         reconcile_stats: CatalogReconcileStats | None = None,
         provisional_pending: int | None = None,
+        client_results: list[dict[str, object]] | None = None,
     ) -> dict[str, object]:
         state = self._state_repository.load()
-        failures = 0 if success else state.consecutive_failures + 1
+        full_success = outcome == "success"
+        failures = 0 if full_success else state.consecutive_failures + 1
         updated = CatalogSyncStateDocument(
             schema_version=SYNC_STATE_SCHEMA_VERSION,
             last_attempt_at=attempted_at,
-            last_success_at=attempted_at if success else state.last_success_at,
-            last_error_code=None if success else error_code,
-            last_error_message=None if success else error_message,
+            last_success_at=attempted_at if full_success else state.last_success_at,
+            last_error_code=None if full_success else error_code,
+            last_error_message=None if full_success else error_message,
             consecutive_failures=failures,
             backend_api_reachable=(
                 backend_api_reachable
@@ -450,12 +532,18 @@ class InventoryCatalogSyncService:
                 if provisional_pending is not None
                 else state.provisional_pending_count
             ),
-            clients_reconciled=reconciled_clients or ([] if not success else state.clients_reconciled),
+            clients_reconciled=(
+                reconciled_clients if full_success and reconciled_clients is not None else state.clients_reconciled
+            ),
+            last_outcome=outcome,
+            last_client_results=client_results or state.last_client_results,
         )
         self._state_repository.save(updated)
         payload: dict[str, object] = {
-            **self.status(),
-            "catalog_sync_ok": success,
+            **self._compose_status(),
+            "catalog_sync_ok": full_success,
+            "catalog_sync_partial": outcome == "partial",
+            "catalog_sync_outcome": outcome,
             "catalog_sync_trigger": trigger,
         }
         if reconcile_stats is not None:
@@ -467,7 +555,9 @@ class InventoryCatalogSyncService:
                 ),
                 "inventories_reactivated": reconcile_stats.inventories_reactivated,
             }
-        if not success and error_code:
+        if client_results is not None:
+            payload["catalog_client_results"] = client_results
+        if not full_success and error_code:
             payload["catalog_sync_error"] = error_code
         return payload
 

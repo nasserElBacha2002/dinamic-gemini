@@ -25,7 +25,8 @@ from config.coordination import CONFIG_CATALOG_LOCK
 from config.inventory_catalog_sync import (
     CatalogSyncStateRepository,
     InventoryCatalogSyncService,
-    collect_protected_inventory_ids,
+    _count_provisional,
+    collect_retirement_exempt_inventory_ids,
     default_catalog_sync_state_path,
 )
 from config.inventory_context_sync import (
@@ -224,6 +225,57 @@ class Din756ReconcileTests(unittest.TestCase):
         self.assertEqual(merged[0]["status"], "local_provisional")
 
 
+    def test_provisional_graduates_when_backend_returns_same_id(self) -> None:
+        document = InventoryCatalogDocument(
+            catalog_schema_version=1,
+            inventories={
+                "prov-id": InventoryCatalogEntry(
+                    inventory_id="prov-id",
+                    name="Local label",
+                    client_id="client-a",
+                    status="local_provisional",
+                )
+            },
+            contexts={},
+        )
+        remote = (
+            InventoryListEntry("prov-id", "Server label", "client-a", "imported"),
+        )
+        merged, _stats = reconcile_client_inventories(
+            document,
+            client_id="client-a",
+            remote_items=remote,
+            protected_inventory_ids=frozenset(),
+        )
+        entry = merged.inventories["prov-id"]
+        self.assertEqual(entry.status, "imported")
+        self.assertEqual(entry.name, "Server label")
+        self.assertEqual(_count_provisional(merged), 0)
+
+    def test_same_name_different_ids_remain_distinct(self) -> None:
+        document = InventoryCatalogDocument(
+            catalog_schema_version=1,
+            inventories={
+                "local": InventoryCatalogEntry(
+                    inventory_id="local",
+                    name="Shared",
+                    client_id="client-a",
+                    status="local_provisional",
+                )
+            },
+            contexts={},
+        )
+        remote = (InventoryListEntry("server", "Shared", "client-a", "draft"),)
+        merged, _ = reconcile_client_inventories(
+            document,
+            client_id="client-a",
+            remote_items=remote,
+            protected_inventory_ids=frozenset(),
+        )
+        self.assertIn("local", merged.inventories)
+        self.assertIn("server", merged.inventories)
+
+
 class Din756CatalogSyncServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
@@ -247,6 +299,95 @@ class Din756CatalogSyncServiceTests(unittest.TestCase):
             credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
             timeout_seconds=2.0,
         )
+
+    def test_all_clients_failed_is_not_success(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                raise InventoryContextSyncError(
+                    "offline",
+                    code="INVENTORY_CONTEXT_UNAVAILABLE_OFFLINE",
+                )
+
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = self._service().sync(trigger="manual", force=True)
+
+        self.assertFalse(result["catalog_sync_ok"])
+        state = self.state_repo.load()
+        self.assertIsNone(state.last_success_at)
+
+    def test_concurrent_sync_returns_without_deadlock(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        results: list[dict[str, object]] = []
+
+        class SlowClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                entered.set()
+                release.wait(timeout=2)
+                return InventoryListFetchResult(items=(), complete=True)
+
+        fake = SlowClient()
+        service = self._service()
+
+        def run_sync() -> None:
+            with patch(
+                "config.inventory_catalog_sync.InventoryContextBackendClient",
+                return_value=fake,
+            ):
+                results.append(service.sync(trigger="manual", force=True))
+
+        first = threading.Thread(target=run_sync)
+        first.start()
+        self.assertTrue(entered.wait(timeout=2))
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=fake,
+        ):
+            results.append(service.sync(trigger="manual", force=True))
+        release.set()
+        first.join(timeout=3)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(len(results), 2)
+        self.assertTrue(any(row.get("catalog_sync_skip_reason") == "in_flight" for row in results))
+
+    def test_status_during_sync_is_available(self) -> None:
+        service = self._service()
+        hold = threading.Event()
+        done = threading.Event()
+
+        class BlockingClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                hold.set()
+                done.wait(timeout=2)
+                return InventoryListFetchResult(items=(), complete=True)
+
+        def sync_worker() -> None:
+            with patch(
+                "config.inventory_catalog_sync.InventoryContextBackendClient",
+                return_value=BlockingClient(),
+            ):
+                service.sync(trigger="manual", force=True)
+
+        thread = threading.Thread(target=sync_worker)
+        thread.start()
+        self.assertTrue(hold.wait(timeout=2))
+        status = service.status()
+        self.assertTrue(status.get("catalog_sync_in_flight"))
+        done.set()
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
 
     def test_auth_failure_does_not_purge_catalog(self) -> None:
         self.catalog_repo.save(
@@ -438,23 +579,64 @@ class Din756CatalogSyncServiceTests(unittest.TestCase):
 
 
 class Din756ProtectedIdsTests(unittest.TestCase):
-    def test_collects_session_references(self) -> None:
-        root = Path(tempfile.mkdtemp())
-        session_path = root / "sess-1.json"
-        session_path.write_text(
-            json.dumps(
-                {
-                    "capture_session_id": "sess-1",
-                    "state": "FINISHED",
-                    "inventory_id": "inv-hist",
-                    "photos": [],
-                }
-            ),
-            encoding="utf-8",
-        )
-        protected = collect_protected_inventory_ids(
-            session_store_root=root,
+    def test_only_active_capture_is_retirement_exempt(self) -> None:
+        protected = collect_retirement_exempt_inventory_ids(
             capture_snapshot=lambda: {"inventory_id": "inv-live", "state": "ACTIVE"},
         )
-        self.assertIn("inv-hist", protected)
-        self.assertIn("inv-live", protected)
+        self.assertEqual(protected, frozenset({"inv-live"}))
+
+    def test_historical_sessions_do_not_block_retirement(self) -> None:
+        document = InventoryCatalogDocument(
+            catalog_schema_version=1,
+            inventories={
+                "gone": InventoryCatalogEntry(
+                    inventory_id="gone",
+                    name="Gone",
+                    client_id="client-a",
+                    status="imported",
+                )
+            },
+            contexts={},
+        )
+        merged, stats = reconcile_client_inventories(
+            document,
+            client_id="client-a",
+            remote_items=(),
+            protected_inventory_ids=frozenset(),
+        )
+        self.assertEqual(stats.inventories_retired_from_selection, 1)
+        self.assertFalse(merged.inventories["gone"].selectable)
+
+
+class Din756OfflineListTests(unittest.TestCase):
+    def test_retired_hidden_from_operational_catalog_list(self) -> None:
+        root = Path(tempfile.mkdtemp())
+        repo = InventoryCatalogRepository(root / "catalog.json")
+        repo.save(
+            InventoryCatalogDocument(
+                catalog_schema_version=1,
+                inventories={
+                    "retired": InventoryCatalogEntry(
+                        inventory_id="retired",
+                        name="Retired",
+                        client_id="client-a",
+                        status="imported",
+                        selectable=False,
+                    ),
+                    "active": InventoryCatalogEntry(
+                        inventory_id="active",
+                        name="Active",
+                        client_id="client-a",
+                        status="imported",
+                        selectable=True,
+                    ),
+                },
+                contexts={},
+            )
+        )
+        from config.inventory_catalog_sync import catalog_inventory_list_rows
+
+        rows = catalog_inventory_list_rows("client-a", repo, include_retired=False)
+        ids = {row["id"] for row in rows}
+        self.assertIn("active", ids)
+        self.assertNotIn("retired", ids)
