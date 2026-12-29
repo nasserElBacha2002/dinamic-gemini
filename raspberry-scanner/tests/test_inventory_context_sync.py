@@ -73,10 +73,89 @@ class RecognitionConfigContractTests(unittest.TestCase):
         self.assertIn("/api/v3/raspberry/inventories", client.url)
         self.assertIn("client_id=client-a", client.url)
 
+    def test_list_inventories_rejects_numeric_id(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": 123,
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_MALFORMED")
+
+    def test_list_inventories_rejects_object_id(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": {"bad": True},
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_MALFORMED")
+
+    def test_list_inventories_rejects_pagination_conflict(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [],
+                    "has_more": False,
+                    "next_cursor": "cursor-1",
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_PAGINATION_CONFLICT")
+
+    def test_list_inventories_accepts_non_paginated_backend_contract(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": "inv-a",
+                            "name": "Warehouse",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        entries = client.list_inventories(client_id="client-a")
+        self.assertEqual(entries[0].inventory_id, "inv-a")
+        self.assertEqual(entries[0].status, "draft")
+
     def test_list_inventories_rejects_missing_id(self) -> None:
         class FakeClient(InventoryContextBackendClient):
             def _get_json(self, url: str):
-                return {"items": [{"name": "missing-id", "client_id": "client-a"}]}
+                return {
+                    "items": [
+                        {
+                            "name": "missing-id",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
 
         client = FakeClient("https://inventory.example.com", "device-secret")
         with self.assertRaises(InventoryContextSyncError) as ctx:
@@ -88,8 +167,18 @@ class RecognitionConfigContractTests(unittest.TestCase):
             def _get_json(self, url: str):
                 return {
                     "items": [
-                        {"id": "inv-a", "name": "A", "client_id": "client-a"},
-                        {"id": "inv-a", "name": "B", "client_id": "client-a"},
+                        {
+                            "id": "inv-a",
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        },
+                        {
+                            "id": "inv-a",
+                            "name": "B",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        },
                     ]
                 }
 

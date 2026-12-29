@@ -237,18 +237,25 @@ class InventoryCatalogSyncService:
         protected_inventory_ids_provider: Callable[[], frozenset[str]],
         credentials_provider: Callable[[], tuple[str, str] | None],
         timeout_seconds: float | None = None,
+        recognition_snapshot_ready_provider: Callable[[], bool] | None = None,
     ) -> None:
         self._catalog_repository = catalog_repository
         self._state_repository = state_repository
         self._client_ids_provider = client_ids_provider
         self._protected_inventory_ids_provider = protected_inventory_ids_provider
         self._credentials_provider = credentials_provider
+        self._recognition_snapshot_ready_provider = recognition_snapshot_ready_provider
         self._timeout_seconds = timeout_seconds
         self._sync_lock = threading.Lock()
         self._state_persist_lock = threading.Lock()
         self._reachability_lock = threading.Lock()
         self._last_backoff_skip_logged_at = 0.0
         self._backend_reachable_memory: bool | None = None
+
+    def _recognition_snapshot_ready(self) -> bool:
+        if self._recognition_snapshot_ready_provider is None:
+            return True
+        return self._recognition_snapshot_ready_provider()
 
     def _mutate_persisted_state(
         self,
@@ -346,6 +353,17 @@ class InventoryCatalogSyncService:
                     error_message=redact_secret(str(exc)),
                     trigger=trigger,
                     backend_api_reachable=False,
+                    backend_api_checked_at=api_checked_at,
+                )
+
+            if not self._recognition_snapshot_ready():
+                return self._finalize_attempt(
+                    attempted_at=attempted_at,
+                    outcome="deferred",
+                    error_code="INVENTORY_CATALOG_RECOGNITION_SNAPSHOT_PENDING",
+                    error_message="recognition snapshot not loaded yet",
+                    trigger=trigger,
+                    backend_api_reachable=api_reachable,
                     backend_api_checked_at=api_checked_at,
                 )
 
@@ -549,19 +567,21 @@ class InventoryCatalogSyncService:
         client_results: list[dict[str, object]] | None = None,
     ) -> dict[str, object]:
         full_success = outcome == "success"
+        deferred = outcome == "deferred"
 
         def mutator(state: CatalogSyncStateDocument) -> CatalogSyncStateDocument:
-            failures = 0 if full_success else state.consecutive_failures + 1
-            next_backend_reachable = (
-                backend_api_reachable
-                if backend_api_reachable is not None
-                else state.backend_api_reachable
-            )
+            if full_success:
+                failures = 0
+            elif deferred:
+                failures = state.consecutive_failures
+            else:
+                failures = state.consecutive_failures + 1
+            next_backend_reachable = state.backend_api_reachable
             next_backend_checked = state.backend_api_checked_at
             if backend_api_checked_at:
                 existing = _iso_timestamp(state.backend_api_checked_at)
                 incoming = _iso_timestamp(backend_api_checked_at)
-                if not existing or not incoming or incoming >= existing:
+                if incoming is not None and (existing is None or incoming >= existing):
                     next_backend_checked = backend_api_checked_at
                     if backend_api_reachable is not None:
                         next_backend_reachable = backend_api_reachable
@@ -593,6 +613,7 @@ class InventoryCatalogSyncService:
             **self._compose_status(),
             "catalog_sync_ok": full_success,
             "catalog_sync_partial": outcome == "partial",
+            "catalog_sync_deferred": deferred,
             "catalog_sync_outcome": outcome,
             "catalog_sync_trigger": trigger,
         }

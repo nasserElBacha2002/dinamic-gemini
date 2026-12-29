@@ -760,6 +760,25 @@ class Din756StateConcurrencyTests(unittest.TestCase):
         self.assertTrue(state.backend_api_reachable)
         self.assertEqual(state.backend_api_checked_at, "2026-01-02T12:00:00Z")
 
+    def test_stale_sync_finalization_does_not_overwrite_recent_probe(self) -> None:
+        service = self._service()
+        service.record_backend_probe(
+            reachable=False,
+            checked_at="2026-01-03T12:00:00Z",
+        )
+        service._finalize_attempt(
+            attempted_at="2026-01-03T11:00:00Z",
+            outcome="failed",
+            error_code="INVENTORY_CATALOG_SYNC_FAILED",
+            error_message="stale sync",
+            trigger="interval",
+            backend_api_reachable=True,
+            backend_api_checked_at="2026-01-03T11:30:00Z",
+        )
+        state = self.state_repo.load()
+        self.assertFalse(state.backend_api_reachable)
+        self.assertEqual(state.backend_api_checked_at, "2026-01-03T12:00:00Z")
+
     def test_concurrent_probe_and_sync_preserves_both_domains(self) -> None:
         class FakeClient:
             def probe_backend_api(self) -> None:
@@ -802,6 +821,157 @@ class Din756StateConcurrencyTests(unittest.TestCase):
         state = self.state_repo.load()
         self.assertIsNotNone(state.last_attempt_at)
         self.assertTrue(state.backend_api_reachable)
+
+
+class Din756DeferredStartupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        os.environ["DINAMIC_INVENTORY_CATALOG_PATH"] = str(self.root / "catalog.json")
+        os.environ["DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH"] = str(
+            self.root / "sync-state.json"
+        )
+        self.catalog_repo = InventoryCatalogRepository(self.root / "catalog.json")
+        self.state_repo = CatalogSyncStateRepository(default_catalog_sync_state_path())
+
+    def tearDown(self) -> None:
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_PATH", None)
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH", None)
+
+    def test_snapshot_not_ready_defers_without_success(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+        service = InventoryCatalogSyncService(
+            catalog_repository=self.catalog_repo,
+            state_repository=self.state_repo,
+            client_ids_provider=lambda: (),
+            protected_inventory_ids_provider=lambda: frozenset(),
+            credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+            timeout_seconds=2.0,
+            recognition_snapshot_ready_provider=lambda: False,
+        )
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = service.sync(trigger="startup", force=True)
+        self.assertTrue(result["catalog_sync_deferred"])
+        self.assertIsNone(self.state_repo.load().last_success_at)
+
+    def test_zero_clients_with_ready_snapshot_is_success(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                raise AssertionError("no client fetch expected")
+
+        service = InventoryCatalogSyncService(
+            catalog_repository=self.catalog_repo,
+            state_repository=self.state_repo,
+            client_ids_provider=lambda: (),
+            protected_inventory_ids_provider=lambda: frozenset(),
+            credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+            timeout_seconds=2.0,
+            recognition_snapshot_ready_provider=lambda: True,
+        )
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = service.sync(trigger="startup", force=True)
+        self.assertTrue(result["catalog_sync_ok"])
+        self.assertIsNotNone(self.state_repo.load().last_success_at)
+
+    def test_snapshot_becomes_ready_after_deferred_retry(self) -> None:
+        ready = {"value": False}
+
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                return InventoryListFetchResult(items=(), complete=True)
+
+        def service_factory() -> InventoryCatalogSyncService:
+            return InventoryCatalogSyncService(
+                catalog_repository=self.catalog_repo,
+                state_repository=self.state_repo,
+                client_ids_provider=lambda: ("client-a",),
+                protected_inventory_ids_provider=lambda: frozenset(),
+                credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+                timeout_seconds=2.0,
+                recognition_snapshot_ready_provider=lambda: ready["value"],
+            )
+
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            service = service_factory()
+            deferred = service.sync(trigger="startup", force=True)
+            self.assertTrue(deferred["catalog_sync_deferred"])
+            ready["value"] = True
+            success = service.sync(trigger="interval", force=True)
+        self.assertTrue(success["catalog_sync_ok"])
+
+
+class Din756StrictListMalformedSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp())
+        os.environ["DINAMIC_INVENTORY_CATALOG_PATH"] = str(self.root / "catalog.json")
+        os.environ["DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH"] = str(
+            self.root / "sync-state.json"
+        )
+        self.catalog_repo = InventoryCatalogRepository(self.root / "catalog.json")
+        self.catalog_repo.save(
+            InventoryCatalogDocument(
+                catalog_schema_version=1,
+                inventories={
+                    "keep": InventoryCatalogEntry(
+                        inventory_id="keep",
+                        name="Keep",
+                        client_id="client-a",
+                        status="imported",
+                        selectable=True,
+                    )
+                },
+                contexts={},
+            )
+        )
+        self.state_repo = CatalogSyncStateRepository(default_catalog_sync_state_path())
+
+    def tearDown(self) -> None:
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_PATH", None)
+        os.environ.pop("DINAMIC_INVENTORY_CATALOG_SYNC_STATE_PATH", None)
+
+    def test_boolean_id_does_not_retire_catalog(self) -> None:
+        class FakeClient:
+            def probe_backend_api(self) -> None:
+                pass
+
+            def fetch_inventories_for_client(self, *, client_id: str) -> InventoryListFetchResult:
+                raise InventoryContextSyncError(
+                    "bad id type",
+                    code="INVENTORY_LIST_MALFORMED",
+                )
+
+        service = InventoryCatalogSyncService(
+            catalog_repository=self.catalog_repo,
+            state_repository=self.state_repo,
+            client_ids_provider=lambda: ("client-a",),
+            protected_inventory_ids_provider=lambda: frozenset(),
+            credentials_provider=lambda: ("https://inventory.example.com", "device-secret"),
+            timeout_seconds=2.0,
+        )
+        with patch(
+            "config.inventory_catalog_sync.InventoryContextBackendClient",
+            return_value=FakeClient(),
+        ):
+            result = service.sync(trigger="manual", force=True)
+        self.assertFalse(result["catalog_sync_ok"])
+        self.assertTrue(self.catalog_repo.load().inventories["keep"].selectable)
 
 
 class Din756WorkerSchedulingTests(unittest.TestCase):

@@ -148,15 +148,14 @@ class InventoryContextBackendClient:
                         )
                     continue
                 collected_by_id[entry.inventory_id] = entry
-            next_cursor = data.get("next_cursor")
-            has_more = data.get("has_more")
+            has_more, next_cursor = _validate_inventory_list_page_footer(data)
             if has_more is False:
                 return InventoryListFetchResult(
                     items=tuple(collected_by_id.values()),
                     complete=True,
                 )
-            if isinstance(next_cursor, str) and next_cursor.strip():
-                next_value = next_cursor.strip()
+            if next_cursor:
+                next_value = next_cursor
                 if next_value in seen_cursors:
                     return InventoryListFetchResult(
                         items=tuple(collected_by_id.values()),
@@ -271,6 +270,63 @@ def _inventory_entries_equivalent(
     )
 
 
+def _require_inventory_list_string(field: str, value: Any) -> str:
+    if not isinstance(value, str):
+        raise InventoryContextSyncError(
+            f"inventory list item field {field} must be a string",
+            code="INVENTORY_LIST_MALFORMED",
+        )
+    stripped = value.strip()
+    if not stripped:
+        raise InventoryContextSyncError(
+            f"inventory list item field {field} must be non-empty",
+            code="INVENTORY_LIST_MALFORMED",
+        )
+    return stripped
+
+
+def _validate_inventory_list_page_footer(
+    data: dict[str, Any],
+) -> tuple[bool | None, str | None]:
+    has_more_raw = data.get("has_more")
+    has_more: bool | None = None
+    if "has_more" in data:
+        if not isinstance(has_more_raw, bool):
+            raise InventoryContextSyncError(
+                "inventory list has_more must be a boolean when present",
+                code="INVENTORY_LIST_PAGINATION_MALFORMED",
+            )
+        has_more = has_more_raw
+
+    next_cursor_raw = data.get("next_cursor")
+    next_cursor: str | None = None
+    if "next_cursor" in data and next_cursor_raw is not None:
+        if not isinstance(next_cursor_raw, str):
+            raise InventoryContextSyncError(
+                "inventory list next_cursor must be a string when present",
+                code="INVENTORY_LIST_PAGINATION_MALFORMED",
+            )
+        stripped = next_cursor_raw.strip()
+        if not stripped:
+            raise InventoryContextSyncError(
+                "inventory list next_cursor must be non-empty when present",
+                code="INVENTORY_LIST_PAGINATION_MALFORMED",
+            )
+        next_cursor = stripped
+
+    if has_more is True and next_cursor is None:
+        raise InventoryContextSyncError(
+            "inventory list has_more=true requires next_cursor",
+            code="INVENTORY_LIST_PAGINATION_CONFLICT",
+        )
+    if has_more is False and next_cursor is not None:
+        raise InventoryContextSyncError(
+            "inventory list has_more=false cannot include next_cursor",
+            code="INVENTORY_LIST_PAGINATION_CONFLICT",
+        )
+    return has_more, next_cursor
+
+
 def _inventory_list_entry(
     row: Any,
     *,
@@ -281,27 +337,28 @@ def _inventory_list_entry(
             "inventory list item must be an object",
             code="INVENTORY_LIST_MALFORMED",
         )
-    inventory_id = str(row.get("id") or "").strip()
-    name = str(row.get("name") or "").strip()
-    if not inventory_id:
-        raise InventoryContextSyncError(
-            "inventory list item missing id",
-            code="INVENTORY_LIST_MALFORMED",
-        )
-    client_raw = row.get("client_id")
-    client_id = str(client_raw).strip() if client_raw is not None else ""
+    for key in ("id", "name", "client_id", "status"):
+        if key not in row:
+            raise InventoryContextSyncError(
+                f"inventory list item missing required field {key}",
+                code="INVENTORY_LIST_MALFORMED",
+            )
+    inventory_id = _require_inventory_list_string("id", row["id"])
+    name = _require_inventory_list_string("name", row["name"])
+    client_id = _require_inventory_list_string("client_id", row["client_id"])
+    status = _require_inventory_list_string("status", row["status"])
     if expected_client_id:
         wanted = expected_client_id.strip()
-        if client_id and client_id != wanted:
+        if client_id != wanted:
             raise InventoryContextSyncError(
                 f"inventory list item client_id mismatch for {inventory_id}",
                 code="INVENTORY_LIST_CLIENT_MISMATCH",
             )
     return InventoryListEntry(
         inventory_id=inventory_id,
-        name=name or inventory_id,
-        client_id=client_id or None,
-        status=str(row.get("status") or "").strip(),
+        name=name,
+        client_id=client_id,
+        status=status,
     )
 
 

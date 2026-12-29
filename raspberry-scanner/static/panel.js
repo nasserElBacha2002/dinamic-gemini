@@ -253,6 +253,19 @@
         tone: "amber",
       };
     }
+    if (
+      cfg.catalog_last_outcome === "deferred" ||
+      cfg.catalog_last_error_code === "INVENTORY_CATALOG_RECOGNITION_SNAPSHOT_PENDING"
+    ) {
+      return {
+        status: "Sincronización de catálogo pendiente",
+        detail: String(
+          cfg.catalog_last_error_message ||
+            "Esperando snapshot de reconocimiento inicial"
+        ),
+        tone: "blue",
+      };
+    }
     if (cfg.catalog_last_outcome === "partial") {
       const when = cfg.catalog_last_attempt_at
         ? new Date(cfg.catalog_last_attempt_at).toLocaleString("es-AR", { hour12: false })

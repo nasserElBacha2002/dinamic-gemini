@@ -1570,15 +1570,27 @@ def run_catalog_sync_scheduler(
     if stop_event.wait(initial_delay_seconds):
         return
     catalog_interval = max(1, interval_seconds)
+    deferred_retry = max(
+        5,
+        int(
+            os.environ.get(
+                "DINAMIC_INVENTORY_CATALOG_SYNC_DEFERRED_RETRY_SECONDS",
+                "15",
+            )
+        ),
+    )
     first_sync = True
     while not stop_event.is_set():
         trigger = "startup" if first_sync else "interval"
         first_sync = False
+        wait_seconds = catalog_interval
         try:
-            catalog_sync_service.sync(trigger=trigger)
+            result = catalog_sync_service.sync(trigger=trigger)
+            if result.get("catalog_sync_deferred"):
+                wait_seconds = min(catalog_interval, deferred_retry)
         except Exception as exc:
             print(f"Inventory catalog auto-sync failed: {exc}")
-        if stop_event.wait(catalog_interval):
+        if stop_event.wait(wait_seconds):
             return
 
 
@@ -1771,6 +1783,9 @@ def main() -> None:
         photos_root=photos_root,
     )
 
+    def _recognition_snapshot_ready() -> bool:
+        return config_service.snapshot() is not None
+
     def _catalog_client_ids() -> tuple[str, ...]:
         snapshot = config_service.snapshot()
         if snapshot is None:
@@ -1790,6 +1805,7 @@ def main() -> None:
         client_ids_provider=_catalog_client_ids,
         protected_inventory_ids_provider=_protected_inventory_ids,
         credentials_provider=_inventory_backend_credentials,
+        recognition_snapshot_ready_provider=_recognition_snapshot_ready,
     )
 
     restored = capture_service.snapshot()
