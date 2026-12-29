@@ -34,6 +34,56 @@
   let authBlockedUntil = 0;
   let catalogSyncReqSeq = 0;
   let homePollSeq = 0;
+  let startInFlight = false;
+  let finishDialogOpen = false;
+
+  function initTouchAndViewport() {
+    const touch =
+      window.matchMedia("(hover: none) and (pointer: coarse)").matches ||
+      navigator.maxTouchPoints > 0;
+    document.documentElement.classList.toggle("touch", touch);
+    const applyOrientation = () => {
+      const landscape = window.matchMedia("(orientation: landscape)").matches;
+      document.documentElement.classList.toggle("orientation-landscape", landscape);
+      document.documentElement.classList.toggle("orientation-portrait", !landscape);
+    };
+    applyOrientation();
+    window.addEventListener("orientationchange", () => {
+      window.setTimeout(applyOrientation, 120);
+    });
+    window.addEventListener(
+      "resize",
+      () => {
+        window.requestAnimationFrame(applyOrientation);
+      },
+      { passive: true }
+    );
+  }
+
+  function bindCriticalClick(el, handler, options) {
+    if (!el) return;
+    options = options || {};
+    const cooldownMs = options.cooldownMs == null ? 700 : options.cooldownMs;
+    let busy = false;
+    el.addEventListener("click", (ev) => {
+      if (busy) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        return;
+      }
+      busy = true;
+      el.setAttribute("aria-busy", "true");
+      Promise.resolve()
+        .then(() => handler(ev))
+        .catch(() => {})
+        .finally(() => {
+          window.setTimeout(() => {
+            busy = false;
+            el.removeAttribute("aria-busy");
+          }, cooldownMs);
+        });
+    });
+  }
 
   function panelAuthHeaders() {
     const token = sessionStorage.getItem(PANEL_TOKEN_KEY) || "";
@@ -892,30 +942,44 @@
     };
   ensurePanelTokenField();
 
-  $("capture-start").onclick = async () => {
+  bindCriticalClick($("capture-start"), async () => {
+    if (startInFlight || $("capture-start").disabled) return;
     const aisle = $("aisle").value.trim();
     if (!aisle) return toast("Ingresá el pasillo");
-    await json("/api/capture/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        aisle_code: aisle,
-        inventory_id: $("inventory").value || null,
-      }),
-    });
-    historySessionId = null;
-    toast("Captura iniciada");
-    pollCore();
-  };
+    startInFlight = true;
+    $("capture-start").disabled = true;
+    try {
+      await json("/api/capture/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          aisle_code: aisle,
+          inventory_id: $("inventory").value || null,
+        }),
+      });
+      historySessionId = null;
+      toast("Captura iniciada");
+      pollCore();
+    } catch (e) {
+      toast(String(e.message || e));
+    } finally {
+      startInFlight = false;
+    }
+  });
 
-  $("capture-finish").onclick = () => {
+  bindCriticalClick($("capture-finish"), () => {
+    if (finishDialogOpen || $("capture-finish").disabled) return;
+    finishDialogOpen = true;
     $("dialog-title").textContent = "Finalizar captura";
     $("dialog-content").innerHTML =
       "<p>Se cerrará la sesión actual. Las lecturas RAW ya persistidas no se pierden.</p>" +
       '<div class="actions"><button type="button" id="cancel-finish">Cancelar</button>' +
       '<button type="button" id="confirm-finish" class="danger">Finalizar y exportar</button></div>';
     $("dialog").showModal();
-    $("cancel-finish").onclick = () => $("dialog").close();
+    $("cancel-finish").onclick = () => {
+      $("dialog").close();
+      finishDialogOpen = false;
+    };
     $("confirm-finish").onclick = async () => {
       if (finishInFlight) return;
       $("dialog").close();
@@ -931,27 +995,37 @@
         toast(String(e.message || e));
       } finally {
         finishInFlight = false;
+        finishDialogOpen = false;
       }
     };
-  };
+    $("dialog").addEventListener(
+      "close",
+      () => {
+        finishDialogOpen = false;
+      },
+      { once: true }
+    );
+  });
 
-  $("capture-download").onclick = async () => {
+  bindCriticalClick($("capture-download"), async () => {
     try {
       await downloadAuthenticated("/api/capture/download", "capture-package.zip");
     } catch (e) {
       toast(String(e.message || e));
     }
-  };
-  $("capture-export-retry").onclick = async () => {
+  });
+  bindCriticalClick($("capture-export-retry"), async () => {
     await json("/api/capture/export", { method: "POST" });
     toast("Exportación reintentada");
     pollCore();
-  };
-  $("capture-upload-retry").onclick = async () => {
+  });
+  bindCriticalClick($("capture-upload-retry"), async () => {
     await json("/api/capture/upload", { method: "POST" });
     toast("Envío reintentado");
     pollCore();
-  };
+  });
+
+  initTouchAndViewport();
 
   loadClients()
     .then(() => pollCore())
