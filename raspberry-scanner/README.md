@@ -29,6 +29,17 @@ ESP32 dentro de `backend/`, pero contiene procesamiento de inventario y no se
 usa aquí. Por eso **no hay puerto ni protocolo predefinidos**: hay que descubrir
 el dispositivo físico antes de configurar `SCANNER_DEVICE` y `SCANNER_BAUD_RATE`.
 
+## Sincronización de catálogo de inventarios (DIN-756)
+
+Con `DINAMIC_BACKEND_URL` y `DINAMIC_DEVICE_TOKEN`, el servicio reconcilia
+`inventory-catalog.json` contra `/api/v3/raspberry/inventories` al arrancar, en
+intervalo (`DINAMIC_INVENTORY_CATALOG_SYNC_INTERVAL_SECONDS`, por defecto 900 s,
+independiente de `DINAMIC_CONFIG_SYNC_INTERVAL_SECONDS`) y al recuperar el API
+(`DINAMIC_INVENTORY_CATALOG_PROBE_INTERVAL_SECONDS`, por defecto 60 s). El probe
+usa `HEAD` autenticado sobre `/api/v3/raspberry/recognition-config` (no confunde
+Wi‑Fi con backend disponible). Estado persistido en
+`inventory-catalog-sync-state.json`. Ver comentarios en `.env.example`.
+
 ## Ejecutar localmente
 
 Se requiere Python 3.10+ y no hay instalación de paquetes.

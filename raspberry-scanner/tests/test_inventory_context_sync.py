@@ -55,7 +55,6 @@ class RecognitionConfigContractTests(unittest.TestCase):
                 "items": [
                     {"id": "inv-a", "name": "A", "client_id": "client-a", "status": "draft"},
                     {"id": "inv-b", "name": "B", "client_id": "client-a", "status": "draft"},
-                    {"name": "missing-id", "client_id": "client-a"},
                 ],
             }
         ]
@@ -73,6 +72,159 @@ class RecognitionConfigContractTests(unittest.TestCase):
         )
         self.assertIn("/api/v3/raspberry/inventories", client.url)
         self.assertIn("client_id=client-a", client.url)
+
+    def test_list_inventories_rejects_numeric_id(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": 123,
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_MALFORMED")
+
+    def test_list_inventories_rejects_object_id(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": {"bad": True},
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_MALFORMED")
+
+    def test_list_inventories_rejects_pagination_conflict(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [],
+                    "has_more": False,
+                    "next_cursor": "cursor-1",
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_PAGINATION_CONFLICT")
+
+    def test_list_inventories_accepts_non_paginated_backend_contract(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": "inv-a",
+                            "name": "Warehouse",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        entries = client.list_inventories(client_id="client-a")
+        self.assertEqual(entries[0].inventory_id, "inv-a")
+        self.assertEqual(entries[0].status, "draft")
+
+    def test_list_inventories_rejects_missing_id(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "name": "missing-id",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        }
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_MALFORMED")
+
+    def test_list_inventories_rejects_contradicting_duplicate(self) -> None:
+        class FakeClient(InventoryContextBackendClient):
+            def _get_json(self, url: str):
+                return {
+                    "items": [
+                        {
+                            "id": "inv-a",
+                            "name": "A",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        },
+                        {
+                            "id": "inv-a",
+                            "name": "B",
+                            "client_id": "client-a",
+                            "status": "draft",
+                        },
+                    ]
+                }
+
+        client = FakeClient("https://inventory.example.com", "device-secret")
+        with self.assertRaises(InventoryContextSyncError) as ctx:
+            client.list_inventories(client_id="client-a")
+        self.assertEqual(ctx.exception.code, "INVENTORY_LIST_DUPLICATE_CONFLICT")
+
+    def test_probe_backend_api_uses_head_without_body(self) -> None:
+        seen: dict[str, object] = {}
+
+        class HeadResponse:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+        def fake_urlopen(request, timeout=None):
+            seen["method"] = request.method
+            seen["url"] = request.full_url
+            return HeadResponse()
+
+        client = InventoryContextBackendClient("https://inventory.example.com", "device-secret")
+        with patch("urllib.request.urlopen", fake_urlopen):
+            client.probe_backend_api()
+        self.assertEqual(seen["method"], "HEAD")
+        self.assertIn("/api/v3/raspberry/recognition-config", str(seen["url"]))
+
+    def test_probe_backend_api_rejects_unauthorized(self) -> None:
+        def fake_urlopen(request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url,
+                401,
+                "Unauthorized",
+                email.message.Message(),
+                io.BytesIO(b""),
+            )
+
+        client = InventoryContextBackendClient("https://inventory.example.com", "bad")
+        with patch("urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(InventoryContextSyncError) as ctx:
+                client.probe_backend_api()
+        self.assertEqual(ctx.exception.code, "INVENTORY_CONTEXT_AUTH_FAILED")
 
     def test_list_inventories_requires_client_id(self) -> None:
         client = InventoryContextBackendClient("https://inventory.example.com", "device-secret")
