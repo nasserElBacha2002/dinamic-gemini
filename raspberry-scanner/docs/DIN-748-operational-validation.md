@@ -52,6 +52,13 @@ Ejecutar primero con el dron **inmovilizado** y personal fuera de la trayectoria
 - Repeticiones visibles en UI y presentes en ZIP.
 - Última fotografía exitosa permanece en Inicio aunque la lectura más reciente no tenga foto.
 
+## Herramientas y documentación (sin hardware)
+
+- Plan completo y fases: [`../VALIDATION.md`](../VALIDATION.md)
+- Runbook hotspot/systemd/backup: [`RUNBOOK.md`](RUNBOOK.md)
+- Checklist imprimible: [`FIELD-CHECKLIST.md`](FIELD-CHECKLIST.md)
+- Scripts: `scripts/din748_generate_synthetic_data.py`, `din748_verify_equivalence.py`, `din748_report_metrics.py`
+
 ## Estado de verificación
 
 | Prueba | Automatizada | Física en Pi |
