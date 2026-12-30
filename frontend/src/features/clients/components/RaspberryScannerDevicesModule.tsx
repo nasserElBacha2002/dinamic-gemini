@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Alert,
@@ -30,6 +30,7 @@ import { queryKeys } from '../../../api/queryKeys';
 import { ErrorAlert, LoadingBlock, SectionCard, StatusBadge } from '../../../components/ui';
 import { formatDate } from '../../../utils/formatDate';
 import { resolveApiErrorMessage } from '../../../utils/apiErrors';
+import { useClientSuppliers } from '../../../hooks/useClients';
 
 export interface RaspberryScannerDevicesModuleProps {
   clientId: string;
@@ -69,6 +70,7 @@ export default function RaspberryScannerDevicesModule({
   const [registerDisplayName, setRegisterDisplayName] = useState('');
   const [issuedToken, setIssuedToken] = useState<string | null>(null);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('SKIP');
+  const [selectedSupplierId, setSelectedSupplierId] = useState('');
 
   const devicesQuery = useQuery({
     queryKey: [...queryKeys.clients.detail(clientId), 'raspberry-devices'],
@@ -193,16 +195,50 @@ export default function RaspberryScannerDevicesModule({
     onError: (err) => setError(resolveApiErrorMessage(err, 'errors.request_failed')),
   });
 
+  const suppliersQuery = useClientSuppliers(
+    clientId,
+    { page: 1, page_size: 200 },
+    { enabled: Boolean(clientId) && transfer?.status === 'preview_ready' }
+  );
+  const suppliers = useMemo(
+    () => suppliersQuery.data?.items ?? [],
+    [suppliersQuery.data?.items]
+  );
+  const zipFreeAisleCapture =
+    Boolean(previewQuery.data?.aisle_will_be_created) &&
+    !previewQuery.data?.manifest_client_supplier_id?.trim();
+
+  useEffect(() => {
+    if (!zipFreeAisleCapture && suppliers.length === 1) {
+      setSelectedSupplierId(suppliers[0].id);
+    }
+    const fromManifest = previewQuery.data?.manifest_client_supplier_id?.trim();
+    if (fromManifest && suppliers.some((s) => s.id === fromManifest)) {
+      setSelectedSupplierId(fromManifest);
+    }
+  }, [previewQuery.data, suppliers, zipFreeAisleCapture]);
+
   const confirmMutation = useMutation({
-    mutationFn: () =>
-      confirmRemotePackageTransfer(clientId, activeTransferId!, {
+    mutationFn: () => {
+      const aislePending = Boolean(previewQuery.data?.aisle_will_be_created);
+      const supplierId = aislePending
+        ? selectedSupplierId.trim() ||
+          previewQuery.data?.manifest_client_supplier_id?.trim() ||
+          ''
+        : '';
+      return confirmRemotePackageTransfer(clientId, activeTransferId!, {
         conflict_policy: conflictPolicy,
-      }),
+        ...(aislePending ? { client_supplier_id: supplierId || null } : {}),
+      });
+    },
     onSuccess: async () => {
       setError(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.clients.detail(clientId) });
     },
-    onError: (err) => setError(resolveApiErrorMessage(err, 'raspberryScanner.remoteImport.confirmError')),
+    onError: (err) =>
+      setError(
+        resolveApiErrorMessage(err, 'inventory.import_package.confirm_error')
+      ),
   });
 
   const provisionalSourceInventoryId = selectedPackage?.inventory_id?.trim() ?? '';
@@ -339,7 +375,9 @@ export default function RaspberryScannerDevicesModule({
             >
               {isProvisionalPackage ? (
                 <MenuItem value={provisionalSourceInventoryId}>
-                  {formatSourceInventoryLabel(provisionalSourceInventoryId)}
+                  {t('raspberryScanner.createInventoryFromPackage', {
+                    label: formatSourceInventoryLabel(provisionalSourceInventoryId),
+                  })}
                 </MenuItem>
               ) : null}
               {inventories
@@ -377,6 +415,31 @@ export default function RaspberryScannerDevicesModule({
             </FormControl>
           ) : null}
 
+          {transfer?.status === 'preview_ready' && previewQuery.data?.aisle_will_be_created ? (
+            <FormControl fullWidth size="small" disabled={zipFreeAisleCapture}>
+              <InputLabel id="remote-supplier-label">
+                {t('inventory.import_package.supplier_label')}
+              </InputLabel>
+              <Select
+                labelId="remote-supplier-label"
+                label={t('inventory.import_package.supplier_label')}
+                value={zipFreeAisleCapture ? '' : selectedSupplierId}
+                onChange={(e) => setSelectedSupplierId(e.target.value)}
+              >
+                {zipFreeAisleCapture ? (
+                  <MenuItem value="">
+                    {t('inventory.import_package.supplier_none_free_capture')}
+                  </MenuItem>
+                ) : (
+                  suppliers.map((supplier) => (
+                    <MenuItem key={supplier.id} value={supplier.id}>
+                      {supplier.name}
+                    </MenuItem>
+                  ))
+                )}
+              </Select>
+            </FormControl>
+          ) : null}
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
             <Button
               variant="contained"

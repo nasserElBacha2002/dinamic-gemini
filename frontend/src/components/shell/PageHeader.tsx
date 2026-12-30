@@ -15,6 +15,7 @@ import MoreVertIcon from '@mui/icons-material/MoreVert';
 import { Link as RouterLink } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { TOUCH_TARGET_MIN_PX } from './layoutConstants';
+import { useAppBreakpoint } from '../../hooks/useAppBreakpoint';
 
 export interface PageHeaderBreadcrumb {
   label: string;
@@ -93,6 +94,7 @@ export default function PageHeader({
   status,
 }: PageHeaderProps) {
   const { t } = useTranslation();
+  const { isOperationalDesktop } = useAppBreakpoint();
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
   const menuId = useId();
   const menuOpen = Boolean(menuAnchor);
@@ -109,15 +111,15 @@ export default function PageHeader({
       sx={{
         mb: 3,
         display: 'flex',
-        flexDirection: { xs: 'column', sm: 'row' },
-        alignItems: { xs: 'stretch', sm: 'flex-start' },
+        flexDirection: isOperationalDesktop ? { xs: 'column', sm: 'row' } : 'column',
+        alignItems: isOperationalDesktop ? { xs: 'stretch', sm: 'flex-start' } : 'stretch',
         justifyContent: 'space-between',
         gap: 2,
         minWidth: 0,
         maxWidth: '100%',
       }}
     >
-      <Box sx={{ minWidth: 0, flex: 1 }}>
+      <Box sx={{ minWidth: 0, flex: 1, width: '100%' }}>
         {breadcrumbs && breadcrumbs.length > 0 ? (
           <Breadcrumbs
             sx={{
@@ -139,7 +141,7 @@ export default function PageHeader({
                   sx={{
                     color: 'text.secondary',
                     fontWeight: 400,
-                    overflowWrap: 'anywhere',
+                    wordBreak: 'break-word',
                     '&:hover': {
                       color: 'primary.main',
                     },
@@ -152,7 +154,7 @@ export default function PageHeader({
                   key={`${crumb.label}-${i}`}
                   color="text.primary"
                   variant="body2"
-                  sx={{ overflowWrap: 'anywhere' }}
+                  sx={{ wordBreak: 'break-word' }}
                 >
                   {crumb.label}
                 </Typography>
@@ -166,7 +168,7 @@ export default function PageHeader({
               variant="h5"
               component="h1"
               gutterBottom={Boolean(subtitle) && !status}
-              sx={{ overflowWrap: 'anywhere', wordBreak: 'break-word', m: 0 }}
+              sx={{ wordBreak: 'break-word', m: 0 }}
             >
               {title}
             </Typography>
@@ -179,7 +181,7 @@ export default function PageHeader({
         )}
         {subtitle ? (
           typeof subtitle === 'string' ? (
-            <Typography variant="body2" color="text.secondary" sx={{ mt: title ? 0.5 : 0, overflowWrap: 'anywhere' }}>
+            <Typography variant="body2" color="text.secondary" sx={{ mt: title ? 0.5 : 0, wordBreak: 'break-word' }}>
               {subtitle}
             </Typography>
           ) : (

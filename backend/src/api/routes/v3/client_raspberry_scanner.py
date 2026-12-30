@@ -275,7 +275,7 @@ def get_remote_package_transfer_package_preview(
         )
     except ValueError as exc:
         detail = str(exc)
-        if detail == "transfer not found" or detail == "preview package missing":
+        if detail in {"transfer not found", "preview package missing"}:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     except Exception as exc:

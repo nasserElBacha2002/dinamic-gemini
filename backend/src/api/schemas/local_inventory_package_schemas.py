@@ -53,6 +53,9 @@ class LocalInventoryPackageResponse(BaseModel):
     package_id: str
     export_id: str
     inventory_id: str
+    aisle_code: str | None = None
+    aisle_will_be_created: bool = False
+    manifest_client_supplier_id: str | None = None
     csv_import_id: str
     package_kind: str
     package_version: int

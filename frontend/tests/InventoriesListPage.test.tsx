@@ -30,6 +30,7 @@ function desktopBreakpoint(): breakpointHook.AppBreakpoint {
     isMobileNav: false,
     isCompact: false,
     isDesktopShell: true,
+    isOperationalDesktop: true,
     useTemporaryNavigation: false,
     useMobileTableCards: false,
     useFullscreenDialog: false,
@@ -54,6 +55,10 @@ const { downloadRaspberryOfflinePackageMock } = vi.hoisted(() => ({
 
 vi.mock('../src/api/clientsApi', () => ({
   downloadRaspberryOfflinePackage: downloadRaspberryOfflinePackageMock,
+}));
+
+vi.mock('../src/features/inventories/components/ImportLocalInventoryPackageDialog', () => ({
+  default: () => null,
 }));
 
 vi.mock('../src/hooks', async (importOriginal) => {
@@ -141,6 +146,18 @@ describe('InventoriesList page', () => {
       mutateAsync: vi.fn(),
       isPending: false,
     });
+  });
+
+  it('shows import ZIP or TXT action on list header', () => {
+    useInventoriesListMock.mockReturnValue({
+      data: twoItems,
+      isLoading: false,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+    renderPage();
+    expect(screen.getByTestId('inventories-import-package')).toBeInTheDocument();
   });
 
   it('exports raspberry offline package when action is clicked', async () => {

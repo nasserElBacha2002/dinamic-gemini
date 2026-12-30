@@ -30,6 +30,7 @@ function breakpoint(compact: boolean): breakpointHook.AppBreakpoint {
     isMobileNav: compact,
     isCompact: compact,
     isDesktopShell: !compact,
+    isOperationalDesktop: !compact,
     useTemporaryNavigation: compact,
     useMobileTableCards: compact,
     useFullscreenDialog: compact,

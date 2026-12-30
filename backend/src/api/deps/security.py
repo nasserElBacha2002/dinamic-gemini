@@ -51,6 +51,47 @@ def require_inventory_client_scope(
     return principal
 
 
+def require_inventory_client_scope_for_local_package(
+    inventory_id: str,
+    provisional_client_id: str | None = Query(
+        default=None,
+        min_length=1,
+        description=(
+            "Manifest client_id when importing a provisional inventory that is not in Gemini yet."
+        ),
+    ),
+    inventory_repo: InventoryRepository = Depends(get_inventory_repo),
+    client_repo: ClientRepository = Depends(get_client_repo),
+    user: AuthUser = Depends(get_current_admin),
+) -> AccessPrincipal:
+    """Allow package staging when the path inventory_id is provisional (not persisted yet)."""
+    from src.api.errors import reraise_if_mapped
+    from src.application.services.client_access_policy import ClientAccessPolicy
+
+    principal = access_principal_from_auth_user(user)
+    if inventory_repo.get_by_id(inventory_id) is not None:
+        try:
+            InventoryAccessPolicy(inventory_repo).require_inventory(inventory_id, principal)
+        except Exception as e:
+            reraise_if_mapped(e)
+            raise
+        return principal
+    scoped_client = (provisional_client_id or "").strip()
+    if not scoped_client:
+        try:
+            InventoryAccessPolicy(inventory_repo).require_inventory(inventory_id, principal)
+        except Exception as e:
+            reraise_if_mapped(e)
+            raise
+        return principal
+    try:
+        ClientAccessPolicy(client_repo).require_client(scoped_client, principal)
+    except Exception as e:
+        reraise_if_mapped(e)
+        raise
+    return principal
+
+
 def require_client_scope(
     client_id: str,
     client_repo: ClientRepository = Depends(get_client_repo),
@@ -124,6 +165,14 @@ def _invalid_device_token() -> HTTPException:
     )
 
 
+def _optional_header_value(value: str | None) -> str | None:
+    """Normalize FastAPI Header defaults when a dependency is invoked directly in tests."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def resolve_raspberry_device_auth(
     *,
     x_device_token: str | None,
@@ -135,14 +184,10 @@ def resolve_raspberry_device_auth(
     from src.config import load_settings
     from src.runtime.app_container import get_app_container
 
-    token = (x_device_token or "").strip()
+    token = _optional_header_value(x_device_token)
     if not token:
         raise _unauthorized_device()
-    device_id_hdr: str | None
-    if isinstance(x_device_id, str):
-        device_id_hdr = x_device_id.strip() or None
-    else:
-        device_id_hdr = None
+    device_id_hdr = _optional_header_value(x_device_id)
     repo = get_app_container().get_raspberry_scanner_repo()
     hashed = hash_raspberry_device_token(token)
     by_hash = repo.get_device_by_token_hash(hashed)

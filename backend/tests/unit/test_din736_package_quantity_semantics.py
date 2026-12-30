@@ -62,7 +62,7 @@ def _din736_csv_bytes(
 
 def _build_late_association_zip() -> bytes:
     csv_bytes = _din736_csv_bytes(
-        detection_status="REJECTED",
+        detection_status="RESOLVED",
         requires_review="true",
         error_code="PHOTO_ASSOCIATION_LATE",
     )
@@ -132,7 +132,7 @@ def test_package_parser_accepts_late_photo_with_review_csv_row() -> None:
     assert package.photos[0].capture_photo_id == LATE_PHOTO_ID
     csv_doc = parse_local_csv(package.csv_bytes)
     csv_row = csv_doc.rows[0]
-    assert csv_row.values["detection_status"] == "REJECTED"
+    assert csv_row.values["detection_status"] == "RESOLVED"
     assert csv_row.values["error_code"] == "PHOTO_ASSOCIATION_LATE"
     assert csv_row.requires_review is True
     assert csv_row.quantity == 2

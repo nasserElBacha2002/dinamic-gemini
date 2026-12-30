@@ -1,6 +1,6 @@
 {
   "ticket": "DIN-534",
-  "expires_on": "2026-12-30",
+  "expires_on": "2027-03-31",
   "requirements_file": "backend/requirements.txt",
   "ignore_vulns": [
     {

@@ -5,6 +5,9 @@ export interface LocalCsvImportRowSummary {
   aisle_id: string;
   capture_photo_id: string;
   status: string;
+  requires_review?: boolean;
+  error_code?: string | null;
+  notes?: string | null;
   validation_errors: string[];
   validation_warnings: string[];
   productive_result_id: string | null;
@@ -57,6 +60,9 @@ export interface LocalInventoryPackageResponse {
   package_id: string;
   export_id: string;
   inventory_id: string;
+  aisle_code?: string | null;
+  aisle_will_be_created?: boolean;
+  manifest_client_supplier_id?: string | null;
   csv_import_id: string;
   package_kind: string;
   package_version: number;

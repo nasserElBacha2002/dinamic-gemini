@@ -15,9 +15,6 @@ from capture_session_store import (
     PhotoCaptureRecord,
 )
 
-_CSV_PRODUCTIVE_REJECTED_ASSOCIATION = frozenset(
-    {PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT}
-)
 from local_package_contract import LOCAL_CSV_HEADERS, LOCAL_CSV_SCHEMA_VERSION
 from scan_semantics import (
     ScanSemantics,
@@ -155,13 +152,14 @@ def _photo_requires_review(photo: PhotoCaptureRecord) -> bool:
 def _csv_detection_fields_for_photo(photo: PhotoCaptureRecord) -> dict[str, str]:
     """Map photo association to productive CSV detection contract (backend parser).
 
-    Only late/unconfirmed *correlation* is audit-only (``REJECTED``). Photo pipeline
-   failures and legacy rows without association stay importable with ``requires_review``.
+    Late scan–photo correlation stays **importable** (``RESOLVED``) with
+    ``requires_review`` so Gemini can load the row and flag it in the UI. Photo pipeline
+    failures and legacy rows without association use the same review path when needed.
     """
     association = (photo.association_state or "").strip()
-    if association in _CSV_PRODUCTIVE_REJECTED_ASSOCIATION:
+    if association == PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT:
         return {
-            "detection_status": "REJECTED",
+            "detection_status": "RESOLVED",
             "requires_review": "true",
             "error_code": "PHOTO_ASSOCIATION_LATE",
         }

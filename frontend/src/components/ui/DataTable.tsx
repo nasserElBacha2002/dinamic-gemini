@@ -317,7 +317,13 @@ export default function DataTable<T>({
           overflowX: 'auto',
         }}
       >
-        <Table size={size} stickyHeader={stickyHeader} aria-busy={loading} data-testid={testId}>
+        <Table
+          size={size}
+          stickyHeader={stickyHeader}
+          aria-busy={loading}
+          data-testid={testId}
+          sx={{ minWidth: Math.max(640, colCount * 88) }}
+        >
           <TableHead>
             <TableRow>
               {columns.map((col) => (

@@ -241,6 +241,7 @@ from src.api.constants.error_wire import (
     HTTP_DETAIL_UPLOAD_FILE_TOO_LARGE,
     HTTP_DETAIL_UPLOAD_REQUEST_TOO_LARGE,
 )
+from src.api.errors.package_import_http import package_import_http_exception
 from src.api.errors.structured_api_http import (
     ACTIVE_JOB_EXISTS,
     AISLE_HAS_NO_SOURCE_ASSETS_FOR_CODE_SCAN,
@@ -479,6 +480,7 @@ from src.application.services.upload_request_limits import (
     UploadRequestTooLargeError,
 )
 from src.domain.label_profiles.errors import SupplierLabelProfileNotConfiguredError
+from src.domain.local_inventory_package.errors import LocalInventoryPackageImportError
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +616,9 @@ _HTTP_EXCEPTION_DISPATCH: dict[type[BaseException], Callable[[BaseException], HT
     StoredArtifactAccessError: _map_stored_artifact_access,
     InventoryNotFoundError: _structured_fixed(
         404, error_code=INVENTORY_NOT_FOUND, detail=HTTP_DETAIL_INVENTORY_NOT_FOUND
+    ),
+    LocalInventoryPackageImportError: lambda exc: package_import_http_exception(
+        cast(LocalInventoryPackageImportError, exc)
     ),
     InvalidPersistedIdentificationModeError: _plain_http(500),
     IdempotentJobInconsistencyError: _plain_http(500),

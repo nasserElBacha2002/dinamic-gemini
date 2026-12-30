@@ -10,9 +10,9 @@
 import useMediaQuery from '@mui/material/useMediaQuery';
 import { useTheme } from '@mui/material/styles';
 import {
-  DATA_TABLE_DEFAULT_DESKTOP_BREAKPOINT,
   DIALOG_FULLSCREEN_BREAKPOINT,
   FILTER_DRAWER_BREAKPOINT,
+  OPERATIONAL_DESKTOP_MIN_WIDTH_PX,
   SHELL_PERMANENT_NAV_BREAKPOINT,
   WIZARD_VERTICAL_BREAKPOINT,
 } from '../components/shell/layoutConstants';
@@ -32,8 +32,10 @@ export interface AppBreakpoint {
   isMobileNav: boolean;
   /** Alias retained for older shared components; prefer semantic flags below. */
   isCompact: boolean;
-  /** Permanent sidebar + desktop tables. */
+  /** Permanent sidebar + desktop tables (≥ operational desktop width). */
   isDesktopShell: boolean;
+  /** Viewport wide enough for dense operational tables (not 10″ tablet class). */
+  isOperationalDesktop: boolean;
   useTemporaryNavigation: boolean;
   useMobileTableCards: boolean;
   useFullscreenDialog: boolean;
@@ -45,11 +47,14 @@ export function useAppBreakpoint(): AppBreakpoint {
   const theme = useTheme();
   const isMdUp = useMediaQuery(theme.breakpoints.up(SHELL_PERMANENT_NAV_BREAKPOINT));
   const isSmUp = useMediaQuery(theme.breakpoints.up('sm'));
-  const isDataTableDesktop = useMediaQuery(theme.breakpoints.up(DATA_TABLE_DEFAULT_DESKTOP_BREAKPOINT));
+  const isOperationalDesktop = useMediaQuery(
+    `(min-width:${OPERATIONAL_DESKTOP_MIN_WIDTH_PX}px)`,
+  );
+  const isDataTableDesktop = isOperationalDesktop;
   const isDialogDesktop = useMediaQuery(theme.breakpoints.up(DIALOG_FULLSCREEN_BREAKPOINT));
   const isFilterDesktop = useMediaQuery(theme.breakpoints.up(FILTER_DRAWER_BREAKPOINT));
   const isWizardDesktop = useMediaQuery(theme.breakpoints.up(WIZARD_VERTICAL_BREAKPOINT));
-  const useTemporaryNavigation = !isMdUp;
+  const useTemporaryNavigation = !isOperationalDesktop;
   const useMobileTableCards = !isDataTableDesktop;
   const useFullscreenDialog = !isDialogDesktop;
   const useMobileFilterDrawer = !isFilterDesktop;
@@ -57,13 +62,14 @@ export function useAppBreakpoint(): AppBreakpoint {
 
   return {
     isPhone: !isSmUp,
-    isTablet: isSmUp && !isMdUp,
+    isTablet: isSmUp && !isOperationalDesktop,
     isDesktop: isMdUp,
     isMdUp,
     isSmUp,
     isMobileNav: useTemporaryNavigation,
     isCompact: useMobileTableCards,
-    isDesktopShell: isMdUp,
+    isDesktopShell: isOperationalDesktop,
+    isOperationalDesktop,
     useTemporaryNavigation,
     useMobileTableCards,
     useFullscreenDialog,

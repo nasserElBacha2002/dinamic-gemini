@@ -10,20 +10,42 @@ import { ApiError, type LocalInventoryPackageResponse } from './types';
 
 const API_BASE: string = import.meta.env.VITE_API_BASE_URL ?? '';
 
-function packagesBase(inventoryId: string): string {
+export type LocalInventoryPackageRequestScope = {
+  /** Manifest client_id when the target inventory is provisional (not in Gemini yet). */
+  provisionalClientId?: string;
+};
+
+/** Path prefix only (no query). */
+export function localInventoryPackagesPath(inventoryId: string): string {
   return `${API_BASE}${V3_INVENTORIES_BASE}/${encodeURIComponent(inventoryId)}/local-inventory-packages`;
+}
+
+/** Append provisional_client_id after the full route path (never before `/uploads/...`). */
+export function withProvisionalClientQuery(
+  path: string,
+  scope?: LocalInventoryPackageRequestScope
+): string {
+  const clientId = scope?.provisionalClientId?.trim();
+  if (!clientId) return path;
+  const separator = path.includes('?') ? '&' : '?';
+  return `${path}${separator}provisional_client_id=${encodeURIComponent(clientId)}`;
 }
 
 /** POST …/local-inventory-packages/preview — multipart field `file`. */
 export async function previewLocalInventoryPackage(
   inventoryId: string,
   file: File,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
   await assertStoredPackageInventory(file, inventoryId);
   const form = new FormData();
   form.append('file', file, file.name);
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId)}/preview`, {
+  const url = withProvisionalClientQuery(
+    `${localInventoryPackagesPath(inventoryId)}/preview`,
+    scope
+  );
+  return apiRequestJson<LocalInventoryPackageResponse>(url, {
     method: 'POST',
     body: form,
     signal,
@@ -73,9 +95,10 @@ export async function uploadLocalInventoryPackage(
   inventoryId: string,
   file: File,
   onProgress: (progress: PackageUploadProgress) => void,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
   await assertStoredPackageInventory(file, inventoryId);
-  const base = `${packagesBase(inventoryId)}/uploads`;
+  const uploadsRoot = `${localInventoryPackagesPath(inventoryId)}/uploads`;
   const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   const sha256 = Array.from(new Uint8Array(hash), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -83,11 +106,11 @@ export async function uploadLocalInventoryPackage(
   const { upload_id: uploadId, chunk_bytes: chunkBytes } = await apiRequestJson<{
     upload_id: string;
     chunk_bytes: number;
-  }>(`${base}/init`, {
+  }>(withProvisionalClientQuery(`${uploadsRoot}/init`, scope), {
     method: 'POST',
     body: { size_bytes: file.size, sha256, filename: file.name },
   });
-  const uploadUrl = `${base}/${encodeURIComponent(uploadId)}`;
+  const uploadSessionPath = `${uploadsRoot}/${encodeURIComponent(uploadId)}`;
   const totalBlocks = Math.ceil(file.size / chunkBytes);
   for (let index = 0; index < totalBlocks; index++) {
     const start = index * chunkBytes;
@@ -104,7 +127,11 @@ export async function uploadLocalInventoryPackage(
       });
       report(0);
       try {
-        await uploadChunk(`${uploadUrl}/chunk/${index}`, chunk, report);
+        await uploadChunk(
+          withProvisionalClientQuery(`${uploadSessionPath}/chunk/${index}`, scope),
+          chunk,
+          report
+        );
         report(chunk.size);
         break;
       } catch (error) {
@@ -116,21 +143,36 @@ export async function uploadLocalInventoryPackage(
       }
     }
   }
-  return apiRequestJson<LocalInventoryPackageResponse>(`${uploadUrl}/complete`, { method: 'POST' });
+  return apiRequestJson<LocalInventoryPackageResponse>(
+    withProvisionalClientQuery(`${uploadSessionPath}/complete`, scope),
+    { method: 'POST' }
+  );
 }
 
 /** POST …/local-inventory-packages/confirm */
 export async function confirmLocalInventoryPackage(
   inventoryId: string,
-  body: { export_id: string; conflict_policy?: 'SKIP' | 'REJECT' },
-  signal?: AbortSignal
+  body: {
+    export_id: string;
+    conflict_policy?: 'SKIP' | 'REJECT';
+    client_supplier_id?: string | null;
+  },
+  signal?: AbortSignal,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId)}/confirm`, {
+  const url = withProvisionalClientQuery(
+    `${localInventoryPackagesPath(inventoryId)}/confirm`,
+    scope
+  );
+  return apiRequestJson<LocalInventoryPackageResponse>(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: {
       export_id: body.export_id,
       conflict_policy: body.conflict_policy ?? 'SKIP',
+      ...(body.client_supplier_id !== undefined
+        ? { client_supplier_id: body.client_supplier_id }
+        : {}),
     },
     signal,
   });
@@ -143,7 +185,7 @@ export async function getLocalInventoryPackage(
   signal?: AbortSignal
 ): Promise<LocalInventoryPackageResponse> {
   return apiRequestJson<LocalInventoryPackageResponse>(
-    `${packagesBase(inventoryId)}/${encodeURIComponent(packageId)}`,
+    `${localInventoryPackagesPath(inventoryId)}/${encodeURIComponent(packageId)}`,
     { method: 'GET', signal }
   );
 }

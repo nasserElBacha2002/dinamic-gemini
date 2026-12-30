@@ -13,8 +13,9 @@ from src.api.dependencies import (
     get_confirm_local_inventory_package_use_case,
     get_get_local_inventory_package_use_case,
     get_preview_local_inventory_package_use_case,
-    require_inventory_client_scope,
 )
+from src.api.deps.security import require_inventory_client_scope_for_local_package
+from src.api.errors.package_import_http import raise_package_import_error
 from src.api.errors.structured_api_http import StructuredApiHttpError
 from src.api.schemas.local_csv_import_schemas import (
     LocalCsvImportResponse,
@@ -37,12 +38,10 @@ from src.domain.local_csv_import.entities import LocalCsvImport
 from src.domain.local_csv_import.sources import INGESTION_SOURCE_LOCAL_CSV_IMPORT
 from src.domain.local_inventory_package.entities import LocalInventoryPackage
 from src.domain.local_inventory_package.errors import (
-    PACKAGE_EXPORT_CONFLICT,
-    PACKAGE_IMPORT_DISABLED,
-    PACKAGE_NOT_FOUND,
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
 )
+from src.domain.local_inventory_package.scanner_metadata import LocalScannerPackageImportMetadata
 
 from .local_inventory_package_uploads import (
     CHUNK_BYTES,
@@ -101,13 +100,33 @@ def _csv_response(record: LocalCsvImport, *, duplicate: bool = False) -> LocalCs
     )
 
 
+def _scanner_import_hints(
+    record: LocalInventoryPackage,
+) -> tuple[str | None, bool, str | None]:
+    csv_import = record.csv_import
+    if csv_import is None:
+        return None, False, None
+    metadata = LocalScannerPackageImportMetadata.from_json(csv_import.source_metadata_json)
+    if metadata is None:
+        return None, False, None
+    return (
+        metadata.aisle_code or None,
+        bool(metadata.aisle_will_be_created),
+        (metadata.client_supplier_id or "").strip() or None,
+    )
+
+
 def _response(
     record: LocalInventoryPackage, *, duplicate: bool = False
 ) -> LocalInventoryPackageResponse:
+    aisle_code, aisle_will_be_created, manifest_client_supplier_id = _scanner_import_hints(record)
     return LocalInventoryPackageResponse(
         package_id=record.id,
         export_id=record.export_id,
         inventory_id=record.inventory_id,
+        aisle_code=aisle_code,
+        aisle_will_be_created=aisle_will_be_created,
+        manifest_client_supplier_id=manifest_client_supplier_id,
         csv_import_id=record.csv_import_id,
         package_kind=record.package_kind,
         package_version=record.package_version,
@@ -167,19 +186,7 @@ def _response(
 
 
 def _raise_package_error(exc: LocalInventoryPackageImportError) -> None:
-    status = 422
-    if exc.code in {
-        PACKAGE_IMPORT_DISABLED,
-        PACKAGE_NOT_FOUND,
-        "INVENTORY_NOT_FOUND",
-        "PACKAGE_AISLE_NOT_FOUND",
-    }:
-        status = 404
-    elif exc.code in {PACKAGE_EXPORT_CONFLICT, "LOCAL_CSV_SECONDARY_CONFLICT"}:
-        status = 409
-    elif exc.code in {"PACKAGE_UNCOMPRESSED_TOO_LARGE", "PACKAGE_FILE_TOO_LARGE"}:
-        status = 413
-    raise StructuredApiHttpError(status, error_code=exc.code, detail=str(exc)) from exc
+    raise_package_import_error(exc)
 
 
 async def _read_zip_request(request: Request, max_bytes: int) -> bytes:
@@ -231,15 +238,15 @@ async def _read_zip_request(request: Request, max_bytes: int) -> bytes:
 async def preview_local_inventory_package(
     inventory_id: str,
     request: Request,
-    _principal: AccessPrincipal = Depends(require_inventory_client_scope),
-    use_case: PreviewLocalInventoryPackage = Depends(
-        get_preview_local_inventory_package_use_case
-    ),
+    _principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
+    use_case: PreviewLocalInventoryPackage = Depends(get_preview_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     settings = load_settings()
     if not getattr(settings, "server_local_inventory_package_enabled", False):
         _raise_package_error(LocalInventoryPackageDisabledError())
-    max_bytes = int(getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024))
+    max_bytes = int(
+        getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024)
+    )
     content = await _read_zip_request(request, max_bytes)
     try:
         return _response(use_case.execute(inventory_id=inventory_id, content=content))
@@ -278,7 +285,7 @@ def _upload_configuration() -> tuple[Path, int]:
 def init_local_inventory_package_upload(
     inventory_id: str,
     body: InitPackageUploadRequest,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
 ) -> InitPackageUploadResponse:
     root, max_bytes = _upload_configuration()
     if body.size_bytes > max_bytes:
@@ -300,12 +307,14 @@ async def put_local_inventory_package_chunk(
     upload_id: str,
     index: int,
     request: Request,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
 ) -> dict[str, int]:
     root, max_bytes = _upload_configuration()
     with open_upload(root, inventory_id, principal, upload_id) as (directory, size, _):
         if size > max_bytes:
-            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+            raise upload_error(
+                413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit"
+            )
         offset = index * CHUNK_BYTES
         if index < 0 or offset >= size:
             raise upload_error(422, "INVALID_INDEX", "Chunk index is out of range")
@@ -319,7 +328,9 @@ async def put_local_inventory_package_chunk(
                 async for block in request.stream():
                     received += len(block)
                     if received > expected:
-                        raise upload_error(413, "CHUNK_TOO_LARGE", "Chunk exceeds its expected size")
+                        raise upload_error(
+                            413, "CHUNK_TOO_LARGE", "Chunk exceeds its expected size"
+                        )
                     output.write(block)
                     digest.update(block)
             if received != expected:
@@ -331,7 +342,9 @@ async def put_local_inventory_package_chunk(
             elif destination.exists():
                 with destination.open("rb") as stored:
                     if hashlib.file_digest(stored, "sha256").digest() != digest.digest():
-                        raise upload_error(409, "CHUNK_CONFLICT", "Chunk already has different bytes")
+                        raise upload_error(
+                            409, "CHUNK_CONFLICT", "Chunk already has different bytes"
+                        )
             else:
                 temporary.replace(destination)
         finally:
@@ -346,14 +359,16 @@ async def put_local_inventory_package_chunk(
 def complete_local_inventory_package_upload(
     inventory_id: str,
     upload_id: str,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: PreviewLocalInventoryPackage = Depends(get_preview_local_inventory_package_use_case),
     get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     root, max_bytes = _upload_configuration()
     with open_upload(root, inventory_id, principal, upload_id) as (directory, size, sha256):
         if size > max_bytes:
-            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+            raise upload_error(
+                413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit"
+            )
         try:
             receipt = read_receipt(directory)
             if receipt is not None:
@@ -376,10 +391,8 @@ def complete_local_inventory_package_upload(
 def confirm_local_inventory_package(
     inventory_id: str,
     body: ConfirmLocalInventoryPackageRequest,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
-    use_case: ConfirmLocalInventoryPackage = Depends(
-        get_confirm_local_inventory_package_use_case
-    ),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
+    use_case: ConfirmLocalInventoryPackage = Depends(get_confirm_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     try:
         record, duplicate = use_case.execute(
@@ -402,7 +415,7 @@ def confirm_local_inventory_package(
 def get_local_inventory_package(
     inventory_id: str,
     package_id: str,
-    _principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    _principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     try:
