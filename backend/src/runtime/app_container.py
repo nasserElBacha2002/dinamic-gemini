@@ -44,6 +44,7 @@ from src.application.ports.position_materialization_unit_of_work import (
 from src.application.ports.preliminary_detection_reconciliation_repository import (
     PreliminaryDetectionReconciliationRepository,
 )
+from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
 from src.application.ports.repositories import (
     AisleRepository,
     ClientRepository,
@@ -231,6 +232,7 @@ from src.runtime.container.repository_builders import (
     build_position_repository,
     build_preliminary_detection_reconciliation_repository,
     build_product_record_repository,
+    build_raspberry_scanner_repository,
     build_result_evidence_repository,
     build_review_action_repository,
     build_server_reprocess_repository,
@@ -295,6 +297,7 @@ class AppContainer:
         self._local_csv_import_repo: LocalCsvImportRepository | None = None
         self._local_csv_result_writer = None
         self._local_inventory_package_repo = None
+        self._raspberry_scanner_repo: RaspberryScannerRepository | None = None
         self._client_repo: ClientRepository | None = None
         self._client_supplier_repo: ClientSupplierRepository | None = None
         self._aisle_repo: AisleRepository | None = None
@@ -446,6 +449,7 @@ class AppContainer:
         self._local_csv_import_repo = None
         self._local_csv_result_writer = None
         self._local_inventory_package_repo = None
+        self._raspberry_scanner_repo = None
         self._client_repo = None
         self._client_supplier_repo = None
         self._aisle_repo = None
@@ -898,6 +902,14 @@ class AppContainer:
             csv_import_repo=self.get_local_csv_import_repo(),
         )
         return self._local_inventory_package_repo
+
+    def get_raspberry_scanner_repo(self) -> RaspberryScannerRepository:
+        if self._raspberry_scanner_repo is not None:
+            return self._raspberry_scanner_repo
+        self._raspberry_scanner_repo = build_raspberry_scanner_repository(
+            self._build_sql_repository_or_memory
+        )
+        return self._raspberry_scanner_repo
 
     def get_client_repo(self) -> ClientRepository:
         if self._client_repo is not None:

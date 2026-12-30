@@ -11,9 +11,18 @@ from src.api.dependencies import (
     get_raspberry_recognition_config_use_case,
     require_raspberry_device_token,
 )
+from src.api.deps.security import RaspberryDeviceAuth
 from src.api.server import app
 
 client = TestClient(app)
+
+
+def _legacy_global_device_auth() -> RaspberryDeviceAuth:
+    return RaspberryDeviceAuth(
+        device_id=None,
+        client_id=None,
+        uses_per_device_token=False,
+    )
 
 
 def test_recognition_config_head_requires_device_token() -> None:
@@ -40,7 +49,7 @@ def test_recognition_config_head_rejects_invalid_token() -> None:
 def test_recognition_config_head_accepts_valid_token_without_bundle() -> None:
     use_case = MagicMock()
     use_case.execute.side_effect = AssertionError("bundle must not load on HEAD")
-    app.dependency_overrides[require_raspberry_device_token] = lambda: None
+    app.dependency_overrides[require_raspberry_device_token] = _legacy_global_device_auth
     app.dependency_overrides[get_raspberry_recognition_config_use_case] = lambda: use_case
     try:
         with patch(
@@ -66,7 +75,7 @@ def test_recognition_config_get_still_returns_bundle() -> None:
     bundle.clients = []
     use_case = MagicMock()
     use_case.execute.return_value = bundle
-    app.dependency_overrides[require_raspberry_device_token] = lambda: None
+    app.dependency_overrides[require_raspberry_device_token] = _legacy_global_device_auth
     app.dependency_overrides[get_raspberry_recognition_config_use_case] = lambda: use_case
     try:
         resp = client.get("/api/v3/raspberry/recognition-config")

@@ -6,6 +6,7 @@ import type { ClientSupplier, InventoryListItem } from '../api/types';
 import CreateClientSupplierDialog from '../components/CreateClientSupplierDialog';
 import CreateInventoryDialog from '../components/CreateInventoryDialog';
 import LabelGeneratorDialog from '../features/clients/components/LabelGeneratorDialog';
+import RaspberryScannerDevicesModule from '../features/clients/components/RaspberryScannerDevicesModule';
 import { useAuth } from '../features/auth';
 import { canIssueProductLabels } from '../features/auth/capabilities';
 import { PageHeader } from '../components/shell';
@@ -301,6 +302,13 @@ export default function ClientDetail() {
             </Typography>
           </Box>
         </SectionCard>
+      ) : null}
+
+      {!invalidClientId && clientQuery.data ? (
+        <RaspberryScannerDevicesModule
+          clientId={safeClientId}
+          inventories={clientInventories}
+        />
       ) : null}
 
       {!invalidClientId && clientQuery.data ? (

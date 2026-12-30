@@ -13,6 +13,7 @@ from src.api.dependencies import (
     require_raspberry_device_token,
 )
 from src.api.deps.inventory import get_list_raspberry_inventories_use_case
+from src.api.deps.security import RaspberryDeviceAuth
 from src.api.server import app
 from src.application.use_cases.inventories.list_raspberry_inventories import (
     ListRaspberryInventoriesUseCase,
@@ -23,6 +24,14 @@ from src.infrastructure.repositories.memory_client_repository import MemoryClien
 from src.infrastructure.repositories.memory_inventory_repository import MemoryInventoryRepository
 
 client = TestClient(app)
+
+
+def _legacy_global_device_auth() -> RaspberryDeviceAuth:
+    return RaspberryDeviceAuth(
+        device_id=None,
+        client_id=None,
+        uses_per_device_token=False,
+    )
 
 
 def _now() -> datetime:
@@ -91,7 +100,7 @@ def test_raspberry_inventories_invalid_device_token() -> None:
 
 
 def test_raspberry_inventories_are_scoped_to_client() -> None:
-    app.dependency_overrides[require_raspberry_device_token] = lambda: None
+    app.dependency_overrides[require_raspberry_device_token] = _legacy_global_device_auth
     app.dependency_overrides[get_list_raspberry_inventories_use_case] = _seeded_list_use_case
     try:
         resp = client.get(
@@ -110,7 +119,7 @@ def test_raspberry_inventories_are_scoped_to_client() -> None:
 
 
 def test_raspberry_inventories_unknown_client_is_404() -> None:
-    app.dependency_overrides[require_raspberry_device_token] = lambda: None
+    app.dependency_overrides[require_raspberry_device_token] = _legacy_global_device_auth
     app.dependency_overrides[get_list_raspberry_inventories_use_case] = _seeded_list_use_case
     try:
         resp = client.get(
@@ -127,7 +136,7 @@ def test_raspberry_inventories_unknown_client_is_404() -> None:
 def test_raspberry_inventory_recognition_config_mismatch_is_404() -> None:
     use_case = MagicMock()
     use_case.execute.return_value = SimpleNamespace(client_id="client-b")
-    app.dependency_overrides[require_raspberry_device_token] = lambda: None
+    app.dependency_overrides[require_raspberry_device_token] = _legacy_global_device_auth
     app.dependency_overrides[get_inventory_recognition_config_use_case] = lambda: use_case
     try:
         resp = client.get(

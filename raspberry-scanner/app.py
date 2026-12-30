@@ -1866,11 +1866,35 @@ def main() -> None:
         ),
     )
 
+    from device_online_service import DeviceOnlineService, run_device_online_worker
+
+    device_online_service = DeviceOnlineService(
+        session_store=session_store,
+        package_upload_store=package_upload_store,
+        export_directory=export_directory,
+        photos_root=photos_root,
+    )
+    device_online_interval = max(
+        60,
+        int(os.environ.get("DINAMIC_RASPBERRY_HEARTBEAT_INTERVAL_SECONDS", "120")),
+    )
+
     connectivity_thread = threading.Thread(
         target=run_backend_connectivity_monitor,
         args=(sync_stop_event, catalog_sync_service),
         kwargs={"interval_seconds": backend_probe_interval_seconds},
         name="backend-connectivity-monitor",
+        daemon=True,
+    )
+
+    device_online_thread = threading.Thread(
+        target=run_device_online_worker,
+        args=(sync_stop_event, device_online_service),
+        kwargs={
+            "interval_seconds": device_online_interval,
+            "initial_delay_seconds": sync_initial_delay_seconds,
+        },
+        name="raspberry-device-online",
         daemon=True,
     )
 
@@ -1922,6 +1946,7 @@ def main() -> None:
     connectivity_thread.start()
     recognition_sync_thread.start()
     catalog_sync_thread.start()
+    device_online_thread.start()
 
     print(
         f"Scanner local available at "

@@ -14,6 +14,10 @@ from src.api.dependencies import (
     require_raspberry_device_token,
 )
 from src.api.deps.inventory import get_list_raspberry_inventories_use_case
+from src.api.deps.security import (
+    RaspberryDeviceAuth,
+    enforce_raspberry_legacy_client_scope,
+)
 from src.api.errors import reraise_if_mapped
 from src.api.schemas.offline_recognition_bundle_schemas import (
     OfflineAisleRecognitionConfigDto,
@@ -34,6 +38,7 @@ from src.application.use_cases.clients.get_client_recognition_config import (
 )
 from src.application.use_cases.clients.get_raspberry_recognition_config import (
     GetRaspberryRecognitionConfigUseCase,
+    OfflineRaspberryClientConfig,
 )
 from src.application.use_cases.inventories.get_inventory_recognition_config import (
     GetInventoryRecognitionConfigCommand,
@@ -63,11 +68,12 @@ raspberry_router = APIRouter(
 )
 def get_client_recognition_config(
     client_id: str,
-    _authenticated: None = Depends(require_raspberry_device_token),
+    auth: RaspberryDeviceAuth = Depends(require_raspberry_device_token),
     use_case: GetClientRecognitionConfigUseCase = Depends(
         get_client_recognition_config_use_case
     ),
 ) -> OfflineClientRecognitionBundleResponse:
+    enforce_raspberry_legacy_client_scope(auth, client_id)
     try:
         bundle = use_case.execute(
             ClientRecognitionConfigCommand(client_id=client_id)
@@ -123,7 +129,7 @@ def head_raspberry_recognition_config(
     summary="Offline recognition config bundle for Raspberry devices",
 )
 def get_raspberry_recognition_config(
-    _authenticated: None = Depends(require_raspberry_device_token),
+    auth: RaspberryDeviceAuth = Depends(require_raspberry_device_token),
     use_case: GetRaspberryRecognitionConfigUseCase = Depends(
         get_raspberry_recognition_config_use_case
     ),
@@ -133,6 +139,11 @@ def get_raspberry_recognition_config(
     except Exception as exc:
         reraise_if_mapped(exc)
         raise
+
+    clients: list[OfflineRaspberryClientConfig] = list(bundle.clients)
+    if auth.uses_per_device_token:
+        device_client = (auth.client_id or "").strip()
+        clients = [c for c in clients if c.client_id == device_client]
 
     return OfflineRaspberryRecognitionBundleResponse(
         bundle_schema_version=bundle.bundle_schema_version,
@@ -168,7 +179,7 @@ def get_raspberry_recognition_config(
                 ],
                 bundle_revision=client.recognition.bundle_revision,
             )
-            for client in bundle.clients
+            for client in clients
         ],
        bundle_revision=bundle.bundle_revision,
     )
@@ -181,11 +192,12 @@ def get_raspberry_recognition_config(
 )
 def list_raspberry_inventories(
     client_id: str = Query(..., min_length=1),
-    _authenticated: None = Depends(require_raspberry_device_token),
+    auth: RaspberryDeviceAuth = Depends(require_raspberry_device_token),
     use_case: ListRaspberryInventoriesUseCase = Depends(
         get_list_raspberry_inventories_use_case
     ),
 ) -> RaspberryInventoryListResponse:
+    enforce_raspberry_legacy_client_scope(auth, client_id)
     try:
         inventories = use_case.execute(
             ListRaspberryInventoriesCommand(client_id=client_id.strip())
@@ -214,12 +226,13 @@ def list_raspberry_inventories(
 def get_raspberry_inventory_recognition_config(
     inventory_id: str,
     client_id: str = Query(..., min_length=1),
-    _authenticated: None = Depends(require_raspberry_device_token),
+    auth: RaspberryDeviceAuth = Depends(require_raspberry_device_token),
     use_case: GetInventoryRecognitionConfigUseCase = Depends(
         get_inventory_recognition_config_use_case
     ),
 ) -> OfflineRecognitionBundleResponse:
     wanted_client = client_id.strip()
+    enforce_raspberry_legacy_client_scope(auth, wanted_client)
     try:
         bundle = use_case.execute(
             GetInventoryRecognitionConfigCommand(inventory_id=inventory_id)
