@@ -138,7 +138,11 @@ def resolve_raspberry_device_auth(
     token = (x_device_token or "").strip()
     if not token:
         raise _unauthorized_device()
-    device_id_hdr = (x_device_id or "").strip() or None
+    device_id_hdr: str | None
+    if isinstance(x_device_id, str):
+        device_id_hdr = x_device_id.strip() or None
+    else:
+        device_id_hdr = None
     repo = get_app_container().get_raspberry_scanner_repo()
     hashed = hash_raspberry_device_token(token)
     by_hash = repo.get_device_by_token_hash(hashed)

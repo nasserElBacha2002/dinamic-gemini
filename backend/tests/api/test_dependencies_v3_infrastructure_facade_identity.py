@@ -83,7 +83,9 @@ def test_raspberry_device_guard_keeps_missing_and_invalid_token_behavior(
     assert invalid.value.status_code == 401
     assert invalid.value.detail == "Invalid Raspberry device token"
 
-    assert public_dependencies.require_raspberry_device_token(x_device_token="expected-token") is None
+    auth = public_dependencies.require_raspberry_device_token(x_device_token="expected-token")
+    assert auth.uses_per_device_token is False
+    assert auth.device_id is None
 
 
 def test_app_container_deferred_csv_recovery_import_still_constructs(

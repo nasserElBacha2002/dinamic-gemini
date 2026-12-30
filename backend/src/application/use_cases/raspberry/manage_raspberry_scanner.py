@@ -30,6 +30,7 @@ from src.application.services.raspberry_device_token_crypto import (
 )
 from src.application.use_cases.inventories.manage_local_inventory_package import (
     ConfirmLocalInventoryPackage,
+    GetLocalInventoryPackage,
     PreviewLocalInventoryPackage,
 )
 from src.domain.raspberry_scanner.entities import (
@@ -526,6 +527,53 @@ class ConfirmRemotePackageTransferUseCase:
         if already_confirmed:
             return finalized, result
         return finalized, result
+
+
+@dataclass(frozen=True)
+class GetClientRemotePackageTransferCommand:
+    client_id: str
+    transfer_id: str
+
+
+class GetClientRemotePackageTransferUseCase:
+    def __init__(self, *, repo: RaspberryScannerRepository) -> None:
+        self._repo = repo
+
+    def execute(self, command: GetClientRemotePackageTransferCommand) -> RemotePackageTransferRequest:
+        transfer = self._repo.get_transfer_by_id(command.transfer_id.strip())
+        if transfer is None or transfer.client_id != command.client_id.strip():
+            raise ValueError("transfer not found")
+        return transfer
+
+
+@dataclass(frozen=True)
+class GetClientRemotePackageTransferPackagePreviewCommand:
+    client_id: str
+    transfer_id: str
+
+
+class GetClientRemotePackageTransferPackagePreviewUseCase:
+    def __init__(
+        self,
+        *,
+        repo: RaspberryScannerRepository,
+        get_package: GetLocalInventoryPackage,
+    ) -> None:
+        self._repo = repo
+        self._get_package = get_package
+
+    def execute(self, command: GetClientRemotePackageTransferPackagePreviewCommand):
+        transfer = self._repo.get_transfer_by_id(command.transfer_id.strip())
+        if transfer is None or transfer.client_id != command.client_id.strip():
+            raise ValueError("transfer not found")
+        if transfer.status not in {"preview_ready", "confirmed"}:
+            raise ValueError("transfer has no preview package available")
+        if not transfer.package_id:
+            raise ValueError("preview package missing")
+        return self._get_package.execute(
+            inventory_id=transfer.target_inventory_id,
+            package_id=transfer.package_id,
+        )
 
 
 class ListClientRaspberryDevicesUseCase:

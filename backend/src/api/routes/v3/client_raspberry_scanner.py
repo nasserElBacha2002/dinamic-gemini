@@ -7,12 +7,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from src.api.deps.imports import get_get_local_inventory_package_use_case
 from src.api.deps.raspberry_scanner import (
+    get_client_remote_package_transfer_package_preview_use_case,
+    get_client_remote_package_transfer_use_case,
     get_confirm_remote_package_transfer_use_case,
     get_create_remote_package_transfer_use_case,
     get_list_client_raspberry_devices_use_case,
-    get_raspberry_scanner_repo,
     get_register_raspberry_device_use_case,
     get_revoke_raspberry_device_use_case,
 )
@@ -29,15 +29,15 @@ from src.api.schemas.raspberry_scanner_schemas import (
     RemotePackageTransferResponse,
 )
 from src.application.dto.access_principal import AccessPrincipal
-from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
-from src.application.use_cases.inventories.manage_local_inventory_package import (
-    GetLocalInventoryPackage,
-)
 from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     ConfirmRemotePackageTransferCommand,
     ConfirmRemotePackageTransferUseCase,
     CreateRemotePackageTransferCommand,
     CreateRemotePackageTransferUseCase,
+    GetClientRemotePackageTransferCommand,
+    GetClientRemotePackageTransferPackagePreviewCommand,
+    GetClientRemotePackageTransferPackagePreviewUseCase,
+    GetClientRemotePackageTransferUseCase,
     ListClientRaspberryDevicesUseCase,
     RegisterRaspberryDeviceCommand,
     RegisterRaspberryDeviceUseCase,
@@ -238,11 +238,16 @@ def get_remote_package_transfer(
     client_id: str,
     transfer_id: str,
     _principal: AccessPrincipal = Depends(require_client_scope),
-    repo: RaspberryScannerRepository = Depends(get_raspberry_scanner_repo),
+    use_case: GetClientRemotePackageTransferUseCase = Depends(
+        get_client_remote_package_transfer_use_case
+    ),
 ) -> RemotePackageTransferResponse:
-    transfer = repo.get_transfer_by_id(transfer_id.strip())
-    if transfer is None or transfer.client_id != client_id.strip():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="transfer not found")
+    try:
+        transfer = use_case.execute(
+            GetClientRemotePackageTransferCommand(client_id=client_id, transfer_id=transfer_id)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return _transfer_response(transfer)
 
 
@@ -255,29 +260,24 @@ def get_remote_package_transfer_package_preview(
     client_id: str,
     transfer_id: str,
     _principal: AccessPrincipal = Depends(require_client_scope),
-    repo: RaspberryScannerRepository = Depends(get_raspberry_scanner_repo),
-    get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
+    use_case: GetClientRemotePackageTransferPackagePreviewUseCase = Depends(
+        get_client_remote_package_transfer_package_preview_use_case
+    ),
 ) -> LocalInventoryPackageResponse:
     from src.api.routes.v3.local_inventory_packages import _response as package_response
 
-    transfer = repo.get_transfer_by_id(transfer_id.strip())
-    if transfer is None or transfer.client_id != client_id.strip():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="transfer not found")
-    if transfer.status not in {"preview_ready", "confirmed"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="transfer has no preview package available",
-        )
-    if not transfer.package_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="preview package missing",
-        )
     try:
-        package = get_package.execute(
-            inventory_id=transfer.target_inventory_id,
-            package_id=transfer.package_id,
+        package = use_case.execute(
+            GetClientRemotePackageTransferPackagePreviewCommand(
+                client_id=client_id,
+                transfer_id=transfer_id,
+            )
         )
+    except ValueError as exc:
+        detail = str(exc)
+        if detail == "transfer not found" or detail == "preview package missing":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
     except Exception as exc:
         reraise_if_mapped(exc)
         raise

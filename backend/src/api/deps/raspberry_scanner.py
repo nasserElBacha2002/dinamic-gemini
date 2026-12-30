@@ -8,6 +8,7 @@ from fastapi import Depends
 
 from src.api.deps.imports import (
     get_confirm_local_inventory_package_use_case,
+    get_get_local_inventory_package_use_case,
     get_preview_local_inventory_package_use_case,
 )
 from src.application.ports.clock import Clock
@@ -15,12 +16,15 @@ from src.application.ports.raspberry_scanner_repository import RaspberryScannerR
 from src.application.ports.repositories import ClientRepository, InventoryRepository
 from src.application.use_cases.inventories.manage_local_inventory_package import (
     ConfirmLocalInventoryPackage,
+    GetLocalInventoryPackage,
     PreviewLocalInventoryPackage,
 )
 from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     ConfirmRemotePackageTransferUseCase,
     CreateRemotePackageTransferUseCase,
     DevicePreviewRemoteTransferUseCase,
+    GetClientRemotePackageTransferPackagePreviewUseCase,
+    GetClientRemotePackageTransferUseCase,
     ListClientRaspberryDevicesUseCase,
     ListPendingRemoteTransfersUseCase,
     RaspberryHeartbeatUseCase,
@@ -96,6 +100,22 @@ def get_device_preview_remote_transfer_use_case(
         repo=repo,
         preview_use_case=preview_use_case,
         clock=clock,
+    )
+
+
+def get_client_remote_package_transfer_use_case(
+    repo: RaspberryScannerRepository = Depends(get_raspberry_scanner_repo),
+) -> GetClientRemotePackageTransferUseCase:
+    return GetClientRemotePackageTransferUseCase(repo=repo)
+
+
+def get_client_remote_package_transfer_package_preview_use_case(
+    repo: RaspberryScannerRepository = Depends(get_raspberry_scanner_repo),
+    get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
+) -> GetClientRemotePackageTransferPackagePreviewUseCase:
+    return GetClientRemotePackageTransferPackagePreviewUseCase(
+        repo=repo,
+        get_package=get_package,
     )
 
 
