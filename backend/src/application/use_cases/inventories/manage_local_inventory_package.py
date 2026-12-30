@@ -56,6 +56,7 @@ from src.application.services.local_inventory_package_row_gate import assert_pac
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
 from src.domain.assets.entities import SourceAsset
 from src.domain.dinamic_scanner_txt.constants import SCANNER_TXT_PENDING_AISLE_ID
+from src.domain.dinamic_scanner_txt.errors import DinamicScannerTxtImportError
 from src.domain.inventory.entities import (
     Inventory,
     InventoryProcessingMode,
@@ -129,7 +130,13 @@ class PreviewLocalInventoryPackage:
         self._enabled = enabled
         self._staging_root = staging_root
 
-    def execute(self, *, inventory_id: str, content: bytes | BinaryIO) -> LocalInventoryPackage:
+    def execute(
+        self,
+        *,
+        inventory_id: str,
+        content: bytes | BinaryIO,
+        authorized_client_id: str | None = None,
+    ) -> LocalInventoryPackage:
         if not self._enabled:
             raise LocalInventoryPackageDisabledError()
         try:
@@ -148,10 +155,19 @@ class PreviewLocalInventoryPackage:
             )
 
         self._ensure_inventory_from_manifest(inventory_id=inventory_id, parsed=parsed)
-        if self._inventory_repo.get_by_id(inventory_id) is None:
+        inventory = self._inventory_repo.get_by_id(inventory_id)
+        if inventory is None:
             raise LocalInventoryPackageImportError(
                 "INVENTORY_NOT_FOUND", f"Inventory {inventory_id} not found"
             )
+        if authorized_client_id:
+            authorized = authorized_client_id.strip()
+            inv_client = (inventory.client_id or "").strip()
+            if not inv_client or inv_client != authorized:
+                raise LocalInventoryPackageImportError(
+                    "PACKAGE_CLIENT_MISMATCH",
+                    "Inventory client_id does not match authorized client",
+                )
 
         existing = self._package_repo.get_by_export_id(
             inventory_id=inventory_id, export_id=parsed.export_id
@@ -450,14 +466,19 @@ class ConfirmLocalInventoryPackage:
         )
         if metadata is None or not metadata.aisle_will_be_created:
             return package
-        effective_supplier = (client_supplier_id or "").strip() or None
-        if effective_supplier is None and metadata.client_supplier_id:
-            effective_supplier = metadata.client_supplier_id.strip()
-        created, _ = self._aisle_resolver.create_for_confirm(
-            inventory_id=inventory_id,
-            aisle_code=metadata.aisle_code,
-            client_supplier_id=effective_supplier,
-        )
+        confirm_supplier = (client_supplier_id or "").strip() or None
+        manifest_supplier = (metadata.client_supplier_id or "").strip() or None
+        effective_supplier = confirm_supplier or manifest_supplier
+        allow_unassigned_supplier = effective_supplier is None
+        try:
+            created, _ = self._aisle_resolver.create_for_confirm(
+                inventory_id=inventory_id,
+                aisle_code=metadata.aisle_code,
+                client_supplier_id=effective_supplier,
+                allow_unassigned_supplier=allow_unassigned_supplier,
+            )
+        except DinamicScannerTxtImportError as exc:
+            raise LocalInventoryPackageImportError(exc.code, str(exc)) from exc
         if not any(row.aisle_id == SCANNER_TXT_PENDING_AISLE_ID for row in csv_import.rows):
             return replace(package, aisle_id=created.id, csv_import=csv_import)
         updated_rows = tuple(replace(row, aisle_id=created.id) for row in csv_import.rows)

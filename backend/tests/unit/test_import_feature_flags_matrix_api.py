@@ -7,7 +7,10 @@ from io import BytesIO
 import pytest
 from fastapi.testclient import TestClient
 
-from src.api.dependencies import require_inventory_client_scope
+from src.api.dependencies import (
+    require_inventory_client_scope,
+    require_inventory_client_scope_for_local_package,
+)
 from src.api.server import app
 from src.application.dto.access_principal import AccessPrincipal
 from src.auth.dependencies import get_current_admin
@@ -36,7 +39,11 @@ def _route_auth():
         id="admin", username="admin", role="administrator"
     )
     app.dependency_overrides[require_inventory_client_scope] = _auth_override
+    app.dependency_overrides[
+        require_inventory_client_scope_for_local_package
+    ] = _auth_override
     yield
+    app.dependency_overrides.pop(require_inventory_client_scope_for_local_package, None)
     app.dependency_overrides.pop(require_inventory_client_scope, None)
     app.dependency_overrides.pop(get_current_admin, None)
 

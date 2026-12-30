@@ -33,6 +33,8 @@ class CreateAisleCommand:
     inventory_id: str
     code: str
     client_supplier_id: str | None = None
+    """When true, allow creating an aisle without client_supplier_id (scanner free-aisle import)."""
+    allow_unassigned_client_supplier: bool = False
 
 
 class CreateAisleUseCase:
@@ -72,9 +74,27 @@ class CreateAisleUseCase:
             )
 
         if not client_supplier_id:
-            raise ClientSupplierRequiredForAisleError(
-                "Client supplier is required for new aisles when the inventory has a client"
+            if command.allow_unassigned_client_supplier:
+                client_supplier_id = None
+            else:
+                raise ClientSupplierRequiredForAisleError(
+                    "Client supplier is required for new aisles when the inventory has a client"
+                )
+
+        if not client_supplier_id:
+            now = self._clock.now()
+            aisle = Aisle(
+                id=str(uuid4()),
+                inventory_id=command.inventory_id,
+                code=code,
+                status=AisleStatus.CREATED,
+                client_supplier_id=None,
+                created_at=now,
+                updated_at=now,
             )
+            self._aisle_repo.save(aisle)
+            self._status_reconciler.reconcile(command.inventory_id)
+            return aisle
 
         supplier = self._client_supplier_repo.get_by_id(client_supplier_id)
         if supplier is None:

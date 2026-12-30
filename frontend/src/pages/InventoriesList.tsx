@@ -1,8 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Box, Button, Checkbox, DialogContentText, Stack, Typography } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  DialogContentText,
+  Stack,
+  Typography,
+} from '@mui/material';
 import { useTranslation } from 'react-i18next';
-import type { Inventory, InventoryListItem } from '../api/types';
+import type { ImportInventorySuccess, Inventory, InventoryListItem } from '../api/types';
 import { ApiError } from '../api/types';
 import { resolveApiErrorMessage } from '../utils/apiErrors';
 import { formatDate } from '../utils/formatDate';
@@ -20,6 +28,7 @@ import {
 } from '../components/ui';
 import { PageHeader } from '../components/shell';
 import CreateInventoryDialog from '../components/CreateInventoryDialog';
+import ImportLocalInventoryPackageDialog from '../features/inventories/components/ImportLocalInventoryPackageDialog';
 import {
   useDebouncedSearchInput,
   useInventoriesList,
@@ -44,6 +53,8 @@ export default function InventoriesList() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [raspberryExporting, setRaspberryExporting] = useState(false);
+  const [importPackageOpen, setImportPackageOpen] = useState(false);
+  const [importPreferredExistingId, setImportPreferredExistingId] = useState('');
   const {
     page,
     pageSize,
@@ -78,6 +89,11 @@ export default function InventoriesList() {
 
   const { data, isLoading, isError, error, refetch } = useInventoriesList(listQuery);
   const inventories: InventoryListItem[] = data?.items ?? [];
+  const importListQuery = useInventoriesList(
+    { page: 1, page_size: 200, sort_by: 'name', sort_dir: 'asc' },
+    { enabled: importPackageOpen }
+  );
+  const importListInventories = importListQuery.data?.items ?? inventories;
   const createMutation = useCreateInventory();
   const softDeleteMutation = useSoftDeleteInventories();
 
@@ -123,6 +139,13 @@ export default function InventoriesList() {
     setCreateError(null);
     showSnackbar(t('inventory.created_snackbar', { name: created.name }), 'success');
     if (created.id) navigate(pathToInventory(created.id));
+  };
+
+  const handleOpenImport = () => {
+    const onlySelected =
+      selectedCount === 1 ? [...selectedIds].find((id) => Boolean(id)) ?? '' : '';
+    setImportPreferredExistingId(onlySelected);
+    setImportPackageOpen(true);
   };
 
   const handleExportRaspberry = async () => {
@@ -299,6 +322,13 @@ export default function InventoriesList() {
             </Button>
             <Button
               variant="outlined"
+              onClick={handleOpenImport}
+              data-testid="inventories-import-package"
+            >
+              {t('inventory.import_package.action')}
+            </Button>
+            <Button
+              variant="outlined"
               color="error"
               disabled={selectedCount === 0 || softDeleteMutation.isPending}
               onClick={() => {
@@ -321,6 +351,10 @@ export default function InventoriesList() {
           </Stack>
         }
       />
+
+      <Alert severity="info" sx={{ mb: 2 }}>
+        {t('inventory.import_package.raspberry_hint')}
+      </Alert>
 
       <TableSection<InventoryListItem>
         testId="inventories-list-section"
@@ -475,6 +509,42 @@ export default function InventoriesList() {
         onSuccess={handleCreateSuccess}
         onError={setCreateError}
         createInventoryFn={createMutation.mutateAsync}
+      />
+
+      <ImportLocalInventoryPackageDialog
+        open={importPackageOpen}
+        inventoryId=""
+        allowCreateFromPackage
+        existingInventoryOptions={importListInventories}
+        preferredExistingInventoryId={importPreferredExistingId}
+        onClose={() => setImportPackageOpen(false)}
+        onSuccess={(result: ImportInventorySuccess) => {
+          setImportPackageOpen(false);
+          void refetch();
+          const targetInventoryId =
+            result.kind === 'zip' ? result.data.inventory_id : importPreferredExistingId;
+          if (result.kind === 'txt') {
+            const txt = result.data;
+            showSnackbar(
+              t('inventory.import_package.success_snackbar_txt_aisle', {
+                aisle: txt.aisle_code || txt.aisle_id,
+                rows: txt.csv_import?.valid_rows ?? 0,
+                positions: txt.positions_imported,
+              }),
+              'success'
+            );
+          } else {
+            const zip = result.data;
+            showSnackbar(
+              t('inventory.import_package.success_snackbar', {
+                photos: zip.included_photo_count,
+                rows: zip.csv_import?.valid_rows ?? 0,
+              }),
+              'success'
+            );
+          }
+          if (targetInventoryId) navigate(pathToInventory(targetInventoryId));
+        }}
       />
 
       <ConfirmDialog

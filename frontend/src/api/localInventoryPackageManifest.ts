@@ -1,7 +1,33 @@
 import { ApiError } from './types';
 
-/** Read the inventory from a ZIP_STORED manifest without loading photos. */
-export async function readStoredPackageInventory(file: Blob): Promise<string | undefined> {
+export type StoredPackageManifestHint = {
+  inventory_id?: string;
+  inventory_provisional?: boolean;
+  inventory_name?: string;
+  client_id?: string;
+};
+
+function parseManifestPayload(manifest: unknown): StoredPackageManifestHint | undefined {
+  if (!manifest || typeof manifest !== 'object') return;
+  const record = manifest as Record<string, unknown>;
+  const inventory_id =
+    typeof record.inventory_id === 'string' ? record.inventory_id.trim() : undefined;
+  const inventory_name =
+    typeof record.inventory_name === 'string' ? record.inventory_name.trim() : undefined;
+  const client_id = typeof record.client_id === 'string' ? record.client_id.trim() : undefined;
+  const inventory_provisional =
+    record.inventory_provisional === true ||
+    record.inventory_provisional === 1 ||
+    record.inventory_provisional === 'true';
+  return {
+    inventory_id: inventory_id || undefined,
+    inventory_name: inventory_name || undefined,
+    client_id: client_id || undefined,
+    inventory_provisional,
+  };
+}
+
+async function readManifestFromStoredZip(file: Blob): Promise<StoredPackageManifestHint | undefined> {
   const endSize = 22;
   if (file.size < endSize) return;
   const tailStart = Math.max(0, file.size - endSize - 65535);
@@ -32,7 +58,7 @@ export async function readStoredPackageInventory(file: Blob): Promise<string | u
         if (start + manifestSize > offset) return;
         try {
           const manifest = JSON.parse(await file.slice(start, start + manifestSize).text());
-          return typeof manifest?.inventory_id === 'string' ? manifest.inventory_id.trim() : undefined;
+          return parseManifestPayload(manifest);
         } catch {
           return;
         }
@@ -41,6 +67,18 @@ export async function readStoredPackageInventory(file: Blob): Promise<string | u
     }
     return;
   }
+}
+
+/** Read the inventory from a ZIP_STORED manifest without loading photos. */
+export async function readStoredPackageInventory(file: Blob): Promise<string | undefined> {
+  return (await readManifestFromStoredZip(file))?.inventory_id;
+}
+
+/** Read manifest hints used to create a provisional inventory on import. */
+export async function readStoredPackageManifestHint(
+  file: Blob
+): Promise<StoredPackageManifestHint | undefined> {
+  return readManifestFromStoredZip(file);
 }
 
 export async function assertStoredPackageInventory(file: Blob, inventoryId: string): Promise<void> {

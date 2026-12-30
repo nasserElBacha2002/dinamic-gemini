@@ -43,6 +43,11 @@ const V3_STRUCTURED_CODE_TO_KEY: Record<string, string> = {
   SUPPLIER_PROMPT_CONFIG_ACTIVATION_FAILED: 'clients.suppliers.prompt_configs.activation_failed_error',
   SUPPLIER_PROMPT_REQUIRED: 'errors.supplier_prompt_required',
   SUPPLIER_NOT_RESOLVED: 'errors.supplier_not_resolved',
+  DINAMIC_SCANNER_TXT_SUPPLIER_AMBIGUOUS: 'inventory.import_package.errors.supplier_ambiguous',
+  DINAMIC_SCANNER_TXT_CLIENT_SUPPLIER_REQUIRED:
+    'inventory.import_package.errors.supplier_required',
+  PACKAGE_INVALID_STATUS: 'inventory.import_package.errors.invalid_status',
+  LOCAL_INVENTORY_PACKAGE_NOT_FOUND: 'inventory.import_package.errors.package_not_found',
   PROCESS_VALIDATION_FAILED: 'errors.validation_generic',
   SUPPLIER_EXTRACTION_PROFILE_NOT_FOUND: 'clients.extraction_profile.not_found_error',
   SUPPLIER_EXTRACTION_PROFILE_INVALID_CONFIGURATION: 'clients.extraction_profile.invalid_configuration_error',
@@ -72,7 +77,6 @@ const V3_STRUCTURED_CODE_TO_KEY: Record<string, string> = {
   LOCAL_CSV_REQUIRES_REVIEW: 'inventory.import_package.errors.requires_review',
   LOCAL_CSV_IMPORT_INVALID_STATUS: 'inventory.import_package.errors.invalid_status',
   LOCAL_CSV_MATERIALIZATION_FAILED: 'inventory.import_package.errors.materialization_failed',
-  PACKAGE_INVALID_STATUS: 'inventory.import_package.errors.invalid_status',
   LOCAL_INVENTORY_PACKAGE_INVENTORY_MISMATCH: 'inventory.import_package.errors.inventory_mismatch',
   LOCAL_CSV_INVENTORY_MISMATCH: 'inventory.import_package.errors.inventory_mismatch',
 };

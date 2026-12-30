@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from src.api.deps.raspberry_scanner import (
+    get_client_remote_package_transfer_package_preview_use_case,
     get_confirm_remote_package_transfer_use_case,
     get_create_remote_package_transfer_use_case,
     get_list_client_raspberry_devices_use_case,
@@ -34,6 +35,8 @@ from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     ConfirmRemotePackageTransferUseCase,
     CreateRemotePackageTransferCommand,
     CreateRemotePackageTransferUseCase,
+    GetClientRemotePackageTransferPackagePreviewCommand,
+    GetClientRemotePackageTransferPackagePreviewUseCase,
     ListClientRaspberryDevicesUseCase,
     RegisterRaspberryDeviceCommand,
     RegisterRaspberryDeviceUseCase,
@@ -256,6 +259,39 @@ def get_remote_package_transfer(
     if transfer is None or transfer.client_id != client_id.strip():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="transfer not found")
     return _transfer_response(transfer)
+
+
+@router.get(
+    "/{client_id}/remote-package-transfers/{transfer_id}/package-preview",
+    response_model=LocalInventoryPackageResponse,
+    summary="Read staged package preview for a remote transfer",
+)
+def get_remote_package_transfer_package_preview(
+    client_id: str,
+    transfer_id: str,
+    _principal: AccessPrincipal = Depends(require_client_scope),
+    use_case: GetClientRemotePackageTransferPackagePreviewUseCase = Depends(
+        get_client_remote_package_transfer_package_preview_use_case
+    ),
+) -> LocalInventoryPackageResponse:
+    from src.api.routes.v3.local_inventory_packages import _response as package_response
+
+    try:
+        package = use_case.execute(
+            GetClientRemotePackageTransferPackagePreviewCommand(
+                client_id=client_id,
+                transfer_id=transfer_id,
+            )
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        if detail in {"transfer not found", "preview package missing"}:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail) from exc
+    except Exception as exc:
+        reraise_if_mapped(exc)
+        raise
+    return package_response(package, duplicate=False)
 
 
 @router.post(

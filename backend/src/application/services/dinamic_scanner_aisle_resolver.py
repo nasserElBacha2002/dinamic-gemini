@@ -91,6 +91,7 @@ class DinamicScannerAisleResolver:
         inventory_id: str,
         aisle_code: str,
         client_supplier_id: str | None = None,
+        allow_unassigned_supplier: bool = False,
     ) -> tuple[Aisle, bool]:
         """Create aisle on confirm, or return existing on idempotent retry / race."""
         code = (aisle_code or "").strip()
@@ -102,16 +103,29 @@ class DinamicScannerAisleResolver:
         if existing is not None:
             return existing, False
 
-        supplier_id = self.resolve_client_supplier_id(
-            inventory_id=inventory_id,
-            client_supplier_id=client_supplier_id,
-        )
+        requested_supplier = (client_supplier_id or "").strip() or None
+        if requested_supplier:
+            supplier_id = self.resolve_client_supplier_id(
+                inventory_id=inventory_id,
+                client_supplier_id=requested_supplier,
+            )
+            allow_unassigned = False
+        elif allow_unassigned_supplier:
+            supplier_id = None
+            allow_unassigned = True
+        else:
+            supplier_id = self.resolve_client_supplier_id(
+                inventory_id=inventory_id,
+                client_supplier_id=None,
+            )
+            allow_unassigned = False
         try:
             created = self._create_aisle.execute(
                 CreateAisleCommand(
                     inventory_id=inventory_id,
                     code=code,
                     client_supplier_id=supplier_id,
+                    allow_unassigned_client_supplier=allow_unassigned,
                 )
             )
         except DuplicateAisleCodeError:

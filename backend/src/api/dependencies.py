@@ -213,6 +213,7 @@ from src.api.deps.security import (  # noqa: F401
     require_capture_session_upload_scope,
     require_client_scope,
     require_inventory_client_scope,
+    require_inventory_client_scope_for_local_package,
     require_raspberry_device_token,
     require_raspberry_offline_export_scope,
 )
