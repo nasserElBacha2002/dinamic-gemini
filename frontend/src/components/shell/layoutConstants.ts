@@ -5,7 +5,8 @@
  * | Product label | MUI key | Width (px) | Nav / tables |
  * |---------------|---------|------------|--------------|
  * | Mobile        | xs–sm   | 0–899      | Temporary nav; compact / card views |
- * | Tablet+       | md+     | ≥900       | Permanent nav; full tables |
+ * | Tablet (ops)  | md–1279 | 900–1279   | Temporary nav; card tables (10″ HD) |
+ * | Desktop ops   | ≥1280   | ≥1280      | Permanent nav; full tables |
  *
  * Prefer `useAppBreakpoint()` over ad-hoc `useMediaQuery` for shell and DataTable.
  */
@@ -40,10 +41,16 @@ export const SAFE_AREA = {
 /** Dynamic viewport height (avoids iOS 100vh toolbar issues). */
 export const VIEWPORT_MIN_HEIGHT = '100dvh';
 
-/** Breakpoint where the shell switches from temporary to permanent navigation. */
+/**
+ * Minimum viewport width for operational desktop layouts (inventories, clients, aisle results).
+ * 10″ tablets (e.g. 1280×800) stay in compact mode at exactly 1280 when the browser chrome reduces width.
+ */
+export const OPERATIONAL_DESKTOP_MIN_WIDTH_PX = 1280;
+
+/** Legacy MUI key — prefer `OPERATIONAL_DESKTOP_MIN_WIDTH_PX` + `useAppBreakpoint()`. */
 export const SHELL_PERMANENT_NAV_BREAKPOINT = 'md' as const;
 
-/** Breakpoint where DataTable switches from mobile strategies to the full desktop table. */
+/** Legacy MUI key — DataTable desktop mode uses `OPERATIONAL_DESKTOP_MIN_WIDTH_PX`. */
 export const DATA_TABLE_DEFAULT_DESKTOP_BREAKPOINT = 'md' as const;
 
 /** Breakpoint where larger dialogs become fullscreen. */

@@ -14,8 +14,8 @@ describe('useAppBreakpoint', () => {
     const { result } = renderHook(() => useAppBreakpoint(), { wrapper });
     expect(typeof result.current.isMdUp).toBe('boolean');
     expect(typeof result.current.isCompact).toBe('boolean');
-    expect(result.current.isDesktopShell).toBe(result.current.isMdUp);
-    expect(result.current.isMobileNav).toBe(!result.current.isMdUp);
+    expect(result.current.isDesktopShell).toBe(result.current.isOperationalDesktop);
+    expect(result.current.isMobileNav).toBe(!result.current.isOperationalDesktop);
     expect(result.current.useTemporaryNavigation).toBe(result.current.isMobileNav);
     expect(result.current.useMobileTableCards).toBe(result.current.isCompact);
     expect(typeof result.current.useFullscreenDialog).toBe('boolean');

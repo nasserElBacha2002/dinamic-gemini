@@ -25,7 +25,7 @@ export default function AppMain({ children }: AppMainProps) {
         pr: { xs: `max(${SAFE_AREA.right}, 12px)`, sm: 2, md: 3 },
         mx: 'auto',
         boxSizing: 'border-box',
-        overflowX: 'clip',
+        overflowX: 'auto',
       }}
     >
       {children}

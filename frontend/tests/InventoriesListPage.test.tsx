@@ -30,6 +30,7 @@ function desktopBreakpoint(): breakpointHook.AppBreakpoint {
     isMobileNav: false,
     isCompact: false,
     isDesktopShell: true,
+    isOperationalDesktop: true,
     useTemporaryNavigation: false,
     useMobileTableCards: false,
     useFullscreenDialog: false,

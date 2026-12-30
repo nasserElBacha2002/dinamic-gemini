@@ -229,7 +229,7 @@ export default function AppShell() {
             flex: 1,
             minWidth: 0,
             maxWidth: '100%',
-            overflowX: 'clip',
+            overflowX: 'auto',
             overflowY: 'auto',
             pb: SAFE_AREA.bottom,
           }}
