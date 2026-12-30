@@ -42,28 +42,25 @@ def build_device_catalog_payload(
     repo = catalog_repository or InventoryCatalogRepository(default_catalog_path())
     inventories = catalog_inventory_list_rows(configured_client, repo, include_retired=False)
     known_inventory_ids = {
-        str(row.get("inventory_id") or "").strip()
+        str(row.get("id") or row.get("inventory_id") or "").strip()
         for row in inventories
-        if str(row.get("inventory_id") or "").strip()
+        if str(row.get("id") or row.get("inventory_id") or "").strip()
     }
     packages: list[dict[str, Any]] = []
     for record in _list_upload_records(package_upload_store):
         if record.state not in {"EXPORTED", "PREVIEWED", "CONFIRMED"}:
             continue
+        session_client = ""
         if capture_session_client_id is not None:
             session_client = (capture_session_client_id(record.capture_session_id) or "").strip()
             if session_client and session_client != configured_client:
                 continue
         inventory_id = str(record.inventory_id or "").strip()
-        if (
-            inventory_id
-            and known_inventory_ids
-            and inventory_id not in known_inventory_ids
-            and capture_session_client_id is not None
-        ):
-            session_client = (capture_session_client_id(record.capture_session_id) or "").strip()
-            if session_client != configured_client:
+        if inventory_id and known_inventory_ids and inventory_id not in known_inventory_ids:
+            if not session_client or session_client != configured_client:
                 continue
+        elif not inventory_id and not session_client:
+            continue
         zip_path = Path(record.zip_path)
         packages.append(
             {

@@ -191,6 +191,83 @@ def _safe_member_name(name: str) -> str:
     return normalized
 
 
+@dataclass(frozen=True)
+class LocalInventoryPackageManifestIdentity:
+    export_id: str
+    inventory_id: str
+    capture_session_id: str | None
+    package_checksum_sha256: str | None
+
+
+def read_local_inventory_package_manifest_identity(
+    content: bytes | BinaryIO,
+) -> LocalInventoryPackageManifestIdentity:
+    """Read manifest.json only — validate package identity before full preview/import."""
+    stream = io.BytesIO(content) if isinstance(content, bytes) else content
+    position = stream.tell()
+    try:
+        stream.seek(0)
+        prefix = stream.read(4)
+        if len(prefix) < 4 or prefix[:2] != b"PK":
+            raise LocalInventoryPackageError(
+                "PACKAGE_NOT_ZIP",
+                "Payload is not a ZIP archive",
+            )
+        with zipfile.ZipFile(stream, mode="r") as zf:
+            manifest_info: zipfile.ZipInfo | None = None
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if _safe_member_name(info.filename) == "manifest.json":
+                    manifest_info = info
+                    break
+            if manifest_info is None:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_MISSING_REQUIRED_FILE",
+                    "ZIP missing required files: manifest.json",
+                )
+            manifest_raw = _read_limited(zf, manifest_info, limit=2 * 1024 * 1024)
+        try:
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json is not valid UTF-8 JSON",
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json root must be an object",
+            )
+        export_id = str(manifest.get("export_id") or "").strip()
+        inventory_id = str(manifest.get("inventory_id") or "").strip()
+        if not export_id:
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json export_id is required",
+            )
+        capture_session_id = manifest.get("capture_session_id")
+        session = (
+            str(capture_session_id).strip()
+            if capture_session_id is not None and str(capture_session_id).strip()
+            else None
+        )
+        checksum = manifest.get("package_checksum_sha256")
+        package_checksum = (
+            str(checksum).strip()
+            if checksum is not None and str(checksum).strip()
+            else None
+        )
+        return LocalInventoryPackageManifestIdentity(
+            export_id=export_id,
+            inventory_id=inventory_id,
+            capture_session_id=session,
+            package_checksum_sha256=package_checksum,
+        )
+    finally:
+        stream.seek(position)
+
+
 def _read_limited(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int) -> bytes:
     if info.file_size > limit:
         raise LocalInventoryPackageError(

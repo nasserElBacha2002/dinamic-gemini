@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import BinaryIO, cast
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
 from src.api.constants.route_paths import API_V3_PREFIX
@@ -118,7 +120,7 @@ async def preview_remote_package_transfer(
                 DevicePreviewRemoteTransferCommand(
                     device_id=auth.device_id,
                     transfer_id=transfer_id,
-                    zip_content=spooled,
+                    zip_content=cast(BinaryIO, spooled),
                 )
             )
         except ValueError as exc:

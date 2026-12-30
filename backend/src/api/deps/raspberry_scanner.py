@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from fastapi import Depends
 
 from src.api.deps.imports import (
@@ -30,7 +32,7 @@ from src.runtime.v3_deps import get_client_repo, get_clock, get_inventory_repo
 
 
 def get_raspberry_scanner_repo() -> RaspberryScannerRepository:
-    return get_app_container().get_raspberry_scanner_repo()
+    return cast(RaspberryScannerRepository, get_app_container().get_raspberry_scanner_repo())
 
 
 def get_register_raspberry_device_use_case(

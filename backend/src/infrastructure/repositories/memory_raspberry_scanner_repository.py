@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import replace
 from datetime import datetime, timedelta
 
@@ -20,6 +21,7 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
         self._devices_by_hash: dict[str, RaspberryScannerDevice] = {}
         self._transfers: dict[str, RemotePackageTransferRequest] = {}
         self._idempotency: dict[tuple[str, str], str] = {}
+        self._transfer_claim_lock = threading.Lock()
 
     def get_device_by_id(self, device_id: str) -> RaspberryScannerDevice | None:
         return self._devices.get(device_id)
@@ -147,14 +149,15 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
         new_status: RemotePackageTransferStatus,
         now: datetime,
     ) -> RemotePackageTransferRequest | None:
-        row = self._transfers.get(transfer_id)
-        if row is None or row.status != expected_status:
-            return None
-        if row.expires_at <= now:
-            return None
-        claimed = replace(row, status=new_status, updated_at=now)
-        self._transfers[transfer_id] = claimed
-        return claimed
+        with self._transfer_claim_lock:
+            row = self._transfers.get(transfer_id)
+            if row is None or row.status != expected_status:
+                return None
+            if row.expires_at <= now:
+                return None
+            claimed = replace(row, status=new_status, updated_at=now)
+            self._transfers[transfer_id] = claimed
+            return claimed
 
 
 def metadata_json_dump(metadata: dict | None) -> str | None:

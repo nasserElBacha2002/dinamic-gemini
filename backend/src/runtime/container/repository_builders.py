@@ -7,7 +7,7 @@ bound as ``build_repo``; this module does not resolve backend mode or cache inst
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Protocol, TypeVar
+from typing import Protocol, TypeVar, cast
 
 from src.application.ports.code_scan_repository import CodeScanRepository
 from src.application.ports.live_stream_repository import LiveStreamRepository
@@ -18,6 +18,7 @@ from src.application.ports.mobile_preliminary_detection_repository import (
 from src.application.ports.preliminary_detection_reconciliation_repository import (
     PreliminaryDetectionReconciliationRepository,
 )
+from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
 from src.application.ports.repositories import (
     AisleRepository,
     ClientRepository,
@@ -124,9 +125,9 @@ def build_local_csv_import_repository(
     )
 
 
-def build_raspberry_scanner_repository(build_repo: BuildSqlOrMemory):
-    from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
-
+def build_raspberry_scanner_repository(
+    build_repo: BuildSqlOrMemory,
+) -> RaspberryScannerRepository:
     def _sql(client: SqlServerClient) -> RaspberryScannerRepository:
         from src.infrastructure.repositories.sql_raspberry_scanner_repository import (
             SqlRaspberryScannerRepository,
@@ -141,11 +142,14 @@ def build_raspberry_scanner_repository(build_repo: BuildSqlOrMemory):
 
         return MemoryRaspberryScannerRepository()
 
-    return build_repo(
-        backend_info_name="RaspberryScannerRepository",
-        sql_error_subject="raspberry scanner repo",
-        build_sql=_sql,
-        build_memory=_memory,
+    return cast(
+        RaspberryScannerRepository,
+        build_repo(
+            backend_info_name="RaspberryScannerRepository",
+            sql_error_subject="raspberry scanner repo",
+            build_sql=_sql,
+            build_memory=_memory,
+        ),
     )
 
 

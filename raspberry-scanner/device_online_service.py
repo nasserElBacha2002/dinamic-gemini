@@ -193,7 +193,11 @@ def _run_heartbeat_loop(
     while not stop_event.is_set():
         now = time.monotonic()
         if now >= next_tick:
-            outcome = service.send_heartbeat()
+            try:
+                outcome = service.send_heartbeat()
+            except Exception:
+                LOGGER.exception("device online heartbeat loop failed unexpectedly")
+                outcome = {"outcome": "failed"}
             if outcome.get("outcome") == "success":
                 backoff = 1.0
             else:
@@ -219,7 +223,11 @@ def _run_transfer_loop(
     while not stop_event.is_set():
         now = time.monotonic()
         if now >= next_tick:
-            stats = service.process_pending_remote_transfers()
+            try:
+                stats = service.process_pending_remote_transfers()
+            except Exception:
+                LOGGER.exception("device online transfer loop failed unexpectedly")
+                stats = {"processed": 0, "failed": 1, "skipped": 0}
             if stats.get("failed", 0) and not stats.get("processed", 0):
                 backoff = min(backoff * 2, float(transfer_interval))
             else:

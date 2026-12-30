@@ -12,6 +12,11 @@ from src.application.errors import ClientNotFoundError, InventoryNotFoundError
 from src.application.ports.clock import Clock
 from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
 from src.application.ports.repositories import ClientRepository, InventoryRepository
+from src.application.services.local_inventory_package_parser import (
+    LocalInventoryPackageError,
+    read_local_inventory_package_manifest_identity,
+)
+from src.application.services.raspberry_device_catalog import sanitize_device_catalog_for_client
 from src.application.services.raspberry_device_token_crypto import (
     hash_raspberry_device_token,
     mint_raspberry_device_token,
@@ -134,7 +139,10 @@ class RaspberryHeartbeatUseCase:
             catalog_client = str(command.catalog.get("client_id") or "").strip()
             if catalog_client and catalog_client != device.client_id:
                 raise ValueError("catalog client_id mismatch")
-            metadata["catalog"] = command.catalog
+            metadata["catalog"] = sanitize_device_catalog_for_client(
+                command.catalog,
+                client_id=device.client_id,
+            )
         software = (command.software_version or "").strip() or device.software_version
         updated = self._repo.try_update_device_heartbeat(
             device_id,
@@ -262,6 +270,20 @@ class DevicePreviewRemoteTransferUseCase:
             raise ValueError("transfer not open for upload")
         if transfer.expires_at <= now:
             raise ValueError("transfer expired")
+        try:
+            identity = read_local_inventory_package_manifest_identity(command.zip_content)
+        except LocalInventoryPackageError as exc:
+            raise ValueError(str(exc)) from exc
+        if identity.export_id != transfer.source_export_id.strip():
+            raise ValueError("package export_id mismatch")
+        if (transfer.source_capture_session_id or "").strip():
+            manifest_session = (identity.capture_session_id or "").strip()
+            if manifest_session != transfer.source_capture_session_id.strip():
+                raise ValueError("package capture_session_id mismatch")
+        if transfer.source_inventory_id:
+            manifest_inv = (identity.inventory_id or "").strip()
+            if manifest_inv and manifest_inv != transfer.source_inventory_id.strip():
+                raise ValueError("package inventory_id mismatch")
         claimed = self._repo.try_claim_transfer(
             transfer.id,
             expected_status="pending",
@@ -271,7 +293,54 @@ class DevicePreviewRemoteTransferUseCase:
         if claimed is None and transfer.status != "transferring":
             raise ValueError("transfer already claimed")
         working = claimed or transfer
-        received = RemotePackageTransferRequest(
+        try:
+            package = self._preview.execute(
+                inventory_id=working.target_inventory_id,
+                content=command.zip_content,
+            )
+        except Exception as exc:
+            if working.status == "transferring":
+                self._repo.save_transfer(
+                    RemotePackageTransferRequest(
+                        id=working.id,
+                        client_id=working.client_id,
+                        device_id=working.device_id,
+                        target_inventory_id=working.target_inventory_id,
+                        source_capture_session_id=working.source_capture_session_id,
+                        source_export_id=working.source_export_id,
+                        idempotency_key=working.idempotency_key,
+                        status="pending",
+                        expires_at=working.expires_at,
+                        created_at=working.created_at,
+                        updated_at=now,
+                        source_inventory_id=working.source_inventory_id,
+                        package_id=working.package_id,
+                        server_export_id=working.server_export_id,
+                        error_code="PREVIEW_FAILED",
+                        error_message=str(exc)[:500],
+                        created_by_user_id=working.created_by_user_id,
+                    )
+                )
+            raise
+        if package.export_id != working.source_export_id:
+            self._fail_transfer(
+                working,
+                now=now,
+                error_code="PACKAGE_EXPORT_MISMATCH",
+                error_message="uploaded package export_id does not match transfer request",
+            )
+            raise ValueError("package export_id mismatch")
+        if (working.source_capture_session_id or "").strip() and (
+            package.capture_session_id or ""
+        ).strip() != working.source_capture_session_id.strip():
+            self._fail_transfer(
+                working,
+                now=now,
+                error_code="PACKAGE_SESSION_MISMATCH",
+                error_message="uploaded package capture_session_id does not match transfer request",
+            )
+            raise ValueError("package capture_session_id mismatch")
+        updated = RemotePackageTransferRequest(
             id=working.id,
             client_id=working.client_id,
             device_id=working.device_id,
@@ -279,78 +348,14 @@ class DevicePreviewRemoteTransferUseCase:
             source_capture_session_id=working.source_capture_session_id,
             source_export_id=working.source_export_id,
             idempotency_key=working.idempotency_key,
-            status="received",
+            status="preview_ready",
             expires_at=working.expires_at,
             created_at=working.created_at,
             updated_at=now,
             source_inventory_id=working.source_inventory_id,
-            package_id=working.package_id,
-            server_export_id=working.server_export_id,
-            created_by_user_id=working.created_by_user_id,
-        )
-        self._repo.save_transfer(received)
-        try:
-            package = self._preview.execute(
-                inventory_id=received.target_inventory_id,
-                content=command.zip_content,
-            )
-        except Exception as exc:
-            self._repo.save_transfer(
-                RemotePackageTransferRequest(
-                    id=received.id,
-                    client_id=received.client_id,
-                    device_id=received.device_id,
-                    target_inventory_id=received.target_inventory_id,
-                    source_capture_session_id=received.source_capture_session_id,
-                    source_export_id=received.source_export_id,
-                    idempotency_key=received.idempotency_key,
-                    status="pending",
-                    expires_at=received.expires_at,
-                    created_at=received.created_at,
-                    updated_at=now,
-                    source_inventory_id=received.source_inventory_id,
-                    package_id=received.package_id,
-                    server_export_id=received.server_export_id,
-                    error_code="PREVIEW_FAILED",
-                    error_message=str(exc)[:500],
-                    created_by_user_id=received.created_by_user_id,
-                )
-            )
-            raise
-        if package.export_id != received.source_export_id:
-            self._fail_transfer(
-                received,
-                now=now,
-                error_code="PACKAGE_EXPORT_MISMATCH",
-                error_message="uploaded package export_id does not match transfer request",
-            )
-            raise ValueError("package export_id mismatch")
-        if (received.source_capture_session_id or "").strip() and (
-            package.capture_session_id or ""
-        ).strip() != received.source_capture_session_id.strip():
-            self._fail_transfer(
-                received,
-                now=now,
-                error_code="PACKAGE_SESSION_MISMATCH",
-                error_message="uploaded package capture_session_id does not match transfer request",
-            )
-            raise ValueError("package capture_session_id mismatch")
-        updated = RemotePackageTransferRequest(
-            id=received.id,
-            client_id=received.client_id,
-            device_id=received.device_id,
-            target_inventory_id=received.target_inventory_id,
-            source_capture_session_id=received.source_capture_session_id,
-            source_export_id=received.source_export_id,
-            idempotency_key=received.idempotency_key,
-            status="preview_ready",
-            expires_at=received.expires_at,
-            created_at=received.created_at,
-            updated_at=now,
-            source_inventory_id=received.source_inventory_id,
             package_id=package.id,
             server_export_id=package.export_id,
-            created_by_user_id=received.created_by_user_id,
+            created_by_user_id=working.created_by_user_id,
         )
         self._repo.save_transfer(updated)
         return updated, package

@@ -21,6 +21,7 @@ import {
   confirmRemotePackageTransfer,
   createRemotePackageTransfer,
   getRemotePackageTransfer,
+  getRemotePackageTransferPackagePreview,
   listRaspberryScannerDevices,
   registerRaspberryScannerDevice,
   revokeRaspberryScannerDevice,
@@ -35,12 +36,21 @@ export interface RaspberryScannerDevicesModuleProps {
   inventories: InventoryListItem[];
 }
 
+type ConflictPolicy = 'SKIP' | 'REJECT';
+
 type CatalogPackage = {
   capture_session_id?: string;
   export_id?: string;
   inventory_id?: string;
   upload_state?: string;
   zip_available?: boolean;
+};
+
+type CatalogInventoryRow = {
+  id?: string;
+  inventory_id?: string;
+  name?: string;
+  status?: string;
 };
 
 export default function RaspberryScannerDevicesModule({
@@ -58,6 +68,7 @@ export default function RaspberryScannerDevicesModule({
   const [registerDeviceId, setRegisterDeviceId] = useState('');
   const [registerDisplayName, setRegisterDisplayName] = useState('');
   const [issuedToken, setIssuedToken] = useState<string | null>(null);
+  const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('SKIP');
 
   const devicesQuery = useQuery({
     queryKey: [...queryKeys.clients.detail(clientId), 'raspberry-devices'],
@@ -71,6 +82,18 @@ export default function RaspberryScannerDevicesModule({
     queryFn: () => getRemotePackageTransfer(clientId, activeTransferId!),
     enabled: Boolean(activeTransferId),
     refetchInterval: 3000,
+  });
+
+  const transfer = transferQuery.data;
+
+  const previewQuery = useQuery({
+    queryKey: [
+      ...queryKeys.clients.detail(clientId),
+      'remote-transfer-preview',
+      activeTransferId ?? '',
+    ],
+    queryFn: () => getRemotePackageTransferPackagePreview(clientId, activeTransferId!),
+    enabled: Boolean(activeTransferId) && transfer?.status === 'preview_ready',
   });
 
   const selectedDevice = useMemo(
@@ -89,6 +112,29 @@ export default function RaspberryScannerDevicesModule({
       (p) => `${p.capture_session_id}:${p.export_id}` === selectedPackageKey
     );
   }, [packageOptions, selectedPackageKey]);
+
+  const catalogInventoryById = useMemo(() => {
+    const raw = selectedDevice?.catalog?.inventories;
+    const map = new Map<string, CatalogInventoryRow>();
+    if (!Array.isArray(raw)) return map;
+    for (const row of raw) {
+      if (typeof row !== 'object' || row === null) continue;
+      const inv = row as CatalogInventoryRow;
+      const id = String(inv.inventory_id ?? inv.id ?? '').trim();
+      if (id) map.set(id, inv);
+    }
+    return map;
+  }, [selectedDevice?.catalog?.inventories]);
+
+  const formatSourceInventoryLabel = (inventoryId?: string | null) => {
+    const id = (inventoryId ?? '').trim();
+    if (!id) return t('common.notAvailable');
+    const row = catalogInventoryById.get(id);
+    if (row?.status === 'local_provisional') {
+      return t('raspberryScanner.provisionalInventory', { id, name: row.name ?? id });
+    }
+    return row?.name ? `${row.name} (${id})` : id;
+  };
 
   const requestMutation = useMutation({
     mutationFn: async () => {
@@ -148,7 +194,10 @@ export default function RaspberryScannerDevicesModule({
   });
 
   const confirmMutation = useMutation({
-    mutationFn: () => confirmRemotePackageTransfer(clientId, activeTransferId!, { conflict_policy: 'SKIP' }),
+    mutationFn: () =>
+      confirmRemotePackageTransfer(clientId, activeTransferId!, {
+        conflict_policy: conflictPolicy,
+      }),
     onSuccess: async () => {
       setError(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.clients.detail(clientId) });
@@ -156,7 +205,10 @@ export default function RaspberryScannerDevicesModule({
     onError: (err) => setError(resolveApiErrorMessage(err, 'raspberryScanner.remoteImport.confirmError')),
   });
 
-  const transfer = transferQuery.data;
+  const provisionalSourceInventoryId = selectedPackage?.inventory_id?.trim() ?? '';
+  const isProvisionalPackage =
+    Boolean(provisionalSourceInventoryId) &&
+    !inventories.some((inv) => inv.id === provisionalSourceInventoryId);
 
   return (
     <SectionCard title={t('raspberryScanner.title')}>
@@ -232,7 +284,7 @@ export default function RaspberryScannerDevicesModule({
                   const key = `${pkg.capture_session_id}:${pkg.export_id}`;
                   return (
                     <MenuItem key={key} value={key} disabled={!pkg.zip_available}>
-                      {pkg.export_id} · {pkg.inventory_id} ({pkg.upload_state})
+                      {pkg.export_id} · {formatSourceInventoryLabel(pkg.inventory_id)} ({pkg.upload_state})
                     </MenuItem>
                   );
                 })}
@@ -258,6 +310,31 @@ export default function RaspberryScannerDevicesModule({
             </Select>
           </FormControl>
 
+          {isProvisionalPackage ? (
+            <Alert severity="info">
+              {t('raspberryScanner.remoteImport.provisionalInventory', {
+                inventoryId: provisionalSourceInventoryId,
+              })}
+            </Alert>
+          ) : null}
+
+          {transfer?.status === 'preview_ready' ? (
+            <FormControl fullWidth size="small">
+              <InputLabel id="remote-conflict-policy-label">
+                {t('inventory.import_package.conflict_policy')}
+              </InputLabel>
+              <Select
+                labelId="remote-conflict-policy-label"
+                label={t('inventory.import_package.conflict_policy')}
+                value={conflictPolicy}
+                onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
+              >
+                <MenuItem value="SKIP">{t('inventory.import_package.conflict_skip')}</MenuItem>
+                <MenuItem value="REJECT">{t('inventory.import_package.conflict_reject')}</MenuItem>
+              </Select>
+            </FormControl>
+          ) : null}
+
           <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
             <Button
               variant="contained"
@@ -270,13 +347,29 @@ export default function RaspberryScannerDevicesModule({
               <Button
                 variant="outlined"
                 color="primary"
-                disabled={confirmMutation.isPending}
+                disabled={confirmMutation.isPending || previewQuery.isLoading}
                 onClick={() => confirmMutation.mutate()}
               >
                 {t('raspberryScanner.confirmImport')}
               </Button>
             ) : null}
           </Stack>
+
+          {previewQuery.isLoading ? <LoadingBlock /> : null}
+          {previewQuery.data?.csv_import ? (
+            <Alert severity="info">
+              {t('inventory.import_package.preview_ready', {
+                exportId: previewQuery.data.export_id,
+                valid: previewQuery.data.csv_import.valid_rows,
+                total: previewQuery.data.csv_import.total_rows,
+                rejected: previewQuery.data.csv_import.rejected_rows,
+                photos: previewQuery.data.included_photo_count,
+              })}
+            </Alert>
+          ) : null}
+          {previewQuery.isError ? (
+            <ErrorAlert error={previewQuery.error} />
+          ) : null}
 
           {transfer ? (
             <Alert severity={transfer.status === 'failed' ? 'error' : 'info'}>

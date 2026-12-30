@@ -80,6 +80,17 @@ export async function getRemotePackageTransfer(
   );
 }
 
+export async function getRemotePackageTransferPackagePreview(
+  clientId: string,
+  transferId: string,
+  signal?: AbortSignal
+): Promise<LocalInventoryPackageResponse> {
+  return apiRequestJson(
+    `${clientBase(clientId)}/remote-package-transfers/${encodeURIComponent(transferId)}/package-preview`,
+    { signal }
+  );
+}
+
 export async function confirmRemotePackageTransfer(
   clientId: string,
   transferId: string,

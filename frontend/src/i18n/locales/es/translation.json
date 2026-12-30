@@ -3197,6 +3197,7 @@
     "registerDevice": "Registrar dispositivo",
     "revokeDevice": "Revocar dispositivo",
     "serverExportId": "Export en servidor",
+    "provisionalInventory": "Inventario local provisional {{name}} ({{id}})",
     "deviceTokenOnce": "Copiá este token de dispositivo ahora (se muestra una sola vez): {{token}}",
     "register": {
       "deviceId": "ID de dispositivo",
@@ -3206,7 +3207,10 @@
       "missingSelection": "Seleccioná dispositivo y paquete",
       "missingInventory": "Seleccioná el inventario destino",
       "requestError": "No se pudo solicitar la importación remota",
-      "confirmError": "No se pudo confirmar la importación remota"
+      "confirmError": "No se pudo confirmar la importación remota",
+      "provisionalInventory": "El paquete referencia el inventario solo en Raspberry {{inventoryId}}. Elegí un inventario destino en la web antes de importar.",
+      "previewTitle": "Vista previa en staging",
+      "previewSummary": "Inventario {{inventoryId}} · sesión {{sessionId}} · {{rowCount}} filas · {{photoCount}} fotos · {{rawEvents}} eventos RAW"
     }
   }
 }

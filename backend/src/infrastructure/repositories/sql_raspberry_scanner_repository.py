@@ -345,22 +345,12 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
     ) -> RemotePackageTransferRequest | None:
         with sql_repository_cursor(self._client) as cursor:
             cursor.execute(
-                f"""
-                {_TRANSFER_SELECT}
-                WHERE id = ? AND status = ? AND expires_at > ?
-                """,
-                (transfer_id, expected_status, now),
-            )
-            row = cursor.fetchone()
-            if row is None:
-                return None
-            cursor.execute(
                 """
                 UPDATE remote_package_transfer_requests
                 SET status = ?, updated_at = ?
-                WHERE id = ? AND status = ?
+                WHERE id = ? AND status = ? AND expires_at > ?
                 """,
-                (new_status, now, transfer_id, expected_status),
+                (new_status, now, transfer_id, expected_status, now),
             )
             if int(cursor.rowcount or 0) != 1:
                 return None

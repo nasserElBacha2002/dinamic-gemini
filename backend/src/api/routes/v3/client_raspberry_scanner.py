@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
+from src.api.deps.imports import get_get_local_inventory_package_use_case
 from src.api.deps.raspberry_scanner import (
     get_confirm_remote_package_transfer_use_case,
     get_create_remote_package_transfer_use_case,
@@ -29,6 +30,9 @@ from src.api.schemas.raspberry_scanner_schemas import (
 )
 from src.application.dto.access_principal import AccessPrincipal
 from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
+from src.application.use_cases.inventories.manage_local_inventory_package import (
+    GetLocalInventoryPackage,
+)
 from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     ConfirmRemotePackageTransferCommand,
     ConfirmRemotePackageTransferUseCase,
@@ -52,29 +56,11 @@ router = APIRouter(tags=["clients-v3-raspberry"])
 def _catalog_for_client_view(
     catalog: dict[str, Any] | None, *, client_id: str
 ) -> dict[str, Any] | None:
-    if catalog is None:
-        return None
-    cid = client_id.strip()
-    catalog_client = str(catalog.get("client_id") or cid).strip()
-    if catalog_client != cid:
-        return {"client_id": cid, "inventories": [], "packages": []}
-    inventories_raw = catalog.get("inventories")
-    packages_raw = catalog.get("packages")
-    inventories = (
-        [
-            entry
-            for entry in inventories_raw
-            if isinstance(entry, dict) and str(entry.get("client_id") or cid).strip() in {"", cid}
-        ]
-        if isinstance(inventories_raw, list)
-        else []
+    from src.application.services.raspberry_device_catalog import (
+        sanitize_device_catalog_for_client,
     )
-    packages = (
-        [entry for entry in packages_raw if isinstance(entry, dict)]
-        if isinstance(packages_raw, list)
-        else []
-    )
-    return {"client_id": cid, "inventories": inventories, "packages": packages}
+
+    return sanitize_device_catalog_for_client(catalog, client_id=client_id)
 
 
 def _online_grace() -> timedelta:
@@ -256,6 +242,44 @@ def get_remote_package_transfer(
     if transfer is None or transfer.client_id != client_id.strip():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="transfer not found")
     return _transfer_response(transfer)
+
+
+@router.get(
+    "/{client_id}/remote-package-transfers/{transfer_id}/package-preview",
+    response_model=LocalInventoryPackageResponse,
+    summary="Read staged package preview for a remote transfer",
+)
+def get_remote_package_transfer_package_preview(
+    client_id: str,
+    transfer_id: str,
+    _principal: AccessPrincipal = Depends(require_client_scope),
+    repo: RaspberryScannerRepository = Depends(get_raspberry_scanner_repo),
+    get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
+) -> LocalInventoryPackageResponse:
+    from src.api.routes.v3.local_inventory_packages import _response as package_response
+
+    transfer = repo.get_transfer_by_id(transfer_id.strip())
+    if transfer is None or transfer.client_id != client_id.strip():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="transfer not found")
+    if transfer.status not in {"preview_ready", "confirmed"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="transfer has no preview package available",
+        )
+    if not transfer.package_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="preview package missing",
+        )
+    try:
+        package = get_package.execute(
+            inventory_id=transfer.target_inventory_id,
+            package_id=transfer.package_id,
+        )
+    except Exception as exc:
+        reraise_if_mapped(exc)
+        raise
+    return package_response(package, duplicate=False)
 
 
 @router.post(

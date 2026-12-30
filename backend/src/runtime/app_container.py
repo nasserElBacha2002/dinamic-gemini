@@ -44,6 +44,7 @@ from src.application.ports.position_materialization_unit_of_work import (
 from src.application.ports.preliminary_detection_reconciliation_repository import (
     PreliminaryDetectionReconciliationRepository,
 )
+from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
 from src.application.ports.repositories import (
     AisleRepository,
     ClientRepository,
@@ -296,7 +297,7 @@ class AppContainer:
         self._local_csv_import_repo: LocalCsvImportRepository | None = None
         self._local_csv_result_writer = None
         self._local_inventory_package_repo = None
-        self._raspberry_scanner_repo = None
+        self._raspberry_scanner_repo: RaspberryScannerRepository | None = None
         self._client_repo: ClientRepository | None = None
         self._client_supplier_repo: ClientSupplierRepository | None = None
         self._aisle_repo: AisleRepository | None = None
@@ -902,7 +903,7 @@ class AppContainer:
         )
         return self._local_inventory_package_repo
 
-    def get_raspberry_scanner_repo(self):
+    def get_raspberry_scanner_repo(self) -> RaspberryScannerRepository:
         if self._raspberry_scanner_repo is not None:
             return self._raspberry_scanner_repo
         self._raspberry_scanner_repo = build_raspberry_scanner_repository(
