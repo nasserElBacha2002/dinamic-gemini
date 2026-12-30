@@ -255,6 +255,20 @@ def build_scan_semantics(
     )
 
 
+def _coerce_quantity(raw: object) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and raw.is_integer():
+        return int(raw)
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return None
+
+
 def products_from_snapshot(snapshot_json: str | None) -> list[dict[str, object]]:
     if not snapshot_json:
         return []
@@ -269,8 +283,7 @@ def products_from_snapshot(snapshot_json: str | None) -> list[dict[str, object]]
         return []
     label_id = str(item.get("label_id") or "").strip()
     sku = str(item.get("sku") or item.get("internal_code") or "").strip()
-    qty = item.get("quantity")
-    quantity = int(qty) if isinstance(qty, int) else None
+    quantity = _coerce_quantity(item.get("quantity"))
     if not label_id and not sku:
         return []
     return [

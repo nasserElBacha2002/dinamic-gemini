@@ -4,9 +4,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +18,13 @@ sys.modules.setdefault("pyodbc", types.ModuleType("pyodbc"))
 
 from camera import FakeCamera
 from capture import CaptureService
-from capture_session_store import CaptureSessionStore, PhotoCaptureRecord
+from capture_session_store import (
+    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    PHOTO_ASSOCIATION_PERSIST_FAILED,
+    CaptureSessionStore,
+    PhotoCaptureRecord,
+)
+from unittest.mock import patch
 from scanner_service import Reading
 from session_package_export import (
     SessionPackageExportContext,
@@ -98,6 +106,115 @@ class SessionPackageExportTests(unittest.TestCase):
             inventory_id="inventory-1",
             aisle_id="aisle-1",
             device_id="device-rpi-1",
+        )
+
+    def test_manifest_exports_late_photo_association_fields(self) -> None:
+        export_dir = self.root / "exports-late"
+        store = CaptureSessionStore(self.root / "sessions-late")
+        photos_root = self.root / "photos-late"
+        capture = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(delay_seconds=0.12),
+            session_store=store,
+            photos_root=photos_root,
+            photo_late_association_threshold_ms=5.0,
+        )
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=2
+        )
+        capture.start("A1")
+        capture.record(
+            replace(position_reading(1), received_at_monotonic=time.monotonic())
+        )
+        capture.record(item_reading(2, valid))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        photo = capture.snapshot()["photos"][0]
+        self.assertEqual(photo["association_state"], PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT)
+        capture.finish()
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        with zipfile.ZipFile(result.zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        late_entries = [
+            e
+            for e in manifest["photos"]
+            if e.get("association_state") == PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT
+        ]
+        self.assertGreaterEqual(len(late_entries), 1)
+        self.assertIn("photo_timing", late_entries[0])
+
+    def test_missing_photos_manifest_includes_persist_failed_association(self) -> None:
+        export_dir = self.root / "exports-pf"
+        store = CaptureSessionStore(self.root / "sessions-pf")
+        photos_root = self.root / "photos-pf"
+        capture = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        real_save = store.save
+
+        def flaky_save(state) -> None:
+            if any(
+                photo.photo_sha256
+                and (
+                    photo.status == "COMPLETE"
+                    or photo.association_state == PHOTO_ASSOCIATION_PERSIST_FAILED
+                )
+                for photo in state.photos
+            ):
+                raise OSError("disk full")
+            real_save(state)
+
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=2
+        )
+        capture.start("A1")
+        with patch.object(store, "save", side_effect=flaky_save):
+            capture.record(
+                replace(position_reading(1), received_at_monotonic=time.monotonic())
+            )
+            capture.record(item_reading(2, valid))
+            capture.wait_for_photo_pipeline_idle()
+        session_id = capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        photo = store.load_session(session_id)
+        assert photo is not None
+        self.assertEqual(photo.photos[0].association_state, PHOTO_ASSOCIATION_PERSIST_FAILED)
+        photos_dir = photos_root / session_id
+        self.assertTrue(any(photos_dir.iterdir()))
+        capture.finish()
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        with zipfile.ZipFile(result.zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        missing = manifest.get("missing_photos") or []
+        persist_rows = [
+            row
+            for row in missing
+            if row.get("association_state") == PHOTO_ASSOCIATION_PERSIST_FAILED
+        ]
+        self.assertGreaterEqual(len(persist_rows), 1)
+        self.assertTrue(
+            any(
+                "metadata_persist_failed" in str(row.get("error"))
+                for row in persist_rows
+            )
         )
 
     def test_finished_session_generates_zip_parsed_by_backend(self) -> None:
@@ -236,6 +353,78 @@ class SessionPackageExportTests(unittest.TestCase):
                 context=self.context,
             )
         self.assertEqual(ctx.exception.code, "EXPORT_PHOTO_SHA_MISMATCH")
+
+    def test_manifest_includes_frozen_session_binding(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.selection = {
+            **session.selection,
+            "capture_bundle_revision": "revision-a",
+            "capture_inventory_context_revision": "inv-context-rev-1",
+            "capture_freeze_generation": 1,
+        }
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        with zipfile.ZipFile(result.zip_path, "r") as zf:
+            manifest = json.loads(zf.read("manifest.json"))
+        self.assertEqual(manifest["freeze_id"], "inv-context-rev-1")
+        self.assertEqual(manifest["freeze_generation"], 1)
+
+    def test_export_failed_session_restored_after_service_restart(self) -> None:
+        export_dir = self.root / "exports-recover"
+        store = CaptureSessionStore(self.root / "sessions-recover")
+        photos_root = self.root / "photos-recover"
+        capture = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        valid = build_product_label_payload(
+            label_id="A1B2C3D4E5", internal_code="SKU", quantity=2
+        )
+        capture.start("A1")
+        capture.record(position_reading(1))
+        capture.record(item_reading(2, valid))
+        capture.wait_for_photo_pipeline_idle()
+        session_id = capture.snapshot()["capture_session_id"]
+        assert isinstance(session_id, str)
+        capture.finish()
+        capture.mark_export_failed("PACKAGE_EXPORT_FAILED: simulated")
+        reloaded = CaptureService(
+            FakeRecognition(),
+            export_dir,
+            camera=FakeCamera(),
+            session_store=store,
+            photos_root=photos_root,
+        )
+        snapshot = reloaded.snapshot()
+        self.assertEqual(snapshot["state"], "EXPORT_FAILED")
+        self.assertEqual(snapshot["capture_session_id"], session_id)
+
+    def test_export_failed_session_state_is_exportable(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        session = store.load_session(session_id)
+        assert session is not None
+        session.state = "EXPORT_FAILED"
+        store.save(session)
+        result = export_finished_session_package(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+        )
+        self.assertTrue(result.zip_path.is_file())
+
     def test_active_session_not_exported(self) -> None:
         install_test_inventory_context(self.root)
         store = CaptureSessionStore(self.root / "sessions")

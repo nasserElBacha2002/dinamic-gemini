@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +19,7 @@ from inventory_backend_client import (
     inventory_backend_client_from_environment,
 )
 from package_upload_store import PackageUploadRecord, PackageUploadStore, UploadState
+from raw_capture_store import RawCaptureEventStore
 from session_package_export import (
     SessionPackageExportContext,
     SessionPackageExportError,
@@ -146,6 +149,89 @@ def package_export_directory_from_environment(
     return export_directory / "packages"
 
 
+def raw_event_store_from_environment(
+    session_store: CaptureSessionStore,
+    device_id: str,
+) -> RawCaptureEventStore:
+    """Locate the DIN-734 RAW store without changing app.py wiring.
+
+    Matches ``app.py``: ``DINAMIC_RAW_CAPTURE_DIRECTORY`` or
+    ``<sessions parent>/raw-capture-events``.
+    """
+    raw = os.environ.get("DINAMIC_RAW_CAPTURE_DIRECTORY")
+    if raw and raw.strip():
+        root = Path(raw.strip())
+    else:
+        root = session_store.root.parent / "raw-capture-events"
+    return RawCaptureEventStore(root, device_id)
+
+
+def _reconcile_orphan_zip_record(
+    *,
+    output_directory: Path,
+    capture_session_id: str,
+    context: SessionPackageExportContext,
+    upload_store: PackageUploadStore,
+) -> PackageUploadRecord | None:
+    """Recover export identity when a valid ZIP exists on disk but state file is missing."""
+    if not output_directory.is_dir():
+        return None
+    candidates = sorted(
+        output_directory.glob("*.zip"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    for zip_path in candidates:
+        try:
+            with zipfile.ZipFile(zip_path) as zf:
+                raw_manifest = zf.read("manifest.json")
+        except (OSError, KeyError, zipfile.BadZipFile):
+            continue
+        try:
+            manifest = json.loads(raw_manifest.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if str(manifest.get("capture_session_id") or "").strip() != capture_session_id:
+            continue
+        export_id = str(manifest.get("export_id") or "").strip()
+        if not export_id:
+            continue
+        exported_at_raw = manifest.get("exported_at")
+        exported_at = (
+            str(exported_at_raw).strip()
+            if exported_at_raw is not None and str(exported_at_raw).strip()
+            else None
+        )
+        csv_checksum = manifest.get("csv_checksum_sha256") or manifest.get(
+            "checksum_sha256"
+        )
+        package_checksum = manifest.get("package_checksum_sha256")
+        inventory_id = str(manifest.get("inventory_id") or context.inventory_id)
+        aisle_id = str(manifest.get("aisle_id") or context.aisle_id)
+        record = PackageUploadRecord(
+            capture_session_id=capture_session_id,
+            export_id=export_id,
+            inventory_id=inventory_id,
+            aisle_id=aisle_id,
+            zip_path=str(zip_path),
+            state="EXPORTED",
+            package_id=None,
+            error=None,
+            previewed_at=None,
+            confirmed_at=None,
+            exported_at=exported_at,
+            csv_checksum_sha256=(
+                str(csv_checksum).strip().lower() if csv_checksum else None
+            ),
+            package_checksum_sha256=(
+                str(package_checksum).strip().lower() if package_checksum else None
+            ),
+        )
+        upload_store.save(record)
+        return record
+    return None
+
+
 def package_upload_store_from_environment(export_directory: Path) -> PackageUploadStore:
     root = export_directory.parent / "package-uploads"
     raw = os.environ.get("DINAMIC_PACKAGE_UPLOAD_STATE_DIRECTORY")
@@ -165,6 +251,13 @@ def ensure_session_package_exported(
 ) -> SessionPackageExportOutcome:
     with _session_operation_lock(capture_session_id):
         record = upload_store.load(capture_session_id)
+        if record is None:
+            record = _reconcile_orphan_zip_record(
+                output_directory=output_directory,
+                capture_session_id=capture_session_id,
+                context=context,
+                upload_store=upload_store,
+            )
         if record is not None:
             zip_path = Path(record.zip_path)
             if zip_path.is_file():
@@ -179,6 +272,20 @@ def ensure_session_package_exported(
                 raise PackageUploadError(
                     "EXPORT_RECOVERY_LOCKED",
                     "ZIP missing after preview/confirm; cannot rebuild export identity",
+                )
+            reconciled = _reconcile_orphan_zip_record(
+                output_directory=output_directory,
+                capture_session_id=capture_session_id,
+                context=context,
+                upload_store=upload_store,
+            )
+            if reconciled is not None and Path(reconciled.zip_path).is_file():
+                return SessionPackageExportOutcome(
+                    export_id=reconciled.export_id,
+                    zip_path=Path(reconciled.zip_path),
+                    capture_session_id=capture_session_id,
+                    reused_existing_zip=True,
+                    upload_state=reconciled.state,
                 )
             export_id = record.export_id
             exported_at = record.exported_at
@@ -201,6 +308,9 @@ def ensure_session_package_exported(
                 exported_at=exported_at,
                 expected_csv_checksum_sha256=expected_csv,
                 expected_package_checksum_sha256=expected_package,
+                raw_event_store=raw_event_store_from_environment(
+                    session_store, context.device_id
+                ),
             )
         except SessionPackageExportError as exc:
             raise PackageUploadError(exc.code, str(exc)) from exc

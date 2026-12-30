@@ -8,7 +8,16 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from capture_session_store import CaptureSessionState, PhotoCaptureRecord
+from capture_session_store import (
+    PHOTO_ASSOCIATION_COMPLETE,
+    PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT,
+    CaptureSessionState,
+    PhotoCaptureRecord,
+)
+
+_CSV_PRODUCTIVE_REJECTED_ASSOCIATION = frozenset(
+    {PHOTO_ASSOCIATION_LATE_POTENTIALLY_INCORRECT}
+)
 from local_package_contract import LOCAL_CSV_HEADERS, LOCAL_CSV_SCHEMA_VERSION
 from scan_semantics import (
     ScanSemantics,
@@ -130,9 +139,69 @@ def _products_for_semantics(semantics: ScanSemantics) -> list[dict[str, object]]
     ]
 
 
+def _photo_association_confirmed(photo: PhotoCaptureRecord) -> bool:
+    state = (photo.association_state or "").strip()
+    return state == PHOTO_ASSOCIATION_COMPLETE
+
+
+def _photo_requires_review(photo: PhotoCaptureRecord) -> bool:
+    if not _photo_association_confirmed(photo):
+        return True
+    if photo.error:
+        return True
+    return False
+
+
+def _csv_detection_fields_for_photo(photo: PhotoCaptureRecord) -> dict[str, str]:
+    """Map photo association to productive CSV detection contract (backend parser).
+
+    Only late/unconfirmed *correlation* is audit-only (``REJECTED``). Photo pipeline
+   failures and legacy rows without association stay importable with ``requires_review``.
+    """
+    association = (photo.association_state or "").strip()
+    if association in _CSV_PRODUCTIVE_REJECTED_ASSOCIATION:
+        return {
+            "detection_status": "REJECTED",
+            "requires_review": "true",
+            "error_code": "PHOTO_ASSOCIATION_LATE",
+        }
+    if _photo_association_confirmed(photo) and not photo.error:
+        return {
+            "detection_status": "RESOLVED",
+            "requires_review": "false",
+            "error_code": "",
+        }
+    requires_review = _photo_requires_review(photo)
+    error_code = ""
+    if photo.error:
+        error_code = photo.error.split(":", 1)[0].strip() or photo.error.strip()
+    elif association:
+        error_code = association
+    elif photo.status == "PHOTO_FAILED":
+        error_code = "PHOTO_FAILED"
+    return {
+        "detection_status": "RESOLVED",
+        "requires_review": "true" if requires_review else "false",
+        "error_code": error_code,
+    }
+
+
+def _quantity_status_for_product(quantity: object | None) -> str:
+    if quantity is None:
+        return "MISSING"
+    return "PRESENT"
+
+
 def _is_audit_only_scan(photo: PhotoCaptureRecord, semantics: ScanSemantics) -> bool:
     error = photo.error or ""
-    return error.startswith("scan_")
+    if error.startswith("scan_"):
+        return True
+    return semantics.classification in {
+        "REJECTED",
+        "UNKNOWN",
+        "AMBIGUOUS",
+        "TECHNICAL_ERROR",
+    }
 
 
 def _is_position_photo(semantics: ScanSemantics) -> bool:
@@ -158,6 +227,7 @@ def build_local_csv_rows(
     device_id: str,
     export_id: str | None = None,
     exported_at: str | None = None,
+    allow_empty: bool = False,
 ) -> LocalCsvBuildResult:
     export_id_value = export_id or str(uuid.uuid4())
     exported_at_value = exported_at or _utc_now_iso()
@@ -240,11 +310,9 @@ def build_local_csv_rows(
             "label_id": "",
             "quantity": "",
             "quantity_status": "",
-            "detection_status": "RESOLVED",
             "source": "",
-            "requires_review": "false",
-            "error_code": "",
-            "notes": "",
+            "notes": photo.error or "",
+            **_csv_detection_fields_for_photo(photo),
         }
 
         if _is_position_photo(semantics) and not _products_for_semantics(semantics):
@@ -302,13 +370,26 @@ def build_local_csv_rows(
                     "internal_code": internal_code,
                     "label_id": label_id,
                     "quantity": str(quantity) if quantity is not None else "",
-                    "quantity_status": "PRESENT" if quantity is not None else "PRESENT",
+                    "quantity_status": _quantity_status_for_product(quantity),
                     "source": "LOCAL_CODE_SCAN",
                 }
             )
 
     if not rows:
-        raise ValueError("PACKAGE_EXPORT_EMPTY")
+        if not allow_empty:
+            raise ValueError("PACKAGE_EXPORT_EMPTY")
+        csv_text = build_csv_document(rows)
+        return LocalCsvBuildResult(
+            export_id=export_id_value,
+            exported_at=exported_at_value,
+            csv_text=csv_text,
+            csv_checksum_sha256=_sha256_hex(csv_text),
+            row_count=0,
+            product_result_count=0,
+            position_event_count=0,
+            rejected_detection_count=0,
+            rows=tuple(),
+        )
     product_rows = [
         r
         for r in rows
@@ -317,7 +398,7 @@ def build_local_csv_rows(
         and (r["internal_code"].strip() or r["label_id"].strip())
     ]
     rejected_rows = [r for r in rows if r["detection_status"] == "REJECTED"]
-    if not product_rows and not rejected_rows:
+    if not product_rows and not rejected_rows and not allow_empty:
         raise ValueError("PACKAGE_EXPORT_NO_PRODUCTS")
 
     csv_text = build_csv_document(rows)

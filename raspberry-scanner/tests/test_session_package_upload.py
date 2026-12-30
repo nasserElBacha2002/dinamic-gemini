@@ -16,6 +16,7 @@ from inventory_backend_client import (
     PackageApiResponse,
     _multipart_zip_body,
 )
+from inventory_context_fixture import install_test_inventory_context
 from package_upload_store import PackageUploadRecord, PackageUploadStore
 from session_package_export import SessionPackageExportContext
 from session_package_upload import (
@@ -24,9 +25,7 @@ from session_package_upload import (
     export_context_for_session,
     upload_session_package,
 )
-from inventory_context_fixture import install_test_inventory_context
 from test_session_package_export import build_finished_session
-from package_upload_store import PackageUploadRecord
 
 
 class RecordingBackendClient:
@@ -383,6 +382,35 @@ class SessionPackageUploadTests(unittest.TestCase):
         self.assertEqual(record.package_id, "pkg-1")
         self.assertIsNotNone(record.confirmed_at)
 
+    def test_reexport_reconciles_orphan_zip_without_upload_record(self) -> None:
+        _, store, photos_root, session_id = build_finished_session(self.root)
+        first = ensure_session_package_exported(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+            upload_store=self.upload_store,
+        )
+        record_path = self.upload_store._path_for_session(session_id)
+        if record_path.is_file():
+            record_path.unlink()
+        self.assertIsNone(self.upload_store.load(session_id))
+        second = ensure_session_package_exported(
+            session_store=store,
+            photos_root=photos_root,
+            output_directory=self.out,
+            capture_session_id=session_id,
+            context=self.context,
+            upload_store=self.upload_store,
+        )
+        self.assertTrue(second.reused_existing_zip)
+        self.assertEqual(first.export_id, second.export_id)
+        self.assertEqual(first.zip_path, second.zip_path)
+        reconciled = self.upload_store.load(session_id)
+        assert reconciled is not None
+        self.assertEqual(reconciled.export_id, first.export_id)
+
     def test_reexport_reuses_zip_and_export_id(self) -> None:
         _, store, photos_root, session_id = build_finished_session(self.root)
         first = ensure_session_package_exported(
@@ -561,8 +589,12 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         except ModuleNotFoundError as exc:
             self.skipTest(f"NOT_RUN: backend integration deps unavailable: {exc}")
 
+        from session_package_export import export_finished_session_package
         from src.application.services.aisle_source_asset_materializer import (
             AisleSourceAssetMaterializer,
+        )
+        from src.application.services.dinamic_scanner_aisle_resolver import (
+            DinamicScannerAisleResolver,
         )
         from src.application.services.inventory_status_reconciler import (
             InventoryStatusReconciler,
@@ -573,6 +605,7 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         from src.application.services.product_labels.issued_product_label_resolver import (
             IssuedProductLabelResolver,
         )
+        from src.application.use_cases.aisles.create_aisle import CreateAisleUseCase
         from src.domain.aisle.entities import Aisle, AisleStatus
         from src.domain.inventory.entities import Inventory, InventoryStatus
         from src.infrastructure.repositories.local_csv_inventory_result_writer import (
@@ -580,6 +613,12 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         )
         from src.infrastructure.repositories.memory_aisle_repository import (
             MemoryAisleRepository,
+        )
+        from src.infrastructure.repositories.memory_client_repository import (
+            MemoryClientRepository,
+        )
+        from src.infrastructure.repositories.memory_client_supplier_repository import (
+            MemoryClientSupplierRepository,
         )
         from src.infrastructure.repositories.memory_inventory_counted_product_label_repository import (
             MemoryInventoryCountedProductLabelRepository,
@@ -605,7 +644,6 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         from src.infrastructure.repositories.memory_source_asset_repository import (
             MemorySourceAssetRepository,
         )
-        from session_package_export import export_finished_session_package
 
         root = Path(tempfile.mkdtemp())
         out = root / "packages"
@@ -634,12 +672,13 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         class MemoryArtifactStorage:
             def put_object(self, key: str, file_obj, content_type: str):
                 data = file_obj.read()
+                mime = content_type
 
                 class Stored:
                     storage_provider = "local"
                     storage_bucket = None
                     storage_key = key
-                    content_type = content_type
+                    content_type = mime
                     file_size_bytes = len(data)
                     etag = "etag"
 
@@ -680,6 +719,7 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         preview_uc = PreviewLocalInventoryPackage(
             inventory_repo=inventory_repo,
             aisle_repo=aisle_repo,
+            client_repo=MemoryClientRepository(),
             csv_import_repo=csv_repo,
             package_repo=package_repo,
             csv_preview=csv_preview,
@@ -711,12 +751,32 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         )
         position_repo = MemoryPositionRepository()
         product_repo = MemoryProductRecordRepository()
+        supplier_repo = MemoryClientSupplierRepository()
+        status_reconciler = InventoryStatusReconciler(
+            inventory_repo=inventory_repo,
+            aisle_repo=aisle_repo,
+            clock=clock,
+        )
+        aisle_resolver = DinamicScannerAisleResolver(
+            inventory_repo=inventory_repo,
+            aisle_repo=aisle_repo,
+            client_supplier_repo=supplier_repo,
+            create_aisle=CreateAisleUseCase(
+                inventory_repo=inventory_repo,
+                aisle_repo=aisle_repo,
+                client_supplier_repo=supplier_repo,
+                clock=clock,
+                status_reconciler=status_reconciler,
+            ),
+        )
         confirm_uc = ConfirmLocalInventoryPackage(
             package_repo=package_repo,
+            csv_import_repo=csv_repo,
             result_writer=writer,
             materializer=materializer,
             aisle_repo=aisle_repo,
             inventory_repo=inventory_repo,
+            aisle_resolver=aisle_resolver,
             clock=clock,
             enabled=True,
             position_materializer=LocalCsvPositionMaterializer(
@@ -738,7 +798,7 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
         self.assertFalse(duplicate)
         self.assertEqual(confirmed.status, "CONFIRMED")
 
-        ensure_session_package_exported(
+        export_outcome = ensure_session_package_exported(
             session_store=store,
             photos_root=photos_root,
             output_directory=out,
@@ -747,8 +807,8 @@ class RaspberryPackageUseCaseIntegrationTest(unittest.TestCase):
             upload_store=upload_store,
         )
         client = RecordingBackendClient(
-            preview=_preview_response(export_id=export_result.export_id),
-            confirm=_confirm_response(export_id=export_result.export_id, duplicate=True),
+            preview=_preview_response(export_id=export_outcome.export_id),
+            confirm=_confirm_response(export_id=export_outcome.export_id, duplicate=True),
         )
         outcome = upload_session_package(
             capture_session_id=session_id,

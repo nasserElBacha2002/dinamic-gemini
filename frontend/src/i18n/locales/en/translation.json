@@ -2553,5 +2553,35 @@
     "result_status": "Status",
     "disabled_title": "Positioning labels disabled",
     "disabled_message": "This module is disabled in the current environment."
+  },
+  "raspberryScanner": {
+    "title": "Raspberry Scanner (remote)",
+    "device": "Device",
+    "package": "Finished local package",
+    "targetInventory": "Target inventory in Gemini",
+    "online": "Online",
+    "offline": "Offline",
+    "lastHeartbeat": "Last heartbeat",
+    "requestImport": "Request remote import",
+    "confirmImport": "Confirm import",
+    "transferStatus": "Transfer status: {{status}}",
+    "registerDevice": "Register device",
+    "revokeDevice": "Revoke device",
+    "serverExportId": "Server export",
+    "provisionalInventory": "Provisional local inventory {{name}} ({{id}})",
+    "deviceTokenOnce": "Copy this device token now (shown once): {{token}}",
+    "register": {
+      "deviceId": "Device ID",
+      "displayName": "Display name"
+    },
+    "remoteImport": {
+      "missingSelection": "Select a device and package",
+      "missingInventory": "Select a target inventory",
+      "requestError": "Could not request the remote import",
+      "confirmError": "Could not confirm the remote import",
+      "provisionalInventory": "Package references Raspberry-only inventory {{inventoryId}}. Choose a target web inventory (or matching provisioned one) before import.",
+      "previewTitle": "Staged preview",
+      "previewSummary": "Inventory {{inventoryId}} · session {{sessionId}} · {{rowCount}} rows · {{photoCount}} photos · {{rawEvents}} RAW events"
+    }
   }
 }

@@ -9,6 +9,32 @@ from src.domain.local_csv_import.entities import LocalCsvImport
 
 
 @dataclass(frozen=True)
+class LocalInventoryPackageRawEvent:
+    id: str
+    package_id: str
+    inventory_id: str
+    export_id: str
+    capture_session_id: str
+    event_id: str
+    sequence: int
+    scanner_sequence: int | None
+    received_at_utc: str
+    record_type: str
+    payload_bytes_b64: str
+    payload_text: str | None
+    payload_utf8_valid: bool
+    payload_sha256: str
+    transport_kind: str | None
+    transport_detail: str | None
+    classification: str | None
+    accepted: bool | None
+    capture_photo_id: str | None
+    photo_status: str
+    recognition_error: str | None
+    original_json: str
+
+
+@dataclass(frozen=True)
 class LocalInventoryPackagePhoto:
     id: str
     package_id: str
@@ -52,3 +78,15 @@ class LocalInventoryPackage:
     fencing_version: int = 0
     photos: tuple[LocalInventoryPackagePhoto, ...] = field(default_factory=tuple)
     csv_import: LocalCsvImport | None = None
+    raw_event_count: int = 0
+    raw_events_checksum_sha256: str | None = None
+    raw_events_jsonl: bytes = b""
+    raw_events: tuple[LocalInventoryPackageRawEvent, ...] = field(default_factory=tuple)
+
+
+def package_replay_identity(
+    package_checksum_sha256: str | None,
+    csv_checksum_sha256: str,
+) -> str:
+    """Checksum used to decide whether a replay of the same export_id is the same package."""
+    return package_checksum_sha256 or csv_checksum_sha256

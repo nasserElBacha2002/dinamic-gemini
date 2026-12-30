@@ -615,6 +615,17 @@ class ApiRuntimeSettings(BaseModel):
         default_factory=lambda: (os.getenv("RASPBERRY_DEVICE_TOKEN", "") or "").strip(),
         description="Shared technical secret for the Raspberry recognition-config route.",
     )
+    raspberry_device_online_grace_seconds: int = Field(
+        default_factory=lambda: max(
+            30,
+            int((os.getenv("RASPBERRY_DEVICE_ONLINE_GRACE_SECONDS") or "120").strip() or "120"),
+        ),
+        ge=30,
+        description=(
+            "Seconds after last heartbeat a registered Raspberry device is shown as online "
+            "in the web UI. Env: RASPBERRY_DEVICE_ONLINE_GRACE_SECONDS."
+        ),
+    )
     api_key: str = Field(
         default_factory=lambda: os.getenv("API_KEY", ""),
         description=(

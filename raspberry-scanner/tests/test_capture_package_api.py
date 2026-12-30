@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+import bootstrap_backend_imports  # noqa: F401
 
 from app import make_handler
 from capture import CaptureService
@@ -36,6 +37,12 @@ class FakeConfigService:
 class FakeRecognition:
     def selection(self):
         return {"selection_mode": "ALL", "client_id": "client-a", "supplier_id": None}
+
+    def capture_binding_status(self):
+        return {"capture_active": False}
+
+    def end_capture_freeze(self) -> None:
+        return None
 
 
 class CapturePackageApiTests(unittest.TestCase):
@@ -214,10 +221,29 @@ class CapturePackageApiTests(unittest.TestCase):
         self.assertEqual(status, 409)
         payload = json.loads(body.decode("utf-8"))
         self.assertEqual(payload["error"], "EXPORT_FAILED_TEST")
-        self.assertEqual(self.capture.snapshot()["state"], "EXPORT_FAILED")
+        snap = self.capture.snapshot()
+        self.assertEqual(snap["state"], "EXPORT_FAILED")
+        self.assertIsNotNone(snap.get("finished_at"))
+        self.assertIsNone(snap.get("filename"))
+        self.assertTrue((self.export_dir / "A1.txt").is_file())
         download_status, _, download_body = self._request_download()
         self.assertEqual(download_status, 404)
         self.assertIn(b"capture_download_unavailable", download_body)
+
+    def test_post_export_recovers_after_finish_package_failure(self) -> None:
+        self._start_capture_with_photos()
+        with patch(
+            "app.ensure_session_package_exported",
+            side_effect=PackageUploadError("EXPORT_FAILED_TEST", "package boom"),
+        ):
+            status, _ = self._request("POST", "/api/capture/finish")
+        self.assertEqual(status, 409)
+        self.assertEqual(self.capture.snapshot()["state"], "EXPORT_FAILED")
+        status, body = self._request("POST", "/api/capture/export")
+        self.assertEqual(status, 200)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertTrue(Path(str(payload["zip_path"])).is_file())
+        self.assertEqual(self.capture.snapshot()["state"], "FINISHED")
 
     def test_post_export_happy_path(self) -> None:
         session_id = self._finish_capture_session()

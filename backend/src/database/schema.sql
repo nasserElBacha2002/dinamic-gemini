@@ -6368,4 +6368,202 @@ END
 GO
 GO
 
+-- ----- folded from 0116_din735_package_raw_events.sql -----
+/*
+  DIN-735 — persist lossless RAW physical events from Raspberry ZIP packages.
+
+  Additive:
+  - local_inventory_packages.raw_event_count / raw_events_checksum_sha256
+  - local_inventory_package_raw_events (auditable evidence, not productive results)
+
+  Rollback: 0116_din735_package_raw_events.down.sql
+  Impact: existing packages remain valid with raw_event_count=0 and no child rows.
+*/
+
+IF COL_LENGTH(N'dbo.local_inventory_packages', N'raw_event_count') IS NULL
+BEGIN
+    ALTER TABLE dbo.local_inventory_packages
+        ADD raw_event_count INT NOT NULL
+            CONSTRAINT DF_local_inventory_packages_raw_event_count DEFAULT 0;
+END;
+GO
+
+IF COL_LENGTH(N'dbo.local_inventory_packages', N'raw_events_checksum_sha256') IS NULL
+BEGIN
+    ALTER TABLE dbo.local_inventory_packages
+        ADD raw_events_checksum_sha256 NVARCHAR(80) NULL;
+END;
+GO
+
+IF OBJECT_ID(N'dbo.local_inventory_package_raw_events', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.local_inventory_package_raw_events (
+        id VARCHAR(36) NOT NULL PRIMARY KEY,
+        package_id VARCHAR(36) NOT NULL,
+        inventory_id VARCHAR(36) NOT NULL,
+        export_id NVARCHAR(255) NOT NULL,
+        capture_session_id NVARCHAR(255) NOT NULL,
+        event_id NVARCHAR(64) NOT NULL,
+        sequence INT NOT NULL,
+        scanner_sequence INT NULL,
+        received_at_utc NVARCHAR(64) NULL,
+        record_type NVARCHAR(32) NOT NULL,
+        payload_bytes_b64 NVARCHAR(MAX) NOT NULL,
+        payload_text NVARCHAR(MAX) NULL,
+        payload_utf8_valid BIT NOT NULL,
+        payload_sha256 NVARCHAR(80) NOT NULL,
+        transport_kind NVARCHAR(32) NULL,
+        transport_detail NVARCHAR(MAX) NULL,
+        classification NVARCHAR(64) NULL,
+        accepted BIT NULL,
+        capture_photo_id NVARCHAR(255) NULL,
+        photo_status NVARCHAR(32) NOT NULL,
+        recognition_error NVARCHAR(MAX) NULL,
+        original_json NVARCHAR(MAX) NOT NULL,
+        CONSTRAINT FK_local_inventory_package_raw_events_package
+            FOREIGN KEY (package_id) REFERENCES dbo.local_inventory_packages(id) ON DELETE CASCADE,
+        CONSTRAINT FK_local_inventory_package_raw_events_inventory
+            FOREIGN KEY (inventory_id) REFERENCES dbo.inventories(id),
+        CONSTRAINT UX_local_inventory_package_raw_events_pkg_event
+            UNIQUE (package_id, event_id),
+        CONSTRAINT UX_local_inventory_package_raw_events_inv_export_event
+            UNIQUE (inventory_id, export_id, event_id),
+        CONSTRAINT CK_local_inventory_package_raw_events_type
+            CHECK (record_type IN ('PHYSICAL', 'TRANSPORT')),
+        CONSTRAINT CK_local_inventory_package_raw_events_photo_status
+            CHECK (photo_status IN ('COMPLETE', 'FAILED', 'ABSENT', 'PENDING'))
+    );
+END;
+GO
+
+IF NOT EXISTS (
+    SELECT 1
+    FROM sys.indexes
+    WHERE name = N'IX_local_inventory_package_raw_events_session'
+      AND object_id = OBJECT_ID(N'dbo.local_inventory_package_raw_events')
+)
+BEGIN
+    CREATE INDEX IX_local_inventory_package_raw_events_session
+        ON dbo.local_inventory_package_raw_events (inventory_id, capture_session_id, sequence);
+END;
+GO
+
+-- ----- folded from 0117_din735_package_raw_events_jsonl.sql -----
+/*
+  DIN-735 — durable lossless JSONL bytes on local inventory packages.
+
+  Additive:
+  - local_inventory_packages.raw_events_jsonl (original raw_events.jsonl UTF-8 text)
+
+  Staging files are deleted after confirm. This column is the durable source
+  for byte-for-byte recovery of PHYSICAL + ENRICHMENT records.
+
+  Rollback: 0117_din735_package_raw_events_jsonl.down.sql
+  Impact: existing packages remain valid with raw_events_jsonl NULL.
+*/
+
+IF COL_LENGTH(N'dbo.local_inventory_packages', N'raw_events_jsonl') IS NULL
+BEGIN
+    ALTER TABLE dbo.local_inventory_packages
+        ADD raw_events_jsonl NVARCHAR(MAX) NULL;
+END;
+GO
+
+-- ----- folded from 0118_din757_raspberry_online_remote_import.sql -----
+/*
+  DIN-757 — Raspberry online recognition, heartbeat, remote package import.
+  See migrations/versions/0118_din757_raspberry_online_remote_import.sql
+*/
+
+IF OBJECT_ID(N'dbo.raspberry_scanner_devices', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.raspberry_scanner_devices (
+        device_id NVARCHAR(128) NOT NULL,
+        client_id NVARCHAR(64) NOT NULL,
+        display_name NVARCHAR(256) NOT NULL,
+        token_hash NVARCHAR(128) NOT NULL,
+        revoked_at DATETIME2 NULL,
+        last_heartbeat_at DATETIME2 NULL,
+        software_version NVARCHAR(64) NULL,
+        metadata_json NVARCHAR(MAX) NULL,
+        created_at DATETIME2 NOT NULL
+            CONSTRAINT DF_raspberry_scanner_devices_created_at DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL
+            CONSTRAINT DF_raspberry_scanner_devices_updated_at DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT PK_raspberry_scanner_devices PRIMARY KEY (device_id),
+        CONSTRAINT FK_raspberry_scanner_devices_client
+            FOREIGN KEY (client_id) REFERENCES dbo.clients(id),
+        CONSTRAINT UQ_raspberry_scanner_devices_token_hash UNIQUE (token_hash)
+    );
+END;
+GO
+
+IF OBJECT_ID(N'dbo.remote_package_transfer_requests', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.remote_package_transfer_requests (
+        id NVARCHAR(64) NOT NULL,
+        client_id NVARCHAR(64) NOT NULL,
+        device_id NVARCHAR(128) NOT NULL,
+        target_inventory_id NVARCHAR(64) NOT NULL,
+        source_inventory_id NVARCHAR(64) NULL,
+        source_capture_session_id NVARCHAR(128) NOT NULL,
+        source_export_id NVARCHAR(128) NOT NULL,
+        idempotency_key NVARCHAR(128) NOT NULL,
+        status NVARCHAR(32) NOT NULL,
+        package_id NVARCHAR(64) NULL,
+        server_export_id NVARCHAR(128) NULL,
+        error_code NVARCHAR(64) NULL,
+        error_message NVARCHAR(512) NULL,
+        created_by_user_id NVARCHAR(64) NULL,
+        expires_at DATETIME2 NOT NULL,
+        created_at DATETIME2 NOT NULL
+            CONSTRAINT DF_remote_package_transfer_requests_created_at DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL
+            CONSTRAINT DF_remote_package_transfer_requests_updated_at DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT PK_remote_package_transfer_requests PRIMARY KEY (id),
+        CONSTRAINT FK_remote_package_transfer_requests_client
+            FOREIGN KEY (client_id) REFERENCES dbo.clients(id),
+        CONSTRAINT FK_remote_package_transfer_requests_device
+            FOREIGN KEY (device_id) REFERENCES dbo.raspberry_scanner_devices(device_id),
+        CONSTRAINT UX_remote_package_transfer_requests_idempotency
+            UNIQUE (client_id, idempotency_key),
+        CONSTRAINT CK_remote_package_transfer_requests_status CHECK (
+            status IN (
+                N'pending',
+                N'transferring',
+                N'received',
+                N'preview_ready',
+                N'confirmed',
+                N'failed'
+            )
+        )
+    );
+END;
+GO
+
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'expected_package_checksum_sha256') IS NULL
+BEGIN
+    ALTER TABLE dbo.remote_package_transfer_requests
+        ADD expected_package_checksum_sha256 NVARCHAR(80) NULL,
+            expected_csv_checksum_sha256 NVARCHAR(80) NULL;
+END;
+GO
+
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_owner_id') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests ADD claim_owner_id NVARCHAR(64) NULL;
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_fencing_token') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests
+        ADD claim_fencing_token BIGINT NOT NULL
+            CONSTRAINT DF_remote_package_transfer_claim_fencing_token DEFAULT (0);
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_expires_at') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests ADD claim_expires_at DATETIME2 NULL;
+IF EXISTS (
+    SELECT 1 FROM sys.foreign_keys
+    WHERE name = N'FK_remote_package_transfer_requests_inventory'
+      AND parent_object_id = OBJECT_ID(N'dbo.remote_package_transfer_requests')
+)
+    ALTER TABLE dbo.remote_package_transfer_requests
+        DROP CONSTRAINT FK_remote_package_transfer_requests_inventory;
+GO
+
 -- <<< FOLDED_FROM_MIGRATIONS_END

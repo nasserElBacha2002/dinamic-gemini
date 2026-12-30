@@ -12,12 +12,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from capture_session_store import CaptureSessionState, CaptureSessionStore, PhotoCaptureRecord
+from freeze_manifest import freeze_manifest_fields
 from local_csv_rows import LocalCsvBuildResult, build_local_csv_rows
 from local_package_contract import (
     CHECKSUM_ALGORITHM,
     LOCAL_CSV_SCHEMA_VERSION,
     PACKAGE_KIND,
     PACKAGE_VERSION,
+    RAW_EVENTS_FILENAME,
+)
+from raw_capture_store import RawCaptureEventStore
+from raw_events_export import (
+    RawEventsExport,
+    RawEventsExportError,
+    load_raw_events_export,
+    raw_events_manifest_section,
 )
 
 
@@ -91,6 +100,7 @@ def build_package_content_fingerprint(
     photos: list[ResolvedPhotoAsset],
     freeze_id: str | None = None,
     freeze_generation: int | None = None,
+    raw_events_checksum_sha256: str | None = None,
 ) -> str:
     sorted_photos = sorted(
         photos,
@@ -108,15 +118,16 @@ def build_package_content_fingerprint(
         )
         for photo in sorted_photos
     )
-    payload = "|".join(
-        [
-            f"pkg-v{PACKAGE_VERSION}",
-            freeze_id or "",
-            str(freeze_generation or ""),
-            csv_checksum_sha256,
-            photo_part,
-        ]
-    )
+    parts = [
+        f"pkg-v{PACKAGE_VERSION}",
+        freeze_id or "",
+        str(freeze_generation or ""),
+        csv_checksum_sha256,
+        photo_part,
+    ]
+    if raw_events_checksum_sha256:
+        parts.append(f"raw:{raw_events_checksum_sha256}")
+    payload = "|".join(parts)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -143,10 +154,10 @@ def _load_finished_session(
             "EXPORT_SESSION_NOT_FOUND",
             f"session not found: {capture_session_id}",
         )
-    if session.state != "FINISHED":
+    if session.state not in {"FINISHED", "EXPORT_FAILED"}:
         raise SessionPackageExportError(
             "EXPORT_SESSION_NOT_FINISHED",
-            f"session state must be FINISHED, got {session.state}",
+            f"session state must be FINISHED or EXPORT_FAILED, got {session.state}",
         )
     return session
 
@@ -210,18 +221,40 @@ def _select_export_photos(session: CaptureSessionState) -> list[PhotoCaptureReco
     return sorted(exportable, key=lambda p: p.sequence_number)
 
 
+def _missing_photo_timing_summary(
+    timing: dict[str, object] | None,
+) -> dict[str, object] | None:
+    if not timing:
+        return None
+    keys = (
+        "frame_latency_comparable",
+        "latency_note",
+        "total_latency_ms",
+        "total_latency_ms_unavailable",
+        "capture_latency_ms",
+    )
+    summary = {key: timing[key] for key in keys if key in timing}
+    return summary or None
+
+
 def _missing_photo_manifest_entries(
     failed_photos: list[PhotoCaptureRecord],
 ) -> list[dict[str, object]]:
-    return [
-        {
+    entries: list[dict[str, object]] = []
+    for photo in failed_photos:
+        entry: dict[str, object] = {
             "capture_photo_id": photo.capture_photo_id,
             "sequence_number": photo.sequence_number,
             "reason": "PHOTO_FAILED",
             "error": photo.error or "",
         }
-        for photo in failed_photos
-    ]
+        if photo.association_state:
+            entry["association_state"] = photo.association_state
+        timing_summary = _missing_photo_timing_summary(photo.photo_timing)
+        if timing_summary is not None:
+            entry["photo_timing"] = timing_summary
+        entries.append(entry)
+    return entries
 
 
 def _resolve_photo_assets(
@@ -286,25 +319,33 @@ def _build_manifest(
     expected_photo_count: int,
     package_status: str,
     missing_photos: list[dict[str, object]],
+    raw_events: RawEventsExport | None = None,
+    freeze_id: str | None = None,
+    freeze_generation: int | None = None,
 ) -> dict[str, object]:
     photo_entries: list[dict[str, object]] = []
     for asset in photos:
         photo = asset.record
         assert photo.file_name is not None
-        photo_entries.append(
-            {
-                "capture_photo_id": photo.capture_photo_id,
-                "client_file_id": photo.capture_photo_id,
-                "sequence_number": photo.sequence_number,
-                "file_name": photo.file_name,
-                "mime_type": "image/jpeg",
-                "size_bytes": asset.size_bytes,
-                "sha256": asset.sha256,
-                "width": None,
-                "height": None,
-                "asset_variant": "ORIGINAL",
-            }
-        )
+        entry: dict[str, object] = {
+            "capture_photo_id": photo.capture_photo_id,
+            "client_file_id": photo.capture_photo_id,
+            "sequence_number": photo.sequence_number,
+            "file_name": photo.file_name,
+            "mime_type": "image/jpeg",
+            "size_bytes": asset.size_bytes,
+            "sha256": asset.sha256,
+            "width": None,
+            "height": None,
+            "asset_variant": "ORIGINAL",
+        }
+        if photo.association_state:
+            entry["association_state"] = photo.association_state
+        if photo.error:
+            entry["error"] = photo.error
+        if photo.photo_timing is not None:
+            entry["photo_timing"] = photo.photo_timing
+        photo_entries.append(entry)
     included = len(photo_entries)
     body: dict[str, object] = {
         "schema_version": LOCAL_CSV_SCHEMA_VERSION,
@@ -315,10 +356,11 @@ def _build_manifest(
         "exported_at": csv_build.exported_at,
         "inventory_id": context.inventory_id,
         "aisle_id": context.aisle_id,
+        "device_id": context.device_id,
         "aisle_code": context.aisle_code or session.aisle_code,
         "capture_session_id": session.capture_session_id,
-        "freeze_id": None,
-        "freeze_generation": None,
+        "freeze_id": freeze_id,
+        "freeze_generation": freeze_generation,
         "row_count": csv_build.row_count,
         "expected_photo_count": expected_photo_count,
         "included_photo_count": included,
@@ -332,9 +374,20 @@ def _build_manifest(
             "position_event_count": csv_build.position_event_count,
             "product_result_count": csv_build.product_result_count,
             "rejected_detection_count": csv_build.rejected_detection_count,
+            "physical_event_count": (
+                raw_events.physical_event_count if raw_events is not None else 0
+            ),
+            "raw_record_count": (
+                raw_events.raw_record_count if raw_events is not None else 0
+            ),
         },
         "photos": photo_entries,
     }
+    if raw_events is not None:
+        body["raw_events"] = raw_events_manifest_section(
+            raw_events,
+            productive_row_count=csv_build.product_result_count,
+        )
     if context.client_id:
         body["client_id"] = context.client_id
     if context.client_supplier_id:
@@ -369,12 +422,15 @@ def _build_zip_file(
     csv_text: str,
     manifest: dict[str, object],
     photos: list[ResolvedPhotoAsset],
+    raw_events_bytes: bytes | None = None,
 ) -> None:
     csv_bytes = csv_text.encode("utf-8")
     manifest_bytes = f"{json.dumps(manifest, indent=2, sort_keys=True)}\n".encode("utf-8")
     with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("results.csv", csv_bytes)
         zf.writestr("manifest.json", manifest_bytes)
+        if raw_events_bytes:
+            zf.writestr(RAW_EVENTS_FILENAME, raw_events_bytes)
         for asset in photos:
             assert asset.record.file_name is not None
             zf.write(
@@ -394,22 +450,31 @@ def export_finished_session_package(
     exported_at: str | None = None,
     expected_csv_checksum_sha256: str | None = None,
     expected_package_checksum_sha256: str | None = None,
+    raw_event_store: RawCaptureEventStore | None = None,
 ) -> SessionPackageExportResult:
     _validate_ids(context.inventory_id, context.aisle_id)
     session = _load_finished_session(session_store, capture_session_id)
     _validate_session_export_context(session, context)
     export_photos = _select_export_photos(session)
-    if not export_photos:
-        raise SessionPackageExportError(
-            "EXPORT_NO_EXPORTABLE_CAPTURES",
-            "session has no terminal captures to export",
-        )
     complete_photos = [photo for photo in export_photos if photo.status == "COMPLETE"]
     failed_photos = [photo for photo in export_photos if photo.status == "PHOTO_FAILED"]
     expected_photo_count = len(export_photos)
     package_status = "COMPLETE" if not failed_photos else "PARTIAL"
     missing_photos = _missing_photo_manifest_entries(failed_photos)
     photo_assets = _resolve_photo_assets(session, photos_root, complete_photos)
+    included_photo_ids = frozenset(photo.capture_photo_id for photo in complete_photos)
+    missing_photo_ids = frozenset(photo.capture_photo_id for photo in failed_photos)
+    raw_events = _load_raw_events(
+        raw_event_store,
+        capture_session_id,
+        included_photo_ids=included_photo_ids,
+        missing_photo_ids=missing_photo_ids,
+    )
+    if not export_photos and raw_events is None:
+        raise SessionPackageExportError(
+            "EXPORT_NO_EXPORTABLE_CAPTURES",
+            "session has no terminal captures to export",
+        )
     try:
         csv_build = build_local_csv_rows(
             session,
@@ -419,6 +484,7 @@ def export_finished_session_package(
             device_id=context.device_id,
             export_id=export_id,
             exported_at=exported_at,
+            allow_empty=raw_events is not None,
         )
     except ValueError as exc:
         raise SessionPackageExportError("EXPORT_CSV_BUILD_FAILED", str(exc)) from exc
@@ -437,9 +503,15 @@ def export_finished_session_package(
             photo.capture_photo_id for photo in failed_photos
         ),
     )
+    freeze_id, freeze_generation = freeze_manifest_fields(session.selection)
     package_checksum = build_package_content_fingerprint(
         csv_checksum_sha256=csv_build.csv_checksum_sha256,
         photos=photo_assets,
+        freeze_id=freeze_id,
+        freeze_generation=freeze_generation,
+        raw_events_checksum_sha256=(
+            raw_events.checksum_sha256 if raw_events is not None else None
+        ),
     )
     if (
         expected_package_checksum_sha256
@@ -458,6 +530,9 @@ def export_finished_session_package(
         expected_photo_count=expected_photo_count,
         package_status=package_status,
         missing_photos=missing_photos,
+        raw_events=raw_events,
+        freeze_id=freeze_id,
+        freeze_generation=freeze_generation,
     )
     output_directory.mkdir(parents=True, exist_ok=True)
     final_name = f"{session.aisle_code}_{csv_build.export_id}.zip"
@@ -470,7 +545,13 @@ def export_finished_session_package(
     os.close(fd)
     temp_path = Path(temp_name)
     try:
-        _build_zip_file(temp_path, csv_build.csv_text, manifest, photo_assets)
+        _build_zip_file(
+            temp_path,
+            csv_build.csv_text,
+            manifest,
+            photo_assets,
+            raw_events_bytes=raw_events.jsonl_bytes if raw_events is not None else None,
+        )
         _validate_zip_with_backend_parser(temp_path.read_bytes())
         os.replace(temp_path, final_path)
         try:
@@ -496,6 +577,26 @@ def export_finished_session_package(
         package_checksum_sha256=package_checksum,
         csv_checksum_sha256=csv_build.csv_checksum_sha256,
     )
+
+
+def _load_raw_events(
+    raw_event_store: RawCaptureEventStore | None,
+    capture_session_id: str,
+    *,
+    included_photo_ids: frozenset[str],
+    missing_photo_ids: frozenset[str],
+) -> RawEventsExport | None:
+    if raw_event_store is None:
+        return None
+    try:
+        return load_raw_events_export(
+            raw_event_store,
+            capture_session_id,
+            included_photo_ids=included_photo_ids,
+            missing_photo_ids=missing_photo_ids,
+        )
+    except RawEventsExportError as exc:
+        raise SessionPackageExportError(exc.code, str(exc)) from exc
 
 
 def _validate_zip_with_backend_parser(zip_bytes: bytes) -> None:

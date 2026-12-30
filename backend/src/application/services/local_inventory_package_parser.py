@@ -16,6 +16,8 @@ MAX_ZIP_ENTRIES = 5000
 MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 80 * 1024 * 1024
 REQUIRED_ROOT_FILES = frozenset({"results.csv", "manifest.json"})
+OPTIONAL_ROOT_FILES = frozenset({"raw_events.jsonl"})
+ALLOWED_ROOT_FILES = REQUIRED_ROOT_FILES | OPTIONAL_ROOT_FILES
 
 class LocalInventoryPackageError(Exception):
     def __init__(self, code: str, message: str) -> None:
@@ -55,6 +57,11 @@ class ParsedLocalInventoryPackage:
     photos: tuple[PackagePhotoBytes, ...]
     expected_photo_count: int
     included_photo_count: int
+    raw_events_bytes: bytes = b""
+    raw_events_checksum_sha256: str | None = None
+    raw_physical_event_count: int = 0
+    raw_record_count: int = 0
+    raw_events: tuple[Any, ...] = ()
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -182,6 +189,83 @@ def _safe_member_name(name: str) -> str:
             f"Rejected metadata entry: {name!r}",
         )
     return normalized
+
+
+@dataclass(frozen=True)
+class LocalInventoryPackageManifestIdentity:
+    export_id: str
+    inventory_id: str
+    capture_session_id: str | None
+    package_checksum_sha256: str | None
+
+
+def read_local_inventory_package_manifest_identity(
+    content: bytes | BinaryIO,
+) -> LocalInventoryPackageManifestIdentity:
+    """Read manifest.json only — validate package identity before full preview/import."""
+    stream = io.BytesIO(content) if isinstance(content, bytes) else content
+    position = stream.tell()
+    try:
+        stream.seek(0)
+        prefix = stream.read(4)
+        if len(prefix) < 4 or prefix[:2] != b"PK":
+            raise LocalInventoryPackageError(
+                "PACKAGE_NOT_ZIP",
+                "Payload is not a ZIP archive",
+            )
+        with zipfile.ZipFile(stream, mode="r") as zf:
+            manifest_info: zipfile.ZipInfo | None = None
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if _safe_member_name(info.filename) == "manifest.json":
+                    manifest_info = info
+                    break
+            if manifest_info is None:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_MISSING_REQUIRED_FILE",
+                    "ZIP missing required files: manifest.json",
+                )
+            manifest_raw = _read_limited(zf, manifest_info, limit=2 * 1024 * 1024)
+        try:
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json is not valid UTF-8 JSON",
+            ) from exc
+        if not isinstance(manifest, dict):
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json root must be an object",
+            )
+        export_id = str(manifest.get("export_id") or "").strip()
+        inventory_id = str(manifest.get("inventory_id") or "").strip()
+        if not export_id:
+            raise LocalInventoryPackageError(
+                "PACKAGE_MANIFEST_INVALID",
+                "manifest.json export_id is required",
+            )
+        capture_session_id = manifest.get("capture_session_id")
+        session = (
+            str(capture_session_id).strip()
+            if capture_session_id is not None and str(capture_session_id).strip()
+            else None
+        )
+        checksum = manifest.get("package_checksum_sha256")
+        package_checksum = (
+            str(checksum).strip()
+            if checksum is not None and str(checksum).strip()
+            else None
+        )
+        return LocalInventoryPackageManifestIdentity(
+            export_id=export_id,
+            inventory_id=inventory_id,
+            capture_session_id=session,
+            package_checksum_sha256=package_checksum,
+        )
+    finally:
+        stream.seek(position)
 
 
 def _read_limited(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, limit: int) -> bytes:
@@ -379,6 +463,11 @@ def parse_local_inventory_package(
                     "PACKAGE_UNDECLARED_PHOTO",
                     f"ZIP contains undeclared photo entry: {name}",
                 )
+            if not name.startswith("photos/") and name not in ALLOWED_ROOT_FILES:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_UNDECLARED_ENTRY",
+                    f"ZIP contains undeclared entry: {name}",
+                )
 
         expected = manifest.get("expected_photo_count", len(photo_meta_list))
         included = manifest.get("included_photo_count", len(photos))
@@ -446,6 +535,44 @@ def parse_local_inventory_package(
                     )
                 declared_missing.add(capture_photo_id)
 
+        raw_events_bytes = b""
+        raw_events_checksum: str | None = None
+        raw_physical_event_count = 0
+        raw_record_count = 0
+        raw_events: tuple[Any, ...] = ()
+        raw_section = manifest.get("raw_events")
+        has_raw_file = "raw_events.jsonl" in by_name
+        if has_raw_file or isinstance(raw_section, dict):
+            if not has_raw_file:
+                raise LocalInventoryPackageError(
+                    "PACKAGE_RAW_EVENTS_MISSING",
+                    "manifest declares raw_events but ZIP is missing raw_events.jsonl",
+                )
+            from src.application.services.local_inventory_package_raw_events import (
+                parse_raw_events_jsonl,
+                validate_raw_events_manifest,
+            )
+
+            raw_events_bytes = _read_limited(
+                zf, by_name["raw_events.jsonl"], limit=MAX_SINGLE_FILE_BYTES
+            )
+            missing_ids = frozenset(
+                str(entry.get("capture_photo_id") or "").strip()
+                for entry in missing_raw
+                if isinstance(entry, dict)
+            )
+            parsed_raw = parse_raw_events_jsonl(
+                raw_events_bytes,
+                capture_session_id=envelope.capture_session_id,
+                included_photo_ids=frozenset(p.capture_photo_id for p in photos),
+                missing_photo_ids=missing_ids,
+            )
+            validate_raw_events_manifest(manifest, parsed_raw)
+            raw_events_checksum = parsed_raw.checksum_sha256
+            raw_physical_event_count = parsed_raw.physical_event_count
+            raw_record_count = parsed_raw.raw_record_count
+            raw_events = parsed_raw.events
+
         return ParsedLocalInventoryPackage(
             package_kind=package_kind,
             package_version=package_version,
@@ -464,4 +591,123 @@ def parse_local_inventory_package(
             photos=tuple(photos),
             expected_photo_count=expected_i,
             included_photo_count=included_i,
+            raw_events_bytes=raw_events_bytes,
+            raw_events_checksum_sha256=raw_events_checksum,
+            raw_physical_event_count=raw_physical_event_count,
+            raw_record_count=raw_record_count,
+            raw_events=raw_events,
         )
+
+
+@dataclass(frozen=True)
+class LocalInventoryPackageTransferExpectations:
+    export_id: str
+    inventory_id: str | None = None
+    capture_session_id: str | None = None
+    package_checksum_sha256: str | None = None
+    csv_checksum_sha256: str | None = None
+    client_id: str | None = None
+    device_id: str | None = None
+    target_inventory_id: str | None = None
+
+
+def rewind_zip_content(content: bytes | BinaryIO) -> None:
+    """Reset stream position after a full read so the next consumer starts at offset 0."""
+    if isinstance(content, bytes):
+        return
+    try:
+        content.seek(0)
+    except (AttributeError, OSError, ValueError) as exc:
+        raise LocalInventoryPackageError(
+            "PACKAGE_STREAM_NOT_SEEKABLE",
+            "ZIP payload stream cannot be rewound for a second read",
+        ) from exc
+
+
+def _normalized_checksum(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip().lower()
+    return text or None
+
+
+def assert_local_inventory_package_matches_transfer_expectations(
+    parsed: ParsedLocalInventoryPackage,
+    *,
+    expectations: LocalInventoryPackageTransferExpectations,
+) -> None:
+    if parsed.export_id.strip() != expectations.export_id.strip():
+        raise LocalInventoryPackageError(
+            "PACKAGE_EXPORT_MISMATCH",
+            "package export_id does not match transfer request",
+        )
+    if expectations.inventory_id:
+        if parsed.inventory_id.strip() != expectations.inventory_id.strip():
+            raise LocalInventoryPackageError(
+                "PACKAGE_INVENTORY_MISMATCH",
+                "package inventory_id does not match transfer request",
+            )
+    if expectations.capture_session_id:
+        session = (parsed.capture_session_id or "").strip()
+        if session != expectations.capture_session_id.strip():
+            raise LocalInventoryPackageError(
+                "PACKAGE_SESSION_MISMATCH",
+                "package capture_session_id does not match transfer request",
+            )
+    if expectations.target_inventory_id:
+        target = expectations.target_inventory_id.strip()
+        if parsed.inventory_id.strip() != target:
+            raise LocalInventoryPackageError(
+                "PACKAGE_TARGET_INVENTORY_MISMATCH",
+                "package inventory_id does not match transfer target inventory",
+            )
+    manifest_client = str(parsed.manifest.get("client_id") or "").strip()
+    if expectations.client_id:
+        authorized = expectations.client_id.strip()
+        if not manifest_client or manifest_client != authorized:
+            raise LocalInventoryPackageError(
+                "PACKAGE_CLIENT_MISMATCH",
+                "package manifest client_id does not match authorized transfer client",
+            )
+    expected_csv = _normalized_checksum(expectations.csv_checksum_sha256)
+    if expected_csv and parsed.csv_checksum_sha256.lower() != expected_csv:
+        raise LocalInventoryPackageError(
+            "PACKAGE_CSV_CHECKSUM_MISMATCH",
+            "results.csv checksum does not match authorized transfer",
+        )
+    from src.domain.local_inventory_package.entities import package_replay_identity
+
+    received_fp = package_replay_identity(
+        _normalized_checksum(parsed.package_checksum_sha256),
+        parsed.csv_checksum_sha256.lower(),
+    )
+    expected_pkg = _normalized_checksum(expectations.package_checksum_sha256)
+    if expected_pkg or expected_csv:
+        if not expected_pkg:
+            raise LocalInventoryPackageError(
+                "PACKAGE_LEGACY_CHECKSUM_MISSING",
+                "package manifest missing package_checksum_sha256 required for transfer",
+            )
+        auth_fp = package_replay_identity(
+            expected_pkg,
+            expected_csv or parsed.csv_checksum_sha256.lower(),
+        )
+        if received_fp != auth_fp:
+            raise LocalInventoryPackageError(
+                "PACKAGE_CHECKSUM_MISMATCH",
+                "package fingerprint does not match authorized transfer",
+            )
+
+
+def validate_local_inventory_package_zip_identity(
+    content: bytes | BinaryIO,
+    *,
+    expectations: LocalInventoryPackageTransferExpectations,
+) -> ParsedLocalInventoryPackage:
+    """Parse and verify ZIP integrity + transfer binding before staging."""
+    parsed = parse_local_inventory_package(content)
+    assert_local_inventory_package_matches_transfer_expectations(
+        parsed, expectations=expectations
+    )
+    rewind_zip_content(content)
+    return parsed

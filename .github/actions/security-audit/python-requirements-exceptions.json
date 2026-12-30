@@ -1,0 +1,12 @@
+{
+  "ticket": "DIN-534",
+  "expires_on": "2026-12-30",
+  "requirements_file": "backend/requirements.txt",
+  "ignore_vulns": [
+    {
+      "package": "pillow",
+      "id": "CVE-2026-137940",
+      "note": "No fixed Pillow release on PyPI when reviewed; worker/API images pin pillow==13.0.0"
+    }
+  ]
+}

@@ -23,6 +23,7 @@ from src.api.schemas.local_csv_import_schemas import (
 from src.api.schemas.local_inventory_package_schemas import (
     ConfirmLocalInventoryPackageRequest,
     LocalInventoryPackagePhotoResponse,
+    LocalInventoryPackageRawEventResponse,
     LocalInventoryPackageResponse,
 )
 from src.application.dto.access_principal import AccessPrincipal
@@ -139,6 +140,29 @@ def _response(
             for p in record.photos
         ],
         csv_import=_csv_response(record.csv_import) if record.csv_import else None,
+        raw_event_count=record.raw_event_count,
+        raw_events_checksum_sha256=record.raw_events_checksum_sha256,
+        raw_events=[
+            LocalInventoryPackageRawEventResponse(
+                event_id=event.event_id,
+                sequence=event.sequence,
+                scanner_sequence=event.scanner_sequence,
+                received_at_utc=event.received_at_utc,
+                record_type=event.record_type,
+                payload_bytes_b64=event.payload_bytes_b64,
+                payload_text=event.payload_text,
+                payload_utf8_valid=event.payload_utf8_valid,
+                payload_sha256=event.payload_sha256,
+                transport_kind=event.transport_kind,
+                transport_detail=event.transport_detail,
+                classification=event.classification,
+                accepted=event.accepted,
+                capture_photo_id=event.capture_photo_id,
+                photo_status=event.photo_status,
+                recognition_error=event.recognition_error,
+            )
+            for event in record.raw_events
+        ],
     )
 
 

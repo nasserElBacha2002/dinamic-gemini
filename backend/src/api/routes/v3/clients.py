@@ -197,7 +197,7 @@ from src.domain.client_supplier.prompt_config import SupplierPromptConfig
 from src.domain.client_supplier.reference_image import SupplierReferenceImage
 from src.domain.label_profiles.kinds import LabelProfileSource, parse_label_kind
 
-from . import client_position_labels, client_product_labels
+from . import client_position_labels, client_product_labels, client_raspberry_scanner
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +209,7 @@ router = APIRouter(
 
 router.include_router(client_position_labels.router)
 router.include_router(client_product_labels.router)
+router.include_router(client_raspberry_scanner.router)
 
 
 def _to_response(client: Client) -> ClientResponse:
