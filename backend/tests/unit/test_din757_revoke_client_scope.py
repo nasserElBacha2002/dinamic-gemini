@@ -6,16 +6,16 @@ from datetime import datetime, timezone
 
 import pytest
 
+from src.application.ports.clock import Clock
+from src.application.services.raspberry_device_token_crypto import hash_raspberry_device_token
 from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     RevokeRaspberryDeviceCommand,
     RevokeRaspberryDeviceUseCase,
 )
-from src.application.services.raspberry_device_token_crypto import hash_raspberry_device_token
 from src.domain.raspberry_scanner.entities import RaspberryScannerDevice
 from src.infrastructure.repositories.memory_raspberry_scanner_repository import (
     MemoryRaspberryScannerRepository,
 )
-from src.application.ports.clock import Clock
 
 
 class _FixedClock(Clock):

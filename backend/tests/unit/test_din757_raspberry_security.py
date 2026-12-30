@@ -9,14 +9,14 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from src.api.server import app
-from src.runtime.app_container import get_app_container
 from src.application.services.raspberry_device_token_crypto import hash_raspberry_device_token
-from src.auth.schemas import AuthUser
 from src.auth.dependencies import get_current_admin
+from src.auth.schemas import AuthUser
 from src.domain.raspberry_scanner.entities import RaspberryScannerDevice
 from src.infrastructure.repositories.memory_raspberry_scanner_repository import (
     MemoryRaspberryScannerRepository,
 )
+from src.runtime.app_container import get_app_container
 
 client = TestClient(app)
 
