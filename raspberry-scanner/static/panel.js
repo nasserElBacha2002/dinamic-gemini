@@ -37,6 +37,10 @@
   let startInFlight = false;
   let finishDialogOpen = false;
 
+  function bumpHomePollSeq() {
+    homePollSeq += 1;
+  }
+
   function initTouchAndViewport() {
     const touch =
       window.matchMedia("(hover: none) and (pointer: coarse)").matches ||
@@ -951,6 +955,7 @@
     const aisle = $("aisle").value.trim();
     if (!aisle) return toast("Ingresá el pasillo");
     startInFlight = true;
+    bumpHomePollSeq();
     $("capture-start").disabled = true;
     try {
       await json("/api/capture/start", {
@@ -963,12 +968,16 @@
       });
       historySessionId = null;
       toast("Captura iniciada");
-      pollCore();
+      await pollCore();
     } catch (e) {
       toast(String(e.message || e));
     } finally {
       startInFlight = false;
-      if (lastState) applyCaptureControls(lastState);
+      try {
+        await pollCore();
+      } catch (_err) {
+        /* last-sync pill shows connectivity errors */
+      }
     }
   });
 
@@ -989,6 +998,7 @@
       if (finishInFlight) return;
       $("dialog").close();
       finishInFlight = true;
+      bumpHomePollSeq();
       $("capture-finish").disabled = true;
       try {
         const data = await json("/api/capture/finish", { method: "POST" });
@@ -1001,7 +1011,11 @@
       } finally {
         finishInFlight = false;
         finishDialogOpen = false;
-        if (lastState) applyCaptureControls(lastState);
+        try {
+          await pollCore();
+        } catch (_err) {
+          /* last-sync pill shows connectivity errors */
+        }
       }
     };
     $("dialog").addEventListener(
@@ -1025,7 +1039,7 @@
     async () => {
       await json("/api/capture/export", { method: "POST" });
       toast("Exportación reintentada");
-      pollCore();
+      await pollCore();
     },
     { errorMessage: "No se pudo reintentar la exportación" }
   );
@@ -1034,7 +1048,7 @@
     async () => {
       await json("/api/capture/upload", { method: "POST" });
       toast("Envío reintentado");
-      pollCore();
+      await pollCore();
     },
     { errorMessage: "No se pudo reintentar el envío" }
   );
