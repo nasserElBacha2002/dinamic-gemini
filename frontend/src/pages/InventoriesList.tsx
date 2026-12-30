@@ -1,13 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Box, Button, Checkbox, DialogContentText, Stack, Typography } from '@mui/material';
+import {
+  Alert,
+  Box,
+  Button,
+  Checkbox,
+  DialogContentText,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Select,
+  Stack,
+  Typography,
+} from '@mui/material';
 import { useTranslation } from 'react-i18next';
-import type { Inventory, InventoryListItem } from '../api/types';
+import type { ImportInventorySuccess, Inventory, InventoryListItem } from '../api/types';
 import { ApiError } from '../api/types';
 import { resolveApiErrorMessage } from '../utils/apiErrors';
 import { formatDate } from '../utils/formatDate';
 import { formatInventoryStatusLabel, inventoryStatusToBadgeSemantic } from '../utils/inventoryRowStatus';
 import {
+  BaseDialog,
   ConfirmDialog,
   ErrorAlert,
   FilterToolbar,
@@ -20,6 +33,7 @@ import {
 } from '../components/ui';
 import { PageHeader } from '../components/shell';
 import CreateInventoryDialog from '../components/CreateInventoryDialog';
+import ImportLocalInventoryPackageDialog from '../features/inventories/components/ImportLocalInventoryPackageDialog';
 import {
   useDebouncedSearchInput,
   useInventoriesList,
@@ -44,6 +58,10 @@ export default function InventoriesList() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [raspberryExporting, setRaspberryExporting] = useState(false);
+  const [importPickerOpen, setImportPickerOpen] = useState(false);
+  const [importPickerInventoryId, setImportPickerInventoryId] = useState('');
+  const [importPackageOpen, setImportPackageOpen] = useState(false);
+  const [importInventoryId, setImportInventoryId] = useState('');
   const {
     page,
     pageSize,
@@ -78,6 +96,11 @@ export default function InventoriesList() {
 
   const { data, isLoading, isError, error, refetch } = useInventoriesList(listQuery);
   const inventories: InventoryListItem[] = data?.items ?? [];
+  const importPickerQuery = useInventoriesList(
+    { page: 1, page_size: 200, sort_by: 'name', sort_dir: 'asc' },
+    { enabled: importPickerOpen }
+  );
+  const importPickerInventories = importPickerQuery.data?.items ?? inventories;
   const createMutation = useCreateInventory();
   const softDeleteMutation = useSoftDeleteInventories();
 
@@ -124,6 +147,33 @@ export default function InventoriesList() {
     showSnackbar(t('inventory.created_snackbar', { name: created.name }), 'success');
     if (created.id) navigate(pathToInventory(created.id));
   };
+
+  const openImportForInventory = (inventoryId: string) => {
+    setImportInventoryId(inventoryId);
+    setImportPickerOpen(false);
+    setImportPackageOpen(true);
+  };
+
+  const handleOpenImport = () => {
+    if (selectedCount === 1) {
+      const onlyId = [...selectedIds][0];
+      if (onlyId) {
+        openImportForInventory(onlyId);
+        return;
+      }
+    }
+    const defaultId = inventories[0]?.id ?? importPickerInventories[0]?.id ?? '';
+    setImportPickerInventoryId(defaultId);
+    setImportPickerOpen(true);
+  };
+
+  const importTargetInventory = useMemo(
+    () =>
+      importPickerInventories.find((inv) => inv.id === importInventoryId) ??
+      inventories.find((inv) => inv.id === importInventoryId) ??
+      null,
+    [importInventoryId, importPickerInventories, inventories]
+  );
 
   const handleExportRaspberry = async () => {
     setRaspberryExporting(true);
@@ -299,6 +349,13 @@ export default function InventoriesList() {
             </Button>
             <Button
               variant="outlined"
+              onClick={handleOpenImport}
+              data-testid="inventories-import-package"
+            >
+              {t('inventory.import_package.action')}
+            </Button>
+            <Button
+              variant="outlined"
               color="error"
               disabled={selectedCount === 0 || softDeleteMutation.isPending}
               onClick={() => {
@@ -321,6 +378,10 @@ export default function InventoriesList() {
           </Stack>
         }
       />
+
+      <Alert severity="info" sx={{ mb: 2 }}>
+        {t('inventory.import_package.raspberry_hint')}
+      </Alert>
 
       <TableSection<InventoryListItem>
         testId="inventories-list-section"
@@ -475,6 +536,77 @@ export default function InventoriesList() {
         onSuccess={handleCreateSuccess}
         onError={setCreateError}
         createInventoryFn={createMutation.mutateAsync}
+      />
+
+      <BaseDialog
+        open={importPickerOpen}
+        onClose={() => setImportPickerOpen(false)}
+        title={t('inventory.import_package.pick_inventory_title')}
+        description={t('inventory.import_package.pick_inventory_subtitle')}
+        maxWidth="sm"
+        fullWidth
+        actions={
+          <>
+            <Button onClick={() => setImportPickerOpen(false)}>{t('common.cancel')}</Button>
+            <Button
+              variant="contained"
+              disabled={!importPickerInventoryId.trim()}
+              onClick={() => openImportForInventory(importPickerInventoryId.trim())}
+            >
+              {t('inventory.import_package.pick_inventory_continue')}
+            </Button>
+          </>
+        }
+      >
+        <FormControl fullWidth size="small" sx={{ mt: 1 }}>
+          <InputLabel id="inventories-import-pick-label">{t('inventory.column_inventory')}</InputLabel>
+          <Select
+            labelId="inventories-import-pick-label"
+            label={t('inventory.column_inventory')}
+            value={importPickerInventoryId}
+            onChange={(e) => setImportPickerInventoryId(e.target.value)}
+            disabled={importPickerQuery.isLoading}
+          >
+            {importPickerInventories.map((inv) => (
+              <MenuItem key={inv.id} value={inv.id}>
+                {inv.name}
+                {inv.client_name ? ` · ${inv.client_name}` : ''}
+              </MenuItem>
+            ))}
+          </Select>
+        </FormControl>
+      </BaseDialog>
+
+      <ImportLocalInventoryPackageDialog
+        open={importPackageOpen}
+        inventoryId={importInventoryId}
+        inventoryClientId={importTargetInventory?.client_id}
+        onClose={() => setImportPackageOpen(false)}
+        onSuccess={(result: ImportInventorySuccess) => {
+          setImportPackageOpen(false);
+          void refetch();
+          if (result.kind === 'txt') {
+            const txt = result.data;
+            showSnackbar(
+              t('inventory.import_package.success_snackbar_txt_aisle', {
+                aisle: txt.aisle_code || txt.aisle_id,
+                rows: txt.csv_import?.valid_rows ?? 0,
+                positions: txt.positions_imported,
+              }),
+              'success'
+            );
+          } else {
+            const zip = result.data;
+            showSnackbar(
+              t('inventory.import_package.success_snackbar', {
+                photos: zip.included_photo_count,
+                rows: zip.csv_import?.valid_rows ?? 0,
+              }),
+              'success'
+            );
+          }
+          if (importInventoryId) navigate(pathToInventory(importInventoryId));
+        }}
       />
 
       <ConfirmDialog
