@@ -165,6 +165,14 @@ def _invalid_device_token() -> HTTPException:
     )
 
 
+def _optional_header_value(value: str | None) -> str | None:
+    """Normalize FastAPI Header defaults when a dependency is invoked directly in tests."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
 def resolve_raspberry_device_auth(
     *,
     x_device_token: str | None,
@@ -176,10 +184,10 @@ def resolve_raspberry_device_auth(
     from src.config import load_settings
     from src.runtime.app_container import get_app_container
 
-    token = (x_device_token or "").strip()
+    token = _optional_header_value(x_device_token)
     if not token:
         raise _unauthorized_device()
-    device_id_hdr = (x_device_id or "").strip() or None
+    device_id_hdr = _optional_header_value(x_device_id)
     repo = get_app_container().get_raspberry_scanner_repo()
     hashed = hash_raspberry_device_token(token)
     by_hash = repo.get_device_by_token_hash(hashed)
