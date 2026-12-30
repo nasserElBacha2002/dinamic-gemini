@@ -250,9 +250,12 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                     claim_fencing_token = claim_fencing_token + 1
                 WHERE device_id = ?
                   AND status IN (N'transferring', N'received')
-                  AND updated_at <= ?
+                  AND (
+                    (claim_expires_at IS NOT NULL AND claim_expires_at <= ?)
+                    OR (claim_expires_at IS NULL AND updated_at <= ?)
+                  )
                 """,
-                (now, device_id, cutoff),
+                (now, device_id, now, cutoff),
             )
             return int(cursor.rowcount or 0)
 
@@ -340,8 +343,6 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                     transfer.claim_owner_id,
                     transfer.claim_fencing_token,
                     transfer.claim_expires_at,
-                    transfer.expected_package_checksum_sha256,
-                    transfer.expected_csv_checksum_sha256,
                 ),
             )
 

@@ -129,7 +129,13 @@ class PreviewLocalInventoryPackage:
         self._enabled = enabled
         self._staging_root = staging_root
 
-    def execute(self, *, inventory_id: str, content: bytes | BinaryIO) -> LocalInventoryPackage:
+    def execute(
+        self,
+        *,
+        inventory_id: str,
+        content: bytes | BinaryIO,
+        authorized_client_id: str | None = None,
+    ) -> LocalInventoryPackage:
         if not self._enabled:
             raise LocalInventoryPackageDisabledError()
         try:
@@ -147,7 +153,11 @@ class PreviewLocalInventoryPackage:
                 ),
             )
 
-        self._ensure_inventory_from_manifest(inventory_id=inventory_id, parsed=parsed)
+        self._ensure_inventory_from_manifest(
+            inventory_id=inventory_id,
+            parsed=parsed,
+            authorized_client_id=authorized_client_id,
+        )
         if self._inventory_repo.get_by_id(inventory_id) is None:
             raise LocalInventoryPackageImportError(
                 "INVENTORY_NOT_FOUND", f"Inventory {inventory_id} not found"
@@ -255,6 +265,7 @@ class PreviewLocalInventoryPackage:
         *,
         inventory_id: str,
         parsed: ParsedLocalInventoryPackage,
+        authorized_client_id: str | None = None,
     ) -> None:
         if self._inventory_repo.get_by_id(inventory_id) is not None:
             return
@@ -270,6 +281,11 @@ class PreviewLocalInventoryPackage:
             raise LocalInventoryPackageImportError(
                 "INVENTORY_CLIENT_REQUIRED",
                 "Package missing client_id for provisional inventory",
+            )
+        if authorized_client_id is not None and client_id != authorized_client_id.strip():
+            raise LocalInventoryPackageImportError(
+                "INVENTORY_CLIENT_MISMATCH",
+                "Package manifest client_id does not match authorized import client",
             )
         if self._client_repo.get_by_id(client_id) is None:
             raise LocalInventoryPackageImportError(

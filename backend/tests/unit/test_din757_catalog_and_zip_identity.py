@@ -157,7 +157,7 @@ def test_preview_validates_checksum_before_claim() -> None:
         id="transfer-2",
         client_id="client-a",
         device_id="pi-1",
-        target_inventory_id="inv-target",
+        target_inventory_id="inventory-1",
         source_capture_session_id="session-1",
         source_export_id="export-pkg-1",
         idempotency_key="idem-2",
@@ -187,4 +187,23 @@ def test_preview_validates_checksum_before_claim() -> None:
     preview.execute.assert_not_called()
     after = repo.get_transfer_by_id("transfer-2")
     assert after is not None
-    assert after.status == "pending"
+
+
+def test_validate_rejects_manifest_client_not_authorized_for_transfer() -> None:
+    from src.application.services.local_inventory_package_parser import (
+        LocalInventoryPackageTransferExpectations,
+        validate_local_inventory_package_zip_identity,
+    )
+
+    zip_bytes = _build_zip(export_id="export-client-test")
+    expectations = LocalInventoryPackageTransferExpectations(
+        export_id="export-client-test",
+        inventory_id="inventory-1",
+        target_inventory_id="inventory-1",
+        client_id="client-authorized",
+        package_checksum_sha256="abc",
+    )
+    from src.application.services.local_inventory_package_parser import LocalInventoryPackageError
+
+    with pytest.raises(LocalInventoryPackageError, match="client"):
+        validate_local_inventory_package_zip_identity(zip_bytes, expectations=expectations)

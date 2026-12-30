@@ -213,10 +213,18 @@ export default function RaspberryScannerDevicesModule({
   const previewCsv = previewQuery.data?.csv_import;
   const previewRejectedSample =
     previewCsv?.rows?.filter((row) => row.status === 'REJECTED').slice(0, 5) ?? [];
+  const packageInventoryId = selectedPackage?.inventory_id?.trim() ?? '';
+  const targetMatchesPackage =
+    !packageInventoryId || targetInventoryId.trim() === packageInventoryId;
+  const previewLoadedOk =
+    previewQuery.isSuccess && previewQuery.data != null && previewCsv != null;
   const confirmBlockedByPreview =
-    Boolean(previewCsv) &&
-    (previewCsv.valid_rows <= 0 ||
-      (conflictPolicy === 'REJECT' && (previewCsv.rejected_rows ?? 0) > 0));
+    transfer?.status !== 'preview_ready' ||
+    previewQuery.isLoading ||
+    previewQuery.isError ||
+    !previewLoadedOk ||
+    !targetMatchesPackage ||
+    (conflictPolicy === 'REJECT' && (previewCsv?.rejected_rows ?? 0) > 0);
 
   return (
     <SectionCard title={t('raspberryScanner.title')}>
@@ -249,6 +257,7 @@ export default function RaspberryScannerDevicesModule({
               onChange={(e) => {
                 setSelectedDeviceId(e.target.value);
                 setSelectedPackageKey('');
+                setTargetInventoryId('');
                 setActiveTransferId(null);
               }}
             >
@@ -288,16 +297,21 @@ export default function RaspberryScannerDevicesModule({
                 value={selectedPackageKey}
                 onChange={(e) => {
                   setSelectedPackageKey(e.target.value);
+                  setActiveTransferId(null);
                   const pkg = packageOptions.find(
                     (p) => `${p.capture_session_id}:${p.export_id}` === e.target.value
                   );
-                  const provId = pkg?.inventory_id?.trim() ?? '';
+                  const pkgInvId = pkg?.inventory_id?.trim() ?? '';
                   if (
-                    provId &&
-                    !inventories.some((inv) => inv.id === provId) &&
-                    catalogInventoryById.get(provId)?.status === 'local_provisional'
+                    pkgInvId &&
+                    !inventories.some((inv) => inv.id === pkgInvId) &&
+                    catalogInventoryById.get(pkgInvId)?.status === 'local_provisional'
                   ) {
-                    setTargetInventoryId(provId);
+                    setTargetInventoryId(pkgInvId);
+                  } else if (pkgInvId && inventories.some((inv) => inv.id === pkgInvId)) {
+                    setTargetInventoryId(pkgInvId);
+                  } else {
+                    setTargetInventoryId('');
                   }
                 }}
               >
@@ -328,11 +342,13 @@ export default function RaspberryScannerDevicesModule({
                   {formatSourceInventoryLabel(provisionalSourceInventoryId)}
                 </MenuItem>
               ) : null}
-              {inventories.map((inv) => (
-                <MenuItem key={inv.id} value={inv.id}>
-                  {inv.name}
-                </MenuItem>
-              ))}
+              {inventories
+                .filter((inv) => !packageInventoryId || inv.id === packageInventoryId)
+                .map((inv) => (
+                  <MenuItem key={inv.id} value={inv.id}>
+                    {inv.name}
+                  </MenuItem>
+                ))}
             </Select>
           </FormControl>
 
@@ -401,9 +417,9 @@ export default function RaspberryScannerDevicesModule({
                 <Typography variant="body2" color="text.secondary">
                   {t('inventory.import_package.rejected_hint')}
                   {previewRejectedSample.map((row) => (
-                    <span key={`${row.row_index}-${row.rejection_code ?? 'x'}`}>
+                    <span key={`${row.row_number}-${row.status}`}>
                       {' '}
-                      · {row.rejection_code ?? row.status}
+                      · {row.validation_errors[0] ?? row.status}
                     </span>
                   ))}
                 </Typography>

@@ -279,7 +279,9 @@ def test_abandoned_claim_recovers_to_pending() -> None:
     assert claimed is not None
     stale = _now()
     repo._transfers["transfer-1"] = replace(
-        claimed, updated_at=stale - timedelta(minutes=15)
+        claimed,
+        updated_at=stale - timedelta(minutes=15),
+        claim_expires_at=stale - timedelta(minutes=1),
     )
     count = repo.recover_stale_transfers_for_device("pi-1", now=stale, stale_after=timedelta(minutes=10))
     assert count == 1

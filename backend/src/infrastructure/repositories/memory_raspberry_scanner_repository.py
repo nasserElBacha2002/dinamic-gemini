@@ -82,7 +82,10 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
                 continue
             if row.status not in {"transferring", "received"}:
                 continue
-            if now - row.updated_at <= stale_after:
+            if row.claim_expires_at is not None:
+                if row.claim_expires_at > now:
+                    continue
+            elif now - row.updated_at <= stale_after:
                 continue
             self._transfers[transfer_id] = replace(
                 row,

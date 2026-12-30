@@ -606,6 +606,22 @@ class LocalInventoryPackageTransferExpectations:
     capture_session_id: str | None = None
     package_checksum_sha256: str | None = None
     csv_checksum_sha256: str | None = None
+    client_id: str | None = None
+    device_id: str | None = None
+    target_inventory_id: str | None = None
+
+
+def rewind_zip_content(content: bytes | BinaryIO) -> None:
+    """Reset stream position after a full read so the next consumer starts at offset 0."""
+    if isinstance(content, bytes):
+        return
+    try:
+        content.seek(0)
+    except (AttributeError, OSError, ValueError) as exc:
+        raise LocalInventoryPackageError(
+            "PACKAGE_STREAM_NOT_SEEKABLE",
+            "ZIP payload stream cannot be rewound for a second read",
+        ) from exc
 
 
 def _normalized_checksum(value: str | None) -> str | None:
@@ -638,21 +654,45 @@ def assert_local_inventory_package_matches_transfer_expectations(
                 "PACKAGE_SESSION_MISMATCH",
                 "package capture_session_id does not match transfer request",
             )
+    if expectations.target_inventory_id:
+        target = expectations.target_inventory_id.strip()
+        if parsed.inventory_id.strip() != target:
+            raise LocalInventoryPackageError(
+                "PACKAGE_TARGET_INVENTORY_MISMATCH",
+                "package inventory_id does not match transfer target inventory",
+            )
+    manifest_client = str(parsed.manifest.get("client_id") or "").strip()
+    if expectations.client_id:
+        authorized = expectations.client_id.strip()
+        if not manifest_client or manifest_client != authorized:
+            raise LocalInventoryPackageError(
+                "PACKAGE_CLIENT_MISMATCH",
+                "package manifest client_id does not match authorized transfer client",
+            )
     expected_csv = _normalized_checksum(expectations.csv_checksum_sha256)
     if expected_csv and parsed.csv_checksum_sha256.lower() != expected_csv:
         raise LocalInventoryPackageError(
             "PACKAGE_CSV_CHECKSUM_MISMATCH",
             "results.csv checksum does not match authorized transfer",
         )
+    from src.domain.local_inventory_package.entities import package_replay_identity
+
+    received_fp = package_replay_identity(
+        _normalized_checksum(parsed.package_checksum_sha256),
+        parsed.csv_checksum_sha256.lower(),
+    )
     expected_pkg = _normalized_checksum(expectations.package_checksum_sha256)
-    if expected_pkg:
-        declared = parsed.package_checksum_sha256
-        if not declared:
+    if expected_pkg or expected_csv:
+        if not expected_pkg:
             raise LocalInventoryPackageError(
                 "PACKAGE_LEGACY_CHECKSUM_MISSING",
                 "package manifest missing package_checksum_sha256 required for transfer",
             )
-        if declared != expected_pkg:
+        auth_fp = package_replay_identity(
+            expected_pkg,
+            expected_csv or parsed.csv_checksum_sha256.lower(),
+        )
+        if received_fp != auth_fp:
             raise LocalInventoryPackageError(
                 "PACKAGE_CHECKSUM_MISMATCH",
                 "package fingerprint does not match authorized transfer",
@@ -669,4 +709,5 @@ def validate_local_inventory_package_zip_identity(
     assert_local_inventory_package_matches_transfer_expectations(
         parsed, expectations=expectations
     )
+    rewind_zip_content(content)
     return parsed

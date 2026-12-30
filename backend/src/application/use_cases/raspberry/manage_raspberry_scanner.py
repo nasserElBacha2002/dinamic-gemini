@@ -15,6 +15,7 @@ from src.application.ports.repositories import ClientRepository, InventoryReposi
 from src.application.services.local_inventory_package_parser import (
     LocalInventoryPackageError,
     LocalInventoryPackageTransferExpectations,
+    rewind_zip_content,
     validate_local_inventory_package_zip_identity,
 )
 from src.application.services.raspberry_device_catalog import (
@@ -42,8 +43,10 @@ DEFAULT_TRANSFER_CLAIM_LEASE = timedelta(minutes=5)
 DEFAULT_PREVIEW_CLAIM_LEASE = timedelta(minutes=15)
 
 
-def _device_claim_owner(device_id: str) -> str:
-    return f"device:{device_id.strip()}"
+def _preview_claim_owner(device_id: str, attempt_id: str) -> str:
+    """Unique owner per preview attempt (SQL column max 64 chars)."""
+    raw = f"device:{device_id.strip()}:{attempt_id.strip()}"
+    return raw[:64]
 
 
 @dataclass(frozen=True)
@@ -266,10 +269,12 @@ class CreateRemotePackageTransferUseCase:
                     existing,
                     status="pending",
                     updated_at=now,
+                    expires_at=now + self._transfer_ttl,
                     error_code=None,
                     error_message=None,
                     claim_owner_id=None,
                     claim_expires_at=None,
+                    claim_fencing_token=existing.claim_fencing_token + 1,
                 )
                 self._repo.save_transfer(retried)
                 return CreateRemotePackageTransferResult(transfer=retried, duplicate=True)
@@ -317,6 +322,7 @@ class DevicePreviewRemoteTransferCommand:
     device_id: str
     transfer_id: str
     zip_content: bytes | BinaryIO
+    preview_attempt_id: str | None = None
 
 
 class DevicePreviewRemoteTransferUseCase:
@@ -345,13 +351,17 @@ class DevicePreviewRemoteTransferUseCase:
             raise ValueError("transfer not open for upload")
         if transfer.expires_at <= now:
             raise ValueError("transfer expired")
-        claim_owner = _device_claim_owner(command.device_id.strip())
+        attempt_id = (command.preview_attempt_id or "").strip() or str(uuid.uuid4())
+        claim_owner = _preview_claim_owner(command.device_id.strip(), attempt_id)
         expectations = LocalInventoryPackageTransferExpectations(
             export_id=transfer.source_export_id.strip(),
             inventory_id=(transfer.source_inventory_id or "").strip() or None,
             capture_session_id=(transfer.source_capture_session_id or "").strip() or None,
             package_checksum_sha256=transfer.expected_package_checksum_sha256,
             csv_checksum_sha256=transfer.expected_csv_checksum_sha256,
+            client_id=transfer.client_id,
+            device_id=command.device_id.strip(),
+            target_inventory_id=transfer.target_inventory_id,
         )
         try:
             validate_local_inventory_package_zip_identity(
@@ -367,15 +377,17 @@ class DevicePreviewRemoteTransferUseCase:
             new_status="transferring",
             now=now,
             lease_duration=DEFAULT_PREVIEW_CLAIM_LEASE,
-            renew_if_owner_matches=True,
+            renew_if_owner_matches=False,
         )
         if claimed is None:
             raise ValueError("transfer already claimed")
         working = claimed
         try:
+            rewind_zip_content(command.zip_content)
             package = self._preview.execute(
                 inventory_id=working.target_inventory_id,
                 content=command.zip_content,
+                authorized_client_id=working.client_id,
             )
         except Exception as exc:
             failed = replace(
