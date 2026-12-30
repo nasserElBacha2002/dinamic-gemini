@@ -9,15 +9,15 @@ from fastapi.testclient import TestClient
 
 from src.api.deps.inventory import get_list_raspberry_inventories_use_case
 from src.api.server import app
+from src.application.services.raspberry_device_token_crypto import hash_raspberry_device_token
 from src.application.use_cases.inventories.list_raspberry_inventories import (
     ListRaspberryInventoriesUseCase,
 )
 from src.domain.client.entities import Client, ClientStatus
 from src.domain.inventory.entities import Inventory, InventoryStatus
+from src.domain.raspberry_scanner.entities import RaspberryScannerDevice
 from src.infrastructure.repositories.memory_client_repository import MemoryClientRepository
 from src.infrastructure.repositories.memory_inventory_repository import MemoryInventoryRepository
-from src.application.services.raspberry_device_token_crypto import hash_raspberry_device_token
-from src.domain.raspberry_scanner.entities import RaspberryScannerDevice
 from src.infrastructure.repositories.memory_raspberry_scanner_repository import (
     MemoryRaspberryScannerRepository,
 )
