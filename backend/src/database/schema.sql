@@ -6479,7 +6479,7 @@ IF OBJECT_ID(N'dbo.raspberry_scanner_devices', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.raspberry_scanner_devices (
         device_id NVARCHAR(128) NOT NULL,
-        client_id NVARCHAR(64) NOT NULL,
+        client_id VARCHAR(36) NOT NULL,
         display_name NVARCHAR(256) NOT NULL,
         token_hash NVARCHAR(128) NOT NULL,
         revoked_at DATETIME2 NULL,
@@ -6502,10 +6502,10 @@ IF OBJECT_ID(N'dbo.remote_package_transfer_requests', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.remote_package_transfer_requests (
         id NVARCHAR(64) NOT NULL,
-        client_id NVARCHAR(64) NOT NULL,
+        client_id VARCHAR(36) NOT NULL,
         device_id NVARCHAR(128) NOT NULL,
-        target_inventory_id NVARCHAR(64) NOT NULL,
-        source_inventory_id NVARCHAR(64) NULL,
+        target_inventory_id VARCHAR(36) NOT NULL,
+        source_inventory_id VARCHAR(36) NULL,
         source_capture_session_id NVARCHAR(128) NOT NULL,
         source_export_id NVARCHAR(128) NOT NULL,
         idempotency_key NVARCHAR(128) NOT NULL,
