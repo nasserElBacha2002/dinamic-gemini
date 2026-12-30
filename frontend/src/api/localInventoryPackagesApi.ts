@@ -15,11 +15,20 @@ export type LocalInventoryPackageRequestScope = {
   provisionalClientId?: string;
 };
 
-function packagesBase(inventoryId: string, scope?: LocalInventoryPackageRequestScope): string {
-  const base = `${API_BASE}${V3_INVENTORIES_BASE}/${encodeURIComponent(inventoryId)}/local-inventory-packages`;
+/** Path prefix only (no query). */
+export function localInventoryPackagesPath(inventoryId: string): string {
+  return `${API_BASE}${V3_INVENTORIES_BASE}/${encodeURIComponent(inventoryId)}/local-inventory-packages`;
+}
+
+/** Append provisional_client_id after the full route path (never before `/uploads/...`). */
+export function withProvisionalClientQuery(
+  path: string,
+  scope?: LocalInventoryPackageRequestScope
+): string {
   const clientId = scope?.provisionalClientId?.trim();
-  if (!clientId) return base;
-  return `${base}?provisional_client_id=${encodeURIComponent(clientId)}`;
+  if (!clientId) return path;
+  const separator = path.includes('?') ? '&' : '?';
+  return `${path}${separator}provisional_client_id=${encodeURIComponent(clientId)}`;
 }
 
 /** POST …/local-inventory-packages/preview — multipart field `file`. */
@@ -32,7 +41,11 @@ export async function previewLocalInventoryPackage(
   await assertStoredPackageInventory(file, inventoryId);
   const form = new FormData();
   form.append('file', file, file.name);
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId, scope)}/preview`, {
+  const url = withProvisionalClientQuery(
+    `${localInventoryPackagesPath(inventoryId)}/preview`,
+    scope
+  );
+  return apiRequestJson<LocalInventoryPackageResponse>(url, {
     method: 'POST',
     body: form,
     signal,
@@ -85,7 +98,7 @@ export async function uploadLocalInventoryPackage(
   scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
   await assertStoredPackageInventory(file, inventoryId);
-  const base = `${packagesBase(inventoryId, scope)}/uploads`;
+  const uploadsRoot = `${localInventoryPackagesPath(inventoryId)}/uploads`;
   const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   const sha256 = Array.from(new Uint8Array(hash), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -93,11 +106,11 @@ export async function uploadLocalInventoryPackage(
   const { upload_id: uploadId, chunk_bytes: chunkBytes } = await apiRequestJson<{
     upload_id: string;
     chunk_bytes: number;
-  }>(`${base}/init`, {
+  }>(withProvisionalClientQuery(`${uploadsRoot}/init`, scope), {
     method: 'POST',
     body: { size_bytes: file.size, sha256, filename: file.name },
   });
-  const uploadUrl = `${base}/${encodeURIComponent(uploadId)}`;
+  const uploadSessionPath = `${uploadsRoot}/${encodeURIComponent(uploadId)}`;
   const totalBlocks = Math.ceil(file.size / chunkBytes);
   for (let index = 0; index < totalBlocks; index++) {
     const start = index * chunkBytes;
@@ -114,7 +127,11 @@ export async function uploadLocalInventoryPackage(
       });
       report(0);
       try {
-        await uploadChunk(`${uploadUrl}/chunk/${index}`, chunk, report);
+        await uploadChunk(
+          withProvisionalClientQuery(`${uploadSessionPath}/chunk/${index}`, scope),
+          chunk,
+          report
+        );
         report(chunk.size);
         break;
       } catch (error) {
@@ -126,7 +143,10 @@ export async function uploadLocalInventoryPackage(
       }
     }
   }
-  return apiRequestJson<LocalInventoryPackageResponse>(`${uploadUrl}/complete`, { method: 'POST' });
+  return apiRequestJson<LocalInventoryPackageResponse>(
+    withProvisionalClientQuery(`${uploadSessionPath}/complete`, scope),
+    { method: 'POST' }
+  );
 }
 
 /** POST …/local-inventory-packages/confirm */
@@ -136,7 +156,11 @@ export async function confirmLocalInventoryPackage(
   signal?: AbortSignal,
   scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId, scope)}/confirm`, {
+  const url = withProvisionalClientQuery(
+    `${localInventoryPackagesPath(inventoryId)}/confirm`,
+    scope
+  );
+  return apiRequestJson<LocalInventoryPackageResponse>(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: {
@@ -154,7 +178,7 @@ export async function getLocalInventoryPackage(
   signal?: AbortSignal
 ): Promise<LocalInventoryPackageResponse> {
   return apiRequestJson<LocalInventoryPackageResponse>(
-    `${packagesBase(inventoryId)}/${encodeURIComponent(packageId)}`,
+    `${localInventoryPackagesPath(inventoryId)}/${encodeURIComponent(packageId)}`,
     { method: 'GET', signal }
   );
 }
