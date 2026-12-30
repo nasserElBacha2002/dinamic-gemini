@@ -75,11 +75,14 @@
       el.setAttribute("aria-busy", "true");
       Promise.resolve()
         .then(() => handler(ev))
-        .catch(() => {})
+        .catch((err) => {
+          if (err != null) toast(String(err.message || err));
+        })
         .finally(() => {
           window.setTimeout(() => {
             busy = false;
             el.removeAttribute("aria-busy");
+            if (lastState) applyCaptureControls(lastState);
           }, cooldownMs);
         });
     });
@@ -453,13 +456,14 @@
     const capture = state.capture || {};
     const active = capture.state === "ACTIVE";
     const pending = active || capture.state === "EXPORT_FAILED";
-    $("aisle").disabled = pending;
-    $("capture-start").disabled = pending || state.scanning;
-    $("capture-finish").disabled = !(
+    const operationLocked = startInFlight || finishInFlight || finishDialogOpen;
+    $("aisle").disabled = pending || operationLocked;
+    $("capture-start").disabled = pending || state.scanning || operationLocked;
+    const finishAllowed =
       active ||
       capture.state === "EXPORT_FAILED" ||
-      (capture.state === "FINISHED" && capture.physical_count && !capture.package_filename)
-    );
+      (capture.state === "FINISHED" && capture.physical_count && !capture.package_filename);
+    $("capture-finish").disabled = operationLocked || !finishAllowed;
     $("capture-download").disabled = !capture.package_filename;
     $("capture-export-retry").hidden = capture.state !== "EXPORT_FAILED";
     $("capture-upload-retry").hidden = true;
@@ -472,7 +476,7 @@
       ? "Congelado durante captura"
       : "Editable para nueva sesión";
     $("config-state").className = "pill " + (active ? "amber" : "green");
-    const lock = active || state.scanning;
+    const lock = active || state.scanning || operationLocked;
     $("client").disabled = lock;
     $("inventory").disabled = lock || !$("client").value;
     $("supplier").disabled = lock || !$("client").value;
@@ -964,6 +968,7 @@
       toast(String(e.message || e));
     } finally {
       startInFlight = false;
+      if (lastState) applyCaptureControls(lastState);
     }
   });
 
@@ -996,6 +1001,7 @@
       } finally {
         finishInFlight = false;
         finishDialogOpen = false;
+        if (lastState) applyCaptureControls(lastState);
       }
     };
     $("dialog").addEventListener(
@@ -1014,16 +1020,24 @@
       toast(String(e.message || e));
     }
   });
-  bindCriticalClick($("capture-export-retry"), async () => {
-    await json("/api/capture/export", { method: "POST" });
-    toast("Exportación reintentada");
-    pollCore();
-  });
-  bindCriticalClick($("capture-upload-retry"), async () => {
-    await json("/api/capture/upload", { method: "POST" });
-    toast("Envío reintentado");
-    pollCore();
-  });
+  bindCriticalClick(
+    $("capture-export-retry"),
+    async () => {
+      await json("/api/capture/export", { method: "POST" });
+      toast("Exportación reintentada");
+      pollCore();
+    },
+    { errorMessage: "No se pudo reintentar la exportación" }
+  );
+  bindCriticalClick(
+    $("capture-upload-retry"),
+    async () => {
+      await json("/api/capture/upload", { method: "POST" });
+      toast("Envío reintentado");
+      pollCore();
+    },
+    { errorMessage: "No se pudo reintentar el envío" }
+  );
 
   initTouchAndViewport();
 
