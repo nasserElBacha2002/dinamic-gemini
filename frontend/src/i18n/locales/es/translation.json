@@ -1305,6 +1305,7 @@
       "from_package_txt_unsupported": "Para crear un inventario nuevo usá un ZIP de exportación. Los TXT requieren un inventario existente.",
       "from_package_provisional_hint": "Se creará el inventario «{{name}}» ({{inventoryId}}) en Gemini al confirmar, según el manifest del paquete.",
       "from_package_manifest_hint": "El import usará el inventario {{inventoryId}} indicado en el paquete.",
+      "from_package_client_required": "El manifest del ZIP no incluye client_id o no se pudo leer. Usá un export generado por la app o la Raspberry con cliente asignado.",
       "title": "Importar archivo local",
       "subtitle": "Importá un ZIP (app móvil) o un TXT del Dinamic Scanner.",
       "help": "ZIP: results.csv, manifest.json y photos/. TXT: el nombre del archivo define el pasillo (ej. Pasillo_A_04.txt). Primero se valida (preview) y después se confirma.",

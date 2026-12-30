@@ -13,8 +13,8 @@ from src.api.dependencies import (
     get_confirm_local_inventory_package_use_case,
     get_get_local_inventory_package_use_case,
     get_preview_local_inventory_package_use_case,
-    require_inventory_client_scope,
 )
+from src.api.deps.security import require_inventory_client_scope_for_local_package
 from src.api.errors.structured_api_http import StructuredApiHttpError
 from src.api.schemas.local_csv_import_schemas import (
     LocalCsvImportResponse,
@@ -231,7 +231,7 @@ async def _read_zip_request(request: Request, max_bytes: int) -> bytes:
 async def preview_local_inventory_package(
     inventory_id: str,
     request: Request,
-    _principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    _principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: PreviewLocalInventoryPackage = Depends(
         get_preview_local_inventory_package_use_case
     ),
@@ -278,7 +278,7 @@ def _upload_configuration() -> tuple[Path, int]:
 def init_local_inventory_package_upload(
     inventory_id: str,
     body: InitPackageUploadRequest,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
 ) -> InitPackageUploadResponse:
     root, max_bytes = _upload_configuration()
     if body.size_bytes > max_bytes:
@@ -300,7 +300,7 @@ async def put_local_inventory_package_chunk(
     upload_id: str,
     index: int,
     request: Request,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
 ) -> dict[str, int]:
     root, max_bytes = _upload_configuration()
     with open_upload(root, inventory_id, principal, upload_id) as (directory, size, _):
@@ -346,7 +346,7 @@ async def put_local_inventory_package_chunk(
 def complete_local_inventory_package_upload(
     inventory_id: str,
     upload_id: str,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: PreviewLocalInventoryPackage = Depends(get_preview_local_inventory_package_use_case),
     get_package: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
@@ -376,7 +376,7 @@ def complete_local_inventory_package_upload(
 def confirm_local_inventory_package(
     inventory_id: str,
     body: ConfirmLocalInventoryPackageRequest,
-    principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: ConfirmLocalInventoryPackage = Depends(
         get_confirm_local_inventory_package_use_case
     ),
@@ -402,7 +402,7 @@ def confirm_local_inventory_package(
 def get_local_inventory_package(
     inventory_id: str,
     package_id: str,
-    _principal: AccessPrincipal = Depends(require_inventory_client_scope),
+    _principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
     use_case: GetLocalInventoryPackage = Depends(get_get_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     try:

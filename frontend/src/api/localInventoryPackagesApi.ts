@@ -10,20 +10,29 @@ import { ApiError, type LocalInventoryPackageResponse } from './types';
 
 const API_BASE: string = import.meta.env.VITE_API_BASE_URL ?? '';
 
-function packagesBase(inventoryId: string): string {
-  return `${API_BASE}${V3_INVENTORIES_BASE}/${encodeURIComponent(inventoryId)}/local-inventory-packages`;
+export type LocalInventoryPackageRequestScope = {
+  /** Manifest client_id when the target inventory is provisional (not in Gemini yet). */
+  provisionalClientId?: string;
+};
+
+function packagesBase(inventoryId: string, scope?: LocalInventoryPackageRequestScope): string {
+  const base = `${API_BASE}${V3_INVENTORIES_BASE}/${encodeURIComponent(inventoryId)}/local-inventory-packages`;
+  const clientId = scope?.provisionalClientId?.trim();
+  if (!clientId) return base;
+  return `${base}?provisional_client_id=${encodeURIComponent(clientId)}`;
 }
 
 /** POST …/local-inventory-packages/preview — multipart field `file`. */
 export async function previewLocalInventoryPackage(
   inventoryId: string,
   file: File,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
   await assertStoredPackageInventory(file, inventoryId);
   const form = new FormData();
   form.append('file', file, file.name);
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId)}/preview`, {
+  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId, scope)}/preview`, {
     method: 'POST',
     body: form,
     signal,
@@ -73,9 +82,10 @@ export async function uploadLocalInventoryPackage(
   inventoryId: string,
   file: File,
   onProgress: (progress: PackageUploadProgress) => void,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
   await assertStoredPackageInventory(file, inventoryId);
-  const base = `${packagesBase(inventoryId)}/uploads`;
+  const base = `${packagesBase(inventoryId, scope)}/uploads`;
   const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
   const sha256 = Array.from(new Uint8Array(hash), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -123,9 +133,10 @@ export async function uploadLocalInventoryPackage(
 export async function confirmLocalInventoryPackage(
   inventoryId: string,
   body: { export_id: string; conflict_policy?: 'SKIP' | 'REJECT' },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
-  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId)}/confirm`, {
+  return apiRequestJson<LocalInventoryPackageResponse>(`${packagesBase(inventoryId, scope)}/confirm`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: {

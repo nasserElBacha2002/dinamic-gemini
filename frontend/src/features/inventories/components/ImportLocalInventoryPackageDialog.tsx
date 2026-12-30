@@ -20,6 +20,7 @@ import {
 import {
   confirmLocalInventoryPackage,
   uploadLocalInventoryPackage,
+  type LocalInventoryPackageRequestScope,
   type PackageUploadProgress,
 } from '../../../api/localInventoryPackagesApi';
 import {
@@ -107,6 +108,11 @@ export default function ImportLocalInventoryPackageDialog({
     destinationMode === 'from_package'
       ? packageManifestInventoryId.trim()
       : lockedInventoryId || existingInventoryId.trim();
+  const packageRequestScope = useMemo((): LocalInventoryPackageRequestScope | undefined => {
+    if (destinationMode !== 'from_package') return undefined;
+    const provisionalClientId = packageManifestClientId.trim();
+    return provisionalClientId ? { provisionalClientId } : undefined;
+  }, [destinationMode, packageManifestClientId]);
   const selectedExistingInventory = useMemo(
     () => existingInventoryOptions?.find((inv) => inv.id === existingInventoryId.trim()),
     [existingInventoryId, existingInventoryOptions]
@@ -196,6 +202,10 @@ export default function ImportLocalInventoryPackageDialog({
       );
       return;
     }
+    if (destinationMode === 'from_package' && !packageRequestScope?.provisionalClientId) {
+      setError(t('inventory.import_package.from_package_client_required'));
+      return;
+    }
     setError(null);
     setBusy('preview');
     try {
@@ -206,7 +216,8 @@ export default function ImportLocalInventoryPackageDialog({
         const result = await uploadLocalInventoryPackage(
           effectiveInventoryId,
           file,
-          setUploadProgress
+          setUploadProgress,
+          packageRequestScope
         );
         setPreview({ kind: 'zip', data: result });
       }
@@ -253,10 +264,15 @@ export default function ImportLocalInventoryPackageDialog({
         });
         onSuccess?.({ kind: 'txt', data: result });
       } else {
-        const result = await confirmLocalInventoryPackage(effectiveInventoryId, {
-          export_id: preview.data.export_id,
-          conflict_policy: conflictPolicy,
-        });
+        const result = await confirmLocalInventoryPackage(
+          effectiveInventoryId,
+          {
+            export_id: preview.data.export_id,
+            conflict_policy: conflictPolicy,
+          },
+          undefined,
+          packageRequestScope
+        );
         onSuccess?.({ kind: 'zip', data: result });
       }
       onClose();
