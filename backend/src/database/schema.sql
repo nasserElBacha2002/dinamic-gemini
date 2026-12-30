@@ -6541,6 +6541,14 @@ BEGIN
 END;
 GO
 
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'expected_package_checksum_sha256') IS NULL
+BEGIN
+    ALTER TABLE dbo.remote_package_transfer_requests
+        ADD expected_package_checksum_sha256 NVARCHAR(80) NULL,
+            expected_csv_checksum_sha256 NVARCHAR(80) NULL;
+END;
+GO
+
 IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_owner_id') IS NULL
     ALTER TABLE dbo.remote_package_transfer_requests ADD claim_owner_id NVARCHAR(64) NULL;
 IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_fencing_token') IS NULL

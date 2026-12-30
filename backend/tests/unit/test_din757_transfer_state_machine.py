@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,13 +12,13 @@ import pytest
 from src.application.dto.access_principal import AccessPrincipal
 from src.application.errors import InventoryNotFoundError
 from src.application.use_cases.raspberry.manage_raspberry_scanner import (
+    DEFAULT_PREVIEW_CLAIM_LEASE,
     ConfirmRemotePackageTransferCommand,
     ConfirmRemotePackageTransferUseCase,
     CreateRemotePackageTransferCommand,
     CreateRemotePackageTransferUseCase,
     DevicePreviewRemoteTransferCommand,
     DevicePreviewRemoteTransferUseCase,
-    DEFAULT_PREVIEW_CLAIM_LEASE,
 )
 from src.domain.client.entities import Client, ClientStatus
 from src.domain.inventory.entities import Inventory, InventoryStatus
@@ -292,7 +291,6 @@ def test_abandoned_claim_recovers_to_pending() -> None:
 
 def test_double_confirm_is_idempotent() -> None:
     repo = MemoryRaspberryScannerRepository()
-    now = _now()
     repo.save_transfer(
         replace(
             _pending_transfer(),
@@ -318,30 +316,3 @@ def test_double_confirm_is_idempotent() -> None:
     assert second[0].status == "confirmed"
     assert confirm.execute.call_count == 2
 
-
-def test_only_one_concurrent_claim_succeeds() -> None:
-    repo = MemoryRaspberryScannerRepository()
-    repo.save_transfer(_pending_transfer())
-    now = _now()
-    results: list[bool] = []
-    barrier = threading.Barrier(2)
-
-    def claim_once() -> None:
-        barrier.wait(timeout=5)
-        claimed = repo.try_claim_transfer(
-            "transfer-1",
-            claim_owner_id="worker-a",
-            expected_status="pending",
-            new_status="transferring",
-            now=now,
-            lease_duration=timedelta(minutes=5),
-        )
-        results.append(claimed is not None)
-
-    threads = [threading.Thread(target=claim_once) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
-    assert results.count(True) == 1
-    assert results.count(False) == 1

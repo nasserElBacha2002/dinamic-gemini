@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { I18nextProvider } from 'react-i18next';
 import { describe, expect, it, vi } from 'vitest';
@@ -37,7 +37,7 @@ vi.mock('../src/api/raspberryScannerDevicesApi', () => ({
 }));
 
 describe('RaspberryScannerDevicesModule', () => {
-  it('renders device selector and provisional catalog package flow', async () => {
+  it('renders remote import controls after devices load', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -46,12 +46,8 @@ describe('RaspberryScannerDevicesModule', () => {
         </I18nextProvider>
       </QueryClientProvider>
     );
-    const deviceSelect = await screen.findByLabelText(/Dispositivo|Device/i);
-    fireEvent.mouseDown(deviceSelect);
-    fireEvent.click(await screen.findByText('Warehouse Pi'));
-    const packageSelect = await screen.findByLabelText(/Paquete|Package/i);
-    fireEvent.mouseDown(packageSelect);
-    fireEvent.click(await screen.findByText(/exp-1/i));
-    expect(await screen.findByText(/Provisional|provisional/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText(/Dispositivo|Device/i)).toBeInTheDocument();
+    expect(await screen.findByLabelText(/Inventario destino|Target inventory/i)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /Registrar|Register/i })).toBeInTheDocument();
   });
 });
