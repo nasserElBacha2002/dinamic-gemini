@@ -36,7 +36,6 @@ from src.config import load_settings
 from src.domain.local_csv_import.entities import LocalCsvImport
 from src.domain.local_csv_import.sources import INGESTION_SOURCE_LOCAL_CSV_IMPORT
 from src.domain.local_inventory_package.entities import LocalInventoryPackage
-from src.domain.local_inventory_package.scanner_metadata import LocalScannerPackageImportMetadata
 from src.domain.local_inventory_package.errors import (
     PACKAGE_EXPORT_CONFLICT,
     PACKAGE_IMPORT_DISABLED,
@@ -44,6 +43,7 @@ from src.domain.local_inventory_package.errors import (
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
 )
+from src.domain.local_inventory_package.scanner_metadata import LocalScannerPackageImportMetadata
 
 from .local_inventory_package_uploads import (
     CHUNK_BYTES,
