@@ -1139,6 +1139,8 @@
       "confirming": "Importing…",
       "supplier_label": "Aisle supplier",
       "supplier_placeholder": "Select supplier…",
+      "supplier_none_free_capture": "No supplier (free selection on capture)",
+      "supplier_optional_helper": "Optional when the Raspberry capture did not pick a supplier. You can assign one later on the aisle.",
       "supplier_helper": "This supplier will be assigned to the new aisle. The backend validates that it belongs to the inventory client.",
       "supplier_required": "Select the supplier before creating the aisle.",
       "supplier_loading": "Loading suppliers…",

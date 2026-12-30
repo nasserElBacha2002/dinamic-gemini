@@ -1319,6 +1319,8 @@
       "confirming": "Importando…",
       "supplier_label": "Proveedor del pasillo",
       "supplier_placeholder": "Seleccionar proveedor…",
+      "supplier_none_free_capture": "Sin proveedor (selección libre en captura)",
+      "supplier_optional_helper": "Opcional si la captura en Raspberry no eligió proveedor. Podés asignar uno después en el pasillo.",
       "supplier_helper": "Se asociará al nuevo pasillo. El backend valida que pertenezca al cliente del inventario.",
       "supplier_required": "Seleccioná el proveedor para crear el pasillo.",
       "supplier_loading": "Cargando proveedores…",

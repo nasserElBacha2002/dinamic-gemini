@@ -170,7 +170,9 @@ export async function confirmLocalInventoryPackage(
     body: {
       export_id: body.export_id,
       conflict_policy: body.conflict_policy ?? 'SKIP',
-      ...(body.client_supplier_id ? { client_supplier_id: body.client_supplier_id } : {}),
+      ...(body.client_supplier_id !== undefined
+        ? { client_supplier_id: body.client_supplier_id }
+        : {}),
     },
     signal,
   });

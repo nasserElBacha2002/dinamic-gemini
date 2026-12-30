@@ -152,8 +152,19 @@ export default function ImportLocalInventoryPackageDialog({
     if (inputRef.current) inputRef.current.value = '';
   }, [open, preferredExistingInventoryId, showDestinationChoice]);
 
+  const zipFreeAisleCapture =
+    preview?.kind === 'zip' &&
+    Boolean(preview.data.aisle_will_be_created) &&
+    !preview.data.manifest_client_supplier_id?.trim();
+
   useEffect(() => {
     if (!open) return;
+    if (zipFreeAisleCapture) {
+      if (selectedSupplierId && !suppliers.some((supplier) => supplier.id === selectedSupplierId)) {
+        setSelectedSupplierId('');
+      }
+      return;
+    }
     if (suppliers.length === 1) {
       setSelectedSupplierId(suppliers[0].id);
       return;
@@ -161,7 +172,7 @@ export default function ImportLocalInventoryPackageDialog({
     if (selectedSupplierId && !suppliers.some((supplier) => supplier.id === selectedSupplierId)) {
       setSelectedSupplierId('');
     }
-  }, [open, selectedSupplierId, suppliers]);
+  }, [open, selectedSupplierId, suppliers, zipFreeAisleCapture]);
 
   useEffect(() => {
     if (!open || preview?.kind !== 'zip') return;
@@ -273,23 +284,17 @@ export default function ImportLocalInventoryPackageDialog({
         });
         onSuccess?.({ kind: 'txt', data: result });
       } else {
-        const zipSupplierId =
-          preview.data.aisle_will_be_created
-            ? selectedSupplierId.trim() ||
-              preview.data.manifest_client_supplier_id?.trim() ||
-              (suppliers.length === 1 ? suppliers[0]?.id ?? '' : '')
-            : '';
-        if (preview.data.aisle_will_be_created && !zipSupplierId) {
-          setSupplierValidationError(t('inventory.import_package.supplier_required'));
-          setBusy(null);
-          return;
-        }
+        const zipSupplierId = preview.data.aisle_will_be_created
+          ? selectedSupplierId.trim() || preview.data.manifest_client_supplier_id?.trim() || ''
+          : '';
         const result = await confirmLocalInventoryPackage(
           effectiveInventoryId,
           {
             export_id: preview.data.export_id,
             conflict_policy: conflictPolicy,
-            client_supplier_id: zipSupplierId || undefined,
+            ...(preview.data.aisle_will_be_created
+              ? { client_supplier_id: zipSupplierId || null }
+              : {}),
           },
           undefined,
           packageRequestScope
@@ -567,8 +572,10 @@ export default function ImportLocalInventoryPackageDialog({
                   }}
                   disabled={Boolean(busy) || suppliersQuery.isLoading || suppliersQuery.isError}
                 >
-                  <MenuItem value="" disabled>
-                    {t('inventory.import_package.supplier_placeholder')}
+                  <MenuItem value="" disabled={!zipFreeAisleCapture}>
+                    {zipFreeAisleCapture
+                      ? t('inventory.import_package.supplier_none_free_capture')
+                      : t('inventory.import_package.supplier_placeholder')}
                   </MenuItem>
                   {suppliers.map((supplier) => (
                     <MenuItem key={supplier.id} value={supplier.id}>
@@ -583,7 +590,9 @@ export default function ImportLocalInventoryPackageDialog({
                       ? t('inventory.import_package.supplier_load_error')
                       : suppliers.length === 0
                         ? t('inventory.import_package.supplier_empty')
-                        : t('inventory.import_package.supplier_helper'))}
+                        : zipFreeAisleCapture
+                          ? t('inventory.import_package.supplier_optional_helper')
+                          : t('inventory.import_package.supplier_helper'))}
                 </FormHelperText>
               </FormControl>
             ) : null}

@@ -377,12 +377,9 @@ def test_confirm_uses_manifest_supplier_when_multiple_suppliers(tmp_path: Path) 
     assert confirmed.aisle_id == aisle.id
 
 
-def test_confirm_raises_when_multiple_suppliers_and_no_manifest_supplier(
+def test_confirm_allows_free_aisle_without_supplier_when_manifest_omits_it(
     tmp_path: Path,
 ) -> None:
-    from src.domain.dinamic_scanner_txt.errors import TXT_SUPPLIER_AMBIGUOUS
-    from src.domain.local_inventory_package.errors import LocalInventoryPackageImportError
-
     stack = _build_stack(tmp_path)
     supplier_repo = stack["supplier_repo"]
     assert isinstance(supplier_repo, MemoryClientSupplierRepository)
@@ -398,18 +395,24 @@ def test_confirm_raises_when_multiple_suppliers_and_no_manifest_supplier(
     )
     preview = stack["preview"]
     confirm = stack["confirm"]
+    aisle_repo = stack["aisle_repo"]
     assert isinstance(preview, PreviewLocalInventoryPackage)
     assert isinstance(confirm, ConfirmLocalInventoryPackage)
+    assert isinstance(aisle_repo, MemoryAisleRepository)
 
     preview.execute(
         inventory_id=INVENTORY_ID,
         content=_build_provisional_scanner_zip(client_supplier_id=None),
     )
-    with pytest.raises(LocalInventoryPackageImportError) as exc:
-        confirm.execute(
-            inventory_id=INVENTORY_ID,
-            export_id="export-provisional-1",
-            conflict_policy="SKIP",
-            confirmed_by_user_id="user-test",
-        )
-    assert exc.value.code == TXT_SUPPLIER_AMBIGUOUS
+    confirmed, duplicate = confirm.execute(
+        inventory_id=INVENTORY_ID,
+        export_id="export-provisional-1",
+        conflict_policy="SKIP",
+        confirmed_by_user_id="user-test",
+        client_supplier_id=None,
+    )
+    assert duplicate is False
+    aisle = aisle_repo.get_by_inventory_and_code(INVENTORY_ID, AISLE_CODE)
+    assert aisle is not None
+    assert aisle.client_supplier_id is None
+    assert confirmed.aisle_id == aisle.id

@@ -451,14 +451,16 @@ class ConfirmLocalInventoryPackage:
         )
         if metadata is None or not metadata.aisle_will_be_created:
             return package
-        effective_supplier = (client_supplier_id or "").strip() or None
-        if effective_supplier is None and metadata.client_supplier_id:
-            effective_supplier = metadata.client_supplier_id.strip()
+        confirm_supplier = (client_supplier_id or "").strip() or None
+        manifest_supplier = (metadata.client_supplier_id or "").strip() or None
+        effective_supplier = confirm_supplier or manifest_supplier
+        allow_unassigned_supplier = effective_supplier is None
         try:
             created, _ = self._aisle_resolver.create_for_confirm(
                 inventory_id=inventory_id,
                 aisle_code=metadata.aisle_code,
                 client_supplier_id=effective_supplier,
+                allow_unassigned_supplier=allow_unassigned_supplier,
             )
         except DinamicScannerTxtImportError as exc:
             raise LocalInventoryPackageImportError(exc.code, str(exc)) from exc
