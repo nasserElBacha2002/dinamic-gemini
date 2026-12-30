@@ -5,8 +5,6 @@ from __future__ import annotations
 import io
 from tempfile import SpooledTemporaryFile
 
-import pytest
-
 from src.application.services.local_inventory_package_parser import (
     LocalInventoryPackageTransferExpectations,
     parse_local_inventory_package,

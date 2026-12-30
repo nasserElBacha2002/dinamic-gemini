@@ -8,7 +8,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.application.dto.access_principal import AccessPrincipal
-
 from src.application.use_cases.inventories.manage_local_inventory_package import (
     ConfirmLocalInventoryPackage,
     PreviewLocalInventoryPackage,
@@ -22,13 +21,15 @@ from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     DevicePreviewRemoteTransferUseCase,
 )
 from src.domain.client.entities import Client, ClientStatus
-from src.domain.raspberry_scanner.entities import RaspberryScannerDevice
 from src.infrastructure.repositories.memory_client_repository import MemoryClientRepository
 from src.infrastructure.repositories.memory_inventory_repository import MemoryInventoryRepository
 from src.infrastructure.repositories.memory_raspberry_scanner_repository import (
     MemoryRaspberryScannerRepository,
 )
-from tests.unit.test_din757_transfer_state_machine import _device_with_catalog, _seed_client_inventory
+from tests.unit.test_din757_transfer_state_machine import (
+    _device_with_catalog,
+    _seed_client_inventory,
+)
 from tests.unit.test_local_inventory_package import _build_zip
 
 
