@@ -36,6 +36,7 @@ from src.config import load_settings
 from src.domain.local_csv_import.entities import LocalCsvImport
 from src.domain.local_csv_import.sources import INGESTION_SOURCE_LOCAL_CSV_IMPORT
 from src.domain.local_inventory_package.entities import LocalInventoryPackage
+from src.domain.local_inventory_package.scanner_metadata import LocalScannerPackageImportMetadata
 from src.domain.local_inventory_package.errors import (
     PACKAGE_EXPORT_CONFLICT,
     PACKAGE_IMPORT_DISABLED,
@@ -101,13 +102,33 @@ def _csv_response(record: LocalCsvImport, *, duplicate: bool = False) -> LocalCs
     )
 
 
+def _scanner_import_hints(
+    record: LocalInventoryPackage,
+) -> tuple[str | None, bool, str | None]:
+    csv_import = record.csv_import
+    if csv_import is None:
+        return None, False, None
+    metadata = LocalScannerPackageImportMetadata.from_json(csv_import.source_metadata_json)
+    if metadata is None:
+        return None, False, None
+    return (
+        metadata.aisle_code or None,
+        bool(metadata.aisle_will_be_created),
+        (metadata.client_supplier_id or "").strip() or None,
+    )
+
+
 def _response(
     record: LocalInventoryPackage, *, duplicate: bool = False
 ) -> LocalInventoryPackageResponse:
+    aisle_code, aisle_will_be_created, manifest_client_supplier_id = _scanner_import_hints(record)
     return LocalInventoryPackageResponse(
         package_id=record.id,
         export_id=record.export_id,
         inventory_id=record.inventory_id,
+        aisle_code=aisle_code,
+        aisle_will_be_created=aisle_will_be_created,
+        manifest_client_supplier_id=manifest_client_supplier_id,
         csv_import_id=record.csv_import_id,
         package_kind=record.package_kind,
         package_version=record.package_version,

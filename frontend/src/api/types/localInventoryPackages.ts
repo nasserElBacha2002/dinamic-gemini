@@ -57,6 +57,9 @@ export interface LocalInventoryPackageResponse {
   package_id: string;
   export_id: string;
   inventory_id: string;
+  aisle_code?: string | null;
+  aisle_will_be_created?: boolean;
+  manifest_client_supplier_id?: string | null;
   csv_import_id: string;
   package_kind: string;
   package_version: number;

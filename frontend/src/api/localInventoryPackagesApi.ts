@@ -152,7 +152,11 @@ export async function uploadLocalInventoryPackage(
 /** POST …/local-inventory-packages/confirm */
 export async function confirmLocalInventoryPackage(
   inventoryId: string,
-  body: { export_id: string; conflict_policy?: 'SKIP' | 'REJECT' },
+  body: {
+    export_id: string;
+    conflict_policy?: 'SKIP' | 'REJECT';
+    client_supplier_id?: string;
+  },
   signal?: AbortSignal,
   scope?: LocalInventoryPackageRequestScope
 ): Promise<LocalInventoryPackageResponse> {
@@ -166,6 +170,7 @@ export async function confirmLocalInventoryPackage(
     body: {
       export_id: body.export_id,
       conflict_policy: body.conflict_policy ?? 'SKIP',
+      ...(body.client_supplier_id ? { client_supplier_id: body.client_supplier_id } : {}),
     },
     signal,
   });

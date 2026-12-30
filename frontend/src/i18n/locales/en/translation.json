@@ -1151,7 +1151,8 @@
         "requires_review": "Import is pending review. Fix the issue and confirm again.",
         "invalid_status": "This file is not in a state that allows confirm. Re-validate or retry.",
         "materialization_failed": "Import materialization failed. Retry confirm.",
-        "inventory_mismatch": "This ZIP belongs to a different inventory. Open the inventory from the package manifest, or choose the export for this inventory."
+        "inventory_mismatch": "This ZIP belongs to a different inventory. Open the inventory from the package manifest, or choose the export for this inventory.",
+        "supplier_ambiguous": "This client has multiple suppliers: choose which one to attach to the new aisle before confirming."
       },
       "preview_ready": "Export {{exportId}}: {{valid}}/{{total}} valid rows, {{rejected}} rejected, {{photos}} photos.",
       "preview_ready_txt": "Export {{exportId}} · aisle {{aisle}}: {{products}} products, {{positions}} positions, {{omitted}} omitted; {{valid}}/{{total}} valid rows, {{rejected}} rejected.",

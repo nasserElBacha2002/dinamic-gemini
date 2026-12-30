@@ -163,6 +163,15 @@ export default function ImportLocalInventoryPackageDialog({
     }
   }, [open, selectedSupplierId, suppliers]);
 
+  useEffect(() => {
+    if (!open || preview?.kind !== 'zip') return;
+    const fromManifest = preview.data.manifest_client_supplier_id?.trim();
+    if (!fromManifest) return;
+    if (suppliers.some((supplier) => supplier.id === fromManifest)) {
+      setSelectedSupplierId(fromManifest);
+    }
+  }, [open, preview, suppliers]);
+
   const handleClose = () => {
     if (busy) return;
     onClose();
@@ -264,11 +273,23 @@ export default function ImportLocalInventoryPackageDialog({
         });
         onSuccess?.({ kind: 'txt', data: result });
       } else {
+        const zipSupplierId =
+          preview.data.aisle_will_be_created
+            ? selectedSupplierId.trim() ||
+              preview.data.manifest_client_supplier_id?.trim() ||
+              (suppliers.length === 1 ? suppliers[0]?.id ?? '' : '')
+            : '';
+        if (preview.data.aisle_will_be_created && !zipSupplierId) {
+          setSupplierValidationError(t('inventory.import_package.supplier_required'));
+          setBusy(null);
+          return;
+        }
         const result = await confirmLocalInventoryPackage(
           effectiveInventoryId,
           {
             export_id: preview.data.export_id,
             conflict_policy: conflictPolicy,
+            client_supplier_id: zipSupplierId || undefined,
           },
           undefined,
           packageRequestScope
@@ -304,12 +325,21 @@ export default function ImportLocalInventoryPackageDialog({
       : preview?.kind === 'txt'
         ? preview.data.aisle_id
         : null;
+  const aisleWillBeCreated =
+    preview?.kind === 'txt'
+      ? preview.data.aisle_will_be_created
+      : preview?.kind === 'zip'
+        ? Boolean(preview.data.aisle_will_be_created)
+        : false;
   const aisleLabel =
     preview?.kind === 'txt'
       ? preview.data.aisle_code
-      : aisleId
-        ? aisleLabelById?.[aisleId] ?? aisleId
-        : null;
+      : preview?.kind === 'zip'
+        ? preview.data.aisle_code ??
+          (aisleId ? aisleLabelById?.[aisleId] ?? aisleId : null)
+        : aisleId
+          ? aisleLabelById?.[aisleId] ?? aisleId
+          : null;
 
   return (
     <BaseDialog
@@ -501,7 +531,7 @@ export default function ImportLocalInventoryPackageDialog({
               )}
               {aisleLabel ? (
                 <Typography component="div" variant="body2" sx={{ mt: 0.75 }}>
-                  {preview.kind === 'txt' && preview.data.aisle_will_be_created
+                  {aisleWillBeCreated
                     ? t('inventory.import_package.preview_aisle_created', { aisle: aisleLabel })
                     : t('inventory.import_package.preview_aisle', { aisle: aisleLabel })}
                 </Typography>
@@ -517,18 +547,18 @@ export default function ImportLocalInventoryPackageDialog({
                 </Box>
               </Alert>
             ) : null}
-            {preview.kind === 'txt' && preview.data.aisle_will_be_created ? (
+            {aisleWillBeCreated ? (
               <FormControl
                 fullWidth
                 size="small"
                 sx={{ mb: 1.5 }}
                 error={suppliersQuery.isError || Boolean(supplierValidationError)}
               >
-                <InputLabel id="import-txt-supplier">
+                <InputLabel id="import-package-supplier">
                   {t('inventory.import_package.supplier_label')}
                 </InputLabel>
                 <Select
-                  labelId="import-txt-supplier"
+                  labelId="import-package-supplier"
                   label={t('inventory.import_package.supplier_label')}
                   value={selectedSupplierId}
                   onChange={(e) => {
