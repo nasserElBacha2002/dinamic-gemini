@@ -1335,7 +1335,8 @@
         "materialization_failed": "Falló la materialización de la importación. Reintentá confirmar.",
         "inventory_mismatch": "El ZIP pertenece a otro inventario. Abrí el inventario correcto (el del manifesto) o elegí el export que corresponde a este inventario.",
         "supplier_ambiguous": "Hay varios proveedores para el cliente: elegí cuál asociar al pasillo nuevo antes de confirmar.",
-        "package_not_found": "No hay un paquete en preview para ese export. Volvé a validar el ZIP."
+        "package_not_found": "No hay un paquete en preview para ese export. Volvé a validar el ZIP.",
+        "no_productive_rows": "El paquete no tiene filas importables (solo detecciones rechazadas o sin producto)."
       },
       "preview_ready": "Export {{exportId}}: {{valid}}/{{total}} filas válidas, {{rejected}} rechazadas, {{photos}} fotos.",
       "preview_ready_txt": "Export {{exportId}} · pasillo {{aisle}}: {{products}} productos, {{positions}} posiciones, {{omitted}} omitidos; {{valid}}/{{total}} filas válidas, {{rejected}} rechazadas.",
@@ -1343,6 +1344,9 @@
       "conflict_skip": "Omitir duplicados (SKIP)",
       "conflict_reject": "Rechazar si hay conflicto (REJECT)",
       "rejected_hint": "Algunas filas fueron rechazadas en el preview:",
+      "review_rows_hint": "Algunas filas se importarán con advertencia (podés confirmar igual):",
+      "photo_association_late_row": "La foto llegó tarde respecto al escaneo; revisá que coincida con el producto.",
+      "review_row_generic": "Requiere revisión en Gemini.",
       "txt_warnings_hint": "Advertencias durante el parseo del TXT:",
       "preview_aisle": "Pasillo detectado: {{aisle}}",
       "preview_aisle_created": "Se creará el pasillo: {{aisle}}",

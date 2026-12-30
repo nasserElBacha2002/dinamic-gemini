@@ -48,6 +48,8 @@ const V3_STRUCTURED_CODE_TO_KEY: Record<string, string> = {
     'inventory.import_package.errors.supplier_required',
   PACKAGE_INVALID_STATUS: 'inventory.import_package.errors.invalid_status',
   LOCAL_INVENTORY_PACKAGE_NOT_FOUND: 'inventory.import_package.errors.package_not_found',
+  PACKAGE_NO_PRODUCTIVE_ROWS: 'inventory.import_package.errors.no_productive_rows',
+  PHOTO_ASSOCIATION_LATE: 'inventory.import_package.photo_association_late_row',
   PROCESS_VALIDATION_FAILED: 'errors.validation_generic',
   SUPPLIER_EXTRACTION_PROFILE_NOT_FOUND: 'clients.extraction_profile.not_found_error',
   SUPPLIER_EXTRACTION_PROFILE_INVALID_CONFIGURATION: 'clients.extraction_profile.invalid_configuration_error',

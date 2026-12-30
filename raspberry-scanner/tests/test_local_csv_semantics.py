@@ -266,7 +266,7 @@ class LocalCsvSemanticsTests(unittest.TestCase):
         )
         row = built.rows[0]
         self.assertEqual(row["requires_review"], "true")
-        self.assertEqual(row["detection_status"], "REJECTED")
+        self.assertEqual(row["detection_status"], "RESOLVED")
         self.assertEqual(row["error_code"], "PHOTO_ASSOCIATION_LATE")
 
     def test_photo_pipeline_failure_stays_productive_resolved(self) -> None:

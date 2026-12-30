@@ -1155,7 +1155,8 @@
         "materialization_failed": "Import materialization failed. Retry confirm.",
         "inventory_mismatch": "This ZIP belongs to a different inventory. Open the inventory from the package manifest, or choose the export for this inventory.",
         "supplier_ambiguous": "This client has multiple suppliers: choose which one to attach to the new aisle before confirming.",
-        "package_not_found": "No staged package exists for that export. Re-validate the ZIP."
+        "package_not_found": "No staged package exists for that export. Re-validate the ZIP.",
+        "no_productive_rows": "The package has no importable rows (only rejected detections or non-product rows)."
       },
       "preview_ready": "Export {{exportId}}: {{valid}}/{{total}} valid rows, {{rejected}} rejected, {{photos}} photos.",
       "preview_ready_txt": "Export {{exportId}} · aisle {{aisle}}: {{products}} products, {{positions}} positions, {{omitted}} omitted; {{valid}}/{{total}} valid rows, {{rejected}} rejected.",
@@ -1163,6 +1164,9 @@
       "conflict_skip": "Skip duplicates (SKIP)",
       "conflict_reject": "Reject on conflict (REJECT)",
       "rejected_hint": "Some rows were rejected in preview:",
+      "review_rows_hint": "Some rows will import with warnings (you can still confirm):",
+      "photo_association_late_row": "The photo was late vs. the scan; verify it matches the product.",
+      "review_row_generic": "Requires review in Gemini.",
       "txt_warnings_hint": "Warnings while parsing the TXT:",
       "preview_aisle": "Detected aisle: {{aisle}}",
       "preview_aisle_created": "Aisle will be created: {{aisle}}",

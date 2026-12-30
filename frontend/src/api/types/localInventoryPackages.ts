@@ -5,6 +5,9 @@ export interface LocalCsvImportRowSummary {
   aisle_id: string;
   capture_photo_id: string;
   status: string;
+  requires_review?: boolean;
+  error_code?: string | null;
+  notes?: string | null;
   validation_errors: string[];
   validation_warnings: string[];
   productive_result_id: string | null;

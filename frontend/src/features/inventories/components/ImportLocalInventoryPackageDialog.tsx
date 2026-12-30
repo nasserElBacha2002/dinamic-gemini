@@ -322,6 +322,10 @@ export default function ImportLocalInventoryPackageDialog({
         : null;
   const rejectedSample =
     csv?.rows.filter((r) => r.status === 'REJECTED').slice(0, 5) ?? [];
+  const reviewRowsSample =
+    csv?.rows
+      .filter((r) => r.status !== 'REJECTED' && (r.requires_review || r.error_code === 'PHOTO_ASSOCIATION_LATE'))
+      .slice(0, 5) ?? [];
   const exportId =
     preview?.kind === 'zip' ? preview.data.export_id : preview?.data.csv_import.export_id;
   const aisleId =
@@ -611,6 +615,24 @@ export default function ImportLocalInventoryPackageDialog({
                 <MenuItem value="REJECT">{t('inventory.import_package.conflict_reject')}</MenuItem>
               </Select>
             </FormControl>
+            {reviewRowsSample.length > 0 ? (
+              <Alert severity="warning">
+                {t('inventory.import_package.review_rows_hint')}
+                <Box component="ul" sx={{ m: 0, pl: 2 }}>
+                  {reviewRowsSample.map((row) => (
+                    <li key={row.row_number}>
+                      #{row.row_number}:{' '}
+                      {row.error_code === 'PHOTO_ASSOCIATION_LATE'
+                        ? t('inventory.import_package.photo_association_late_row')
+                        : row.notes?.trim() ||
+                          row.validation_warnings.join(', ') ||
+                          row.error_code ||
+                          t('inventory.import_package.review_row_generic')}
+                    </li>
+                  ))}
+                </Box>
+              </Alert>
+            ) : null}
             {rejectedSample.length > 0 ? (
               <Alert severity="warning">
                 {t('inventory.import_package.rejected_hint')}
