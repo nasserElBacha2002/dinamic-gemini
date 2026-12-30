@@ -1,14 +1,9 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { I18nextProvider } from 'react-i18next';
 import { describe, expect, it, vi } from 'vitest';
 import i18n from '../src/i18n';
 import RaspberryScannerDevicesModule from '../src/features/clients/components/RaspberryScannerDevicesModule';
-
-const { getRemotePackageTransfer, getRemotePackageTransferPackagePreview } = vi.hoisted(() => ({
-  getRemotePackageTransfer: vi.fn(),
-  getRemotePackageTransferPackagePreview: vi.fn(),
-}));
 
 vi.mock('../src/api/raspberryScannerDevicesApi', () => ({
   listRaspberryScannerDevices: vi.fn(async () => ({
@@ -33,8 +28,8 @@ vi.mock('../src/api/raspberryScannerDevicesApi', () => ({
       },
     ],
   })),
-  getRemotePackageTransfer,
-  getRemotePackageTransferPackagePreview,
+  getRemotePackageTransfer: vi.fn(),
+  getRemotePackageTransferPackagePreview: vi.fn(),
   registerRaspberryScannerDevice: vi.fn(),
   revokeRaspberryScannerDevice: vi.fn(),
   createRemotePackageTransfer: vi.fn(),
@@ -42,7 +37,7 @@ vi.mock('../src/api/raspberryScannerDevicesApi', () => ({
 }));
 
 describe('RaspberryScannerDevicesModule', () => {
-  it('renders device selector and provisional catalog package option', async () => {
+  it('renders device selector and provisional catalog package flow', async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={qc}>
@@ -51,9 +46,12 @@ describe('RaspberryScannerDevicesModule', () => {
         </I18nextProvider>
       </QueryClientProvider>
     );
-    expect(await screen.findByLabelText(/Dispositivo|Device/i)).toBeInTheDocument();
-    expect(await screen.findByRole('option', { name: /Warehouse Pi/i })).toBeInTheDocument();
-    expect(await screen.findByRole('option', { name: /exp-1/i })).toBeInTheDocument();
+    const deviceSelect = await screen.findByLabelText(/Dispositivo|Device/i);
+    fireEvent.mouseDown(deviceSelect);
+    fireEvent.click(await screen.findByText('Warehouse Pi'));
+    const packageSelect = await screen.findByLabelText(/Paquete|Package/i);
+    fireEvent.mouseDown(packageSelect);
+    fireEvent.click(await screen.findByText(/exp-1/i));
+    expect(await screen.findByText(/Provisional|provisional/i)).toBeInTheDocument();
   });
-
 });
