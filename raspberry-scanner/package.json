@@ -1,0 +1,11 @@
+{
+  "name": "dinamic-raspberry-scanner-panel",
+  "private": true,
+  "description": "Dev-only tooling for Raspberry Scanner V2 panel UI tests",
+  "scripts": {
+    "test:panel-viewports": "playwright test -c tests/playwright/playwright.config.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1"
+  }
+}

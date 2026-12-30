@@ -1,3 +1,6 @@
 .review-evidence/
 __pycache__/
 .DS_Store
+node_modules/
+.playwright-data/
+tests/playwright/screenshots/
