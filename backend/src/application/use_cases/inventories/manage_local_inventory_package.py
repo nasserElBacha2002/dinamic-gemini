@@ -32,7 +32,6 @@ from src.application.ports.repositories import (
 from src.application.ports.sql_cursor import SqlCursorLike
 from src.application.services.aisle_source_asset_materializer import AisleSourceAssetMaterializer
 from src.application.services.dinamic_scanner_aisle_resolver import DinamicScannerAisleResolver
-from src.domain.dinamic_scanner_txt.errors import DinamicScannerTxtImportError
 from src.application.services.import_canonical_position_materializer import (
     ImportCanonicalPositionMaterializer,
 )
@@ -57,6 +56,7 @@ from src.application.services.local_inventory_package_row_gate import assert_pac
 from src.application.use_cases.inventories.manage_local_csv_import import PreviewLocalCsvImport
 from src.domain.assets.entities import SourceAsset
 from src.domain.dinamic_scanner_txt.constants import SCANNER_TXT_PENDING_AISLE_ID
+from src.domain.dinamic_scanner_txt.errors import DinamicScannerTxtImportError
 from src.domain.inventory.entities import (
     Inventory,
     InventoryProcessingMode,

@@ -155,7 +155,7 @@ export async function confirmLocalInventoryPackage(
   body: {
     export_id: string;
     conflict_policy?: 'SKIP' | 'REJECT';
-    client_supplier_id?: string;
+    client_supplier_id?: string | null;
   },
   signal?: AbortSignal,
   scope?: LocalInventoryPackageRequestScope
