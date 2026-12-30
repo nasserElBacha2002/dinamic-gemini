@@ -399,7 +399,7 @@ export default function RaspberryScannerDevicesModule({
               </Alert>
               {previewRejectedSample.length > 0 ? (
                 <Typography variant="body2" color="text.secondary">
-                  {t('inventory.import_package.rejected_rows')}:
+                  {t('inventory.import_package.rejected_hint')}
                   {previewRejectedSample.map((row) => (
                     <span key={`${row.row_index}-${row.rejection_code ?? 'x'}`}>
                       {' '}
