@@ -210,6 +210,14 @@ export default function RaspberryScannerDevicesModule({
     Boolean(provisionalSourceInventoryId) &&
     !inventories.some((inv) => inv.id === provisionalSourceInventoryId);
 
+  const previewCsv = previewQuery.data?.csv_import;
+  const previewRejectedSample =
+    previewCsv?.rows?.filter((row) => row.status === 'REJECTED').slice(0, 5) ?? [];
+  const confirmBlockedByPreview =
+    Boolean(previewCsv) &&
+    (previewCsv.valid_rows <= 0 ||
+      (conflictPolicy === 'REJECT' && (previewCsv.rejected_rows ?? 0) > 0));
+
   return (
     <SectionCard title={t('raspberryScanner.title')}>
       {devicesQuery.isLoading ? <LoadingBlock /> : null}
@@ -278,7 +286,20 @@ export default function RaspberryScannerDevicesModule({
                 labelId="raspberry-package-label"
                 label={t('raspberryScanner.package')}
                 value={selectedPackageKey}
-                onChange={(e) => setSelectedPackageKey(e.target.value)}
+                onChange={(e) => {
+                  setSelectedPackageKey(e.target.value);
+                  const pkg = packageOptions.find(
+                    (p) => `${p.capture_session_id}:${p.export_id}` === e.target.value
+                  );
+                  const provId = pkg?.inventory_id?.trim() ?? '';
+                  if (
+                    provId &&
+                    !inventories.some((inv) => inv.id === provId) &&
+                    catalogInventoryById.get(provId)?.status === 'local_provisional'
+                  ) {
+                    setTargetInventoryId(provId);
+                  }
+                }}
               >
                 {packageOptions.map((pkg) => {
                   const key = `${pkg.capture_session_id}:${pkg.export_id}`;
@@ -302,6 +323,11 @@ export default function RaspberryScannerDevicesModule({
               value={targetInventoryId}
               onChange={(e) => setTargetInventoryId(e.target.value)}
             >
+              {isProvisionalPackage ? (
+                <MenuItem value={provisionalSourceInventoryId}>
+                  {formatSourceInventoryLabel(provisionalSourceInventoryId)}
+                </MenuItem>
+              ) : null}
               {inventories.map((inv) => (
                 <MenuItem key={inv.id} value={inv.id}>
                   {inv.name}
@@ -347,7 +373,11 @@ export default function RaspberryScannerDevicesModule({
               <Button
                 variant="outlined"
                 color="primary"
-                disabled={confirmMutation.isPending || previewQuery.isLoading}
+                disabled={
+                  confirmMutation.isPending ||
+                  previewQuery.isLoading ||
+                  confirmBlockedByPreview
+                }
                 onClick={() => confirmMutation.mutate()}
               >
                 {t('raspberryScanner.confirmImport')}
@@ -356,16 +386,29 @@ export default function RaspberryScannerDevicesModule({
           </Stack>
 
           {previewQuery.isLoading ? <LoadingBlock /> : null}
-          {previewQuery.data?.csv_import ? (
-            <Alert severity="info">
-              {t('inventory.import_package.preview_ready', {
-                exportId: previewQuery.data.export_id,
-                valid: previewQuery.data.csv_import.valid_rows,
-                total: previewQuery.data.csv_import.total_rows,
-                rejected: previewQuery.data.csv_import.rejected_rows,
-                photos: previewQuery.data.included_photo_count,
-              })}
-            </Alert>
+          {previewCsv ? (
+            <Stack spacing={1} data-testid="remote-import-preview-summary">
+              <Alert severity={confirmBlockedByPreview ? 'warning' : 'info'}>
+                {t('inventory.import_package.preview_ready', {
+                  exportId: previewQuery.data?.export_id ?? '',
+                  valid: previewCsv.valid_rows,
+                  total: previewCsv.total_rows,
+                  rejected: previewCsv.rejected_rows,
+                  photos: previewQuery.data?.included_photo_count ?? 0,
+                })}
+              </Alert>
+              {previewRejectedSample.length > 0 ? (
+                <Typography variant="body2" color="text.secondary">
+                  {t('inventory.import_package.rejected_rows')}:
+                  {previewRejectedSample.map((row) => (
+                    <span key={`${row.row_index}-${row.rejection_code ?? 'x'}`}>
+                      {' '}
+                      · {row.rejection_code ?? row.status}
+                    </span>
+                  ))}
+                </Typography>
+              ) : null}
+            </Stack>
           ) : null}
           {previewQuery.isError ? (
             <ErrorAlert error={previewQuery.error} />

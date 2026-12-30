@@ -6525,8 +6525,6 @@ BEGIN
             FOREIGN KEY (client_id) REFERENCES dbo.clients(id),
         CONSTRAINT FK_remote_package_transfer_requests_device
             FOREIGN KEY (device_id) REFERENCES dbo.raspberry_scanner_devices(device_id),
-        CONSTRAINT FK_remote_package_transfer_requests_inventory
-            FOREIGN KEY (target_inventory_id) REFERENCES dbo.inventories(id),
         CONSTRAINT UX_remote_package_transfer_requests_idempotency
             UNIQUE (client_id, idempotency_key),
         CONSTRAINT CK_remote_package_transfer_requests_status CHECK (
@@ -6541,6 +6539,23 @@ BEGIN
         )
     );
 END;
+GO
+
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_owner_id') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests ADD claim_owner_id NVARCHAR(64) NULL;
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_fencing_token') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests
+        ADD claim_fencing_token BIGINT NOT NULL
+            CONSTRAINT DF_remote_package_transfer_claim_fencing_token DEFAULT (0);
+IF COL_LENGTH(N'dbo.remote_package_transfer_requests', N'claim_expires_at') IS NULL
+    ALTER TABLE dbo.remote_package_transfer_requests ADD claim_expires_at DATETIME2 NULL;
+IF EXISTS (
+    SELECT 1 FROM sys.foreign_keys
+    WHERE name = N'FK_remote_package_transfer_requests_inventory'
+      AND parent_object_id = OBJECT_ID(N'dbo.remote_package_transfer_requests')
+)
+    ALTER TABLE dbo.remote_package_transfer_requests
+        DROP CONSTRAINT FK_remote_package_transfer_requests_inventory;
 GO
 
 -- <<< FOLDED_FROM_MIGRATIONS_END

@@ -12,8 +12,8 @@ from src.api.dependencies import (
     get_inventory_recognition_config_use_case,
     require_raspberry_device_token,
 )
-from src.api.deps.security import RaspberryDeviceAuth
 from src.api.deps.inventory import get_list_raspberry_inventories_use_case
+from src.api.deps.security import RaspberryDeviceAuth
 from src.api.server import app
 from src.application.use_cases.inventories.list_raspberry_inventories import (
     ListRaspberryInventoriesUseCase,
