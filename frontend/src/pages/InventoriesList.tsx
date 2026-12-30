@@ -6,10 +6,6 @@ import {
   Button,
   Checkbox,
   DialogContentText,
-  FormControl,
-  InputLabel,
-  MenuItem,
-  Select,
   Stack,
   Typography,
 } from '@mui/material';
@@ -20,7 +16,6 @@ import { resolveApiErrorMessage } from '../utils/apiErrors';
 import { formatDate } from '../utils/formatDate';
 import { formatInventoryStatusLabel, inventoryStatusToBadgeSemantic } from '../utils/inventoryRowStatus';
 import {
-  BaseDialog,
   ConfirmDialog,
   ErrorAlert,
   FilterToolbar,
@@ -58,10 +53,8 @@ export default function InventoriesList() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [raspberryExporting, setRaspberryExporting] = useState(false);
-  const [importPickerOpen, setImportPickerOpen] = useState(false);
-  const [importPickerInventoryId, setImportPickerInventoryId] = useState('');
   const [importPackageOpen, setImportPackageOpen] = useState(false);
-  const [importInventoryId, setImportInventoryId] = useState('');
+  const [importPreferredExistingId, setImportPreferredExistingId] = useState('');
   const {
     page,
     pageSize,
@@ -96,11 +89,11 @@ export default function InventoriesList() {
 
   const { data, isLoading, isError, error, refetch } = useInventoriesList(listQuery);
   const inventories: InventoryListItem[] = data?.items ?? [];
-  const importPickerQuery = useInventoriesList(
+  const importListQuery = useInventoriesList(
     { page: 1, page_size: 200, sort_by: 'name', sort_dir: 'asc' },
-    { enabled: importPickerOpen }
+    { enabled: importPackageOpen }
   );
-  const importPickerInventories = importPickerQuery.data?.items ?? inventories;
+  const importListInventories = importListQuery.data?.items ?? inventories;
   const createMutation = useCreateInventory();
   const softDeleteMutation = useSoftDeleteInventories();
 
@@ -148,32 +141,12 @@ export default function InventoriesList() {
     if (created.id) navigate(pathToInventory(created.id));
   };
 
-  const openImportForInventory = (inventoryId: string) => {
-    setImportInventoryId(inventoryId);
-    setImportPickerOpen(false);
+  const handleOpenImport = () => {
+    const onlySelected =
+      selectedCount === 1 ? [...selectedIds].find((id) => Boolean(id)) ?? '' : '';
+    setImportPreferredExistingId(onlySelected);
     setImportPackageOpen(true);
   };
-
-  const handleOpenImport = () => {
-    if (selectedCount === 1) {
-      const onlyId = [...selectedIds][0];
-      if (onlyId) {
-        openImportForInventory(onlyId);
-        return;
-      }
-    }
-    const defaultId = inventories[0]?.id ?? importPickerInventories[0]?.id ?? '';
-    setImportPickerInventoryId(defaultId);
-    setImportPickerOpen(true);
-  };
-
-  const importTargetInventory = useMemo(
-    () =>
-      importPickerInventories.find((inv) => inv.id === importInventoryId) ??
-      inventories.find((inv) => inv.id === importInventoryId) ??
-      null,
-    [importInventoryId, importPickerInventories, inventories]
-  );
 
   const handleExportRaspberry = async () => {
     setRaspberryExporting(true);
@@ -538,53 +511,18 @@ export default function InventoriesList() {
         createInventoryFn={createMutation.mutateAsync}
       />
 
-      <BaseDialog
-        open={importPickerOpen}
-        onClose={() => setImportPickerOpen(false)}
-        title={t('inventory.import_package.pick_inventory_title')}
-        description={t('inventory.import_package.pick_inventory_subtitle')}
-        maxWidth="sm"
-        fullWidth
-        actions={
-          <>
-            <Button onClick={() => setImportPickerOpen(false)}>{t('common.cancel')}</Button>
-            <Button
-              variant="contained"
-              disabled={!importPickerInventoryId.trim()}
-              onClick={() => openImportForInventory(importPickerInventoryId.trim())}
-            >
-              {t('inventory.import_package.pick_inventory_continue')}
-            </Button>
-          </>
-        }
-      >
-        <FormControl fullWidth size="small" sx={{ mt: 1 }}>
-          <InputLabel id="inventories-import-pick-label">{t('inventory.column_inventory')}</InputLabel>
-          <Select
-            labelId="inventories-import-pick-label"
-            label={t('inventory.column_inventory')}
-            value={importPickerInventoryId}
-            onChange={(e) => setImportPickerInventoryId(e.target.value)}
-            disabled={importPickerQuery.isLoading}
-          >
-            {importPickerInventories.map((inv) => (
-              <MenuItem key={inv.id} value={inv.id}>
-                {inv.name}
-                {inv.client_name ? ` · ${inv.client_name}` : ''}
-              </MenuItem>
-            ))}
-          </Select>
-        </FormControl>
-      </BaseDialog>
-
       <ImportLocalInventoryPackageDialog
         open={importPackageOpen}
-        inventoryId={importInventoryId}
-        inventoryClientId={importTargetInventory?.client_id}
+        inventoryId=""
+        allowCreateFromPackage
+        existingInventoryOptions={importListInventories}
+        preferredExistingInventoryId={importPreferredExistingId}
         onClose={() => setImportPackageOpen(false)}
         onSuccess={(result: ImportInventorySuccess) => {
           setImportPackageOpen(false);
           void refetch();
+          const targetInventoryId =
+            result.kind === 'zip' ? result.data.inventory_id : importPreferredExistingId;
           if (result.kind === 'txt') {
             const txt = result.data;
             showSnackbar(
@@ -605,7 +543,7 @@ export default function InventoriesList() {
               'success'
             );
           }
-          if (importInventoryId) navigate(pathToInventory(importInventoryId));
+          if (targetInventoryId) navigate(pathToInventory(targetInventoryId));
         }}
       />
 

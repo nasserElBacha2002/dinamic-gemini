@@ -6,10 +6,13 @@ import {
   Button,
   CircularProgress,
   FormControl,
+  FormControlLabel,
   FormHelperText,
   InputLabel,
   LinearProgress,
   MenuItem,
+  Radio,
+  RadioGroup,
   Select,
   Stack,
   Typography,
@@ -31,9 +34,19 @@ import type {
   LocalInventoryPackageResponse,
 } from '../../../api/types';
 import { ApiError } from '../../../api/types';
+import { readStoredPackageManifestHint } from '../../../api/localInventoryPackageManifest';
 import { resolveApiErrorMessage } from '../../../utils/apiErrors';
 import BaseDialog from '../../../components/ui/BaseDialog';
 import { useClientSuppliers } from '../../../hooks/useClients';
+
+export type ImportDestinationMode = 'from_package' | 'existing';
+
+export interface ImportLocalInventoryPackagePickerOption {
+  id: string;
+  name: string;
+  client_id?: string | null;
+  client_name?: string | null;
+}
 
 export interface ImportLocalInventoryPackageDialogProps {
   open: boolean;
@@ -41,6 +54,10 @@ export interface ImportLocalInventoryPackageDialogProps {
   inventoryClientId?: string | null;
   /** Optional map of aisle_id → display label (usually aisle code). */
   aisleLabelById?: Record<string, string>;
+  /** When true (e.g. inventories list), user can materialize a provisional inventory from the ZIP manifest. */
+  allowCreateFromPackage?: boolean;
+  existingInventoryOptions?: ImportLocalInventoryPackagePickerOption[];
+  preferredExistingInventoryId?: string;
   onClose: () => void;
   onSuccess?: (result: ImportInventorySuccess) => void;
 }
@@ -60,11 +77,24 @@ export default function ImportLocalInventoryPackageDialog({
   inventoryId,
   inventoryClientId,
   aisleLabelById,
+  allowCreateFromPackage = false,
+  existingInventoryOptions,
+  preferredExistingInventoryId,
   onClose,
   onSuccess,
 }: ImportLocalInventoryPackageDialogProps) {
   const { t } = useTranslation();
   const inputRef = useRef<HTMLInputElement>(null);
+  const lockedInventoryId = inventoryId.trim();
+  const showDestinationChoice = allowCreateFromPackage && !lockedInventoryId;
+  const [destinationMode, setDestinationMode] = useState<ImportDestinationMode>(
+    showDestinationChoice ? 'from_package' : 'existing'
+  );
+  const [existingInventoryId, setExistingInventoryId] = useState('');
+  const [packageManifestInventoryId, setPackageManifestInventoryId] = useState('');
+  const [packageManifestName, setPackageManifestName] = useState('');
+  const [packageManifestProvisional, setPackageManifestProvisional] = useState(false);
+  const [packageManifestClientId, setPackageManifestClientId] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<ImportPreview | null>(null);
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>('SKIP');
@@ -73,7 +103,21 @@ export default function ImportLocalInventoryPackageDialog({
   const [error, setError] = useState<string | null>(null);
   const [selectedSupplierId, setSelectedSupplierId] = useState('');
   const [supplierValidationError, setSupplierValidationError] = useState('');
-  const clientId = inventoryClientId?.trim() || undefined;
+  const effectiveInventoryId =
+    destinationMode === 'from_package'
+      ? packageManifestInventoryId.trim()
+      : lockedInventoryId || existingInventoryId.trim();
+  const selectedExistingInventory = useMemo(
+    () => existingInventoryOptions?.find((inv) => inv.id === existingInventoryId.trim()),
+    [existingInventoryId, existingInventoryOptions]
+  );
+  const clientId = (
+    destinationMode === 'from_package'
+      ? packageManifestClientId
+      : inventoryClientId?.trim() ||
+        selectedExistingInventory?.client_id?.trim() ||
+        ''
+  ).trim() || undefined;
   const suppliersQuery = useClientSuppliers(
     clientId,
     { page: 1, page_size: 200 },
@@ -86,6 +130,12 @@ export default function ImportLocalInventoryPackageDialog({
 
   useEffect(() => {
     if (!open) return;
+    setDestinationMode(showDestinationChoice ? 'from_package' : 'existing');
+    setExistingInventoryId(preferredExistingInventoryId?.trim() ?? '');
+    setPackageManifestInventoryId('');
+    setPackageManifestName('');
+    setPackageManifestProvisional(false);
+    setPackageManifestClientId('');
     setFile(null);
     setPreview(null);
     setConflictPolicy('SKIP');
@@ -94,7 +144,7 @@ export default function ImportLocalInventoryPackageDialog({
     setSelectedSupplierId('');
     setSupplierValidationError('');
     if (inputRef.current) inputRef.current.value = '';
-  }, [open]);
+  }, [open, preferredExistingInventoryId, showDestinationChoice]);
 
   useEffect(() => {
     if (!open) return;
@@ -112,6 +162,19 @@ export default function ImportLocalInventoryPackageDialog({
     onClose();
   };
 
+  const applyManifestHint = async (next: File | null) => {
+    setPackageManifestInventoryId('');
+    setPackageManifestName('');
+    setPackageManifestProvisional(false);
+    setPackageManifestClientId('');
+    if (!next || !isZipImportFile(next)) return;
+    const hint = await readStoredPackageManifestHint(next);
+    if (hint?.inventory_id) setPackageManifestInventoryId(hint.inventory_id);
+    if (hint?.inventory_name) setPackageManifestName(hint.inventory_name);
+    setPackageManifestProvisional(Boolean(hint?.inventory_provisional));
+    if (hint?.client_id) setPackageManifestClientId(hint.client_id);
+  };
+
   const handlePreview = async () => {
     if (!file) {
       setError(t('inventory.import_package.file_required'));
@@ -121,14 +184,30 @@ export default function ImportLocalInventoryPackageDialog({
       setError(t('inventory.import_package.invalid_file_type'));
       return;
     }
+    if (destinationMode === 'from_package' && isTxtImportFile(file)) {
+      setError(t('inventory.import_package.from_package_txt_unsupported'));
+      return;
+    }
+    if (!effectiveInventoryId) {
+      setError(
+        destinationMode === 'from_package'
+          ? t('inventory.import_package.from_package_zip_required')
+          : t('inventory.import_package.existing_inventory_required')
+      );
+      return;
+    }
     setError(null);
     setBusy('preview');
     try {
       if (isTxtImportFile(file)) {
-        const result = await previewDinamicScannerTxtImport(inventoryId, file);
+        const result = await previewDinamicScannerTxtImport(effectiveInventoryId, file);
         setPreview({ kind: 'txt', data: result });
       } else {
-        const result = await uploadLocalInventoryPackage(inventoryId, file, setUploadProgress);
+        const result = await uploadLocalInventoryPackage(
+          effectiveInventoryId,
+          file,
+          setUploadProgress
+        );
         setPreview({ kind: 'zip', data: result });
       }
     } catch (e) {
@@ -167,14 +246,14 @@ export default function ImportLocalInventoryPackageDialog({
           setSupplierValidationError(t('inventory.import_package.supplier_required'));
           return;
         }
-        const result = await confirmDinamicScannerTxtImport(inventoryId, {
+        const result = await confirmDinamicScannerTxtImport(effectiveInventoryId, {
           export_id: preview.data.csv_import.export_id,
           conflict_policy: conflictPolicy,
           client_supplier_id: selectedSupplierId || undefined,
         });
         onSuccess?.({ kind: 'txt', data: result });
       } else {
-        const result = await confirmLocalInventoryPackage(inventoryId, {
+        const result = await confirmLocalInventoryPackage(effectiveInventoryId, {
           export_id: preview.data.export_id,
           conflict_policy: conflictPolicy,
         });
@@ -232,7 +311,7 @@ export default function ImportLocalInventoryPackageDialog({
             <Button
               variant="contained"
               onClick={() => void handlePreview()}
-              disabled={!file || busy === 'preview'}
+              disabled={!file || busy === 'preview' || !effectiveInventoryId}
               data-testid="import-package-preview"
               startIcon={busy === 'preview' ? <CircularProgress size={16} color="inherit" /> : undefined}
             >
@@ -260,6 +339,75 @@ export default function ImportLocalInventoryPackageDialog({
         <Typography variant="body2" color="text.secondary">
           {t('inventory.import_package.help')}
         </Typography>
+
+        {showDestinationChoice ? (
+          <FormControl component="fieldset" disabled={Boolean(busy)}>
+            <Typography variant="subtitle2" component="legend" sx={{ mb: 0.5 }}>
+              {t('inventory.import_package.destination_legend')}
+            </Typography>
+            <RadioGroup
+              value={destinationMode}
+              onChange={(e) => {
+                setDestinationMode(e.target.value as ImportDestinationMode);
+                setPreview(null);
+                setError(null);
+              }}
+            >
+              <FormControlLabel
+                value="from_package"
+                control={<Radio size="small" />}
+                label={t('inventory.import_package.destination_from_package')}
+              />
+              <FormControlLabel
+                value="existing"
+                control={<Radio size="small" />}
+                label={t('inventory.import_package.destination_existing')}
+              />
+            </RadioGroup>
+          </FormControl>
+        ) : null}
+
+        {showDestinationChoice && destinationMode === 'existing' ? (
+          <FormControl fullWidth size="small">
+            <InputLabel id="import-existing-inventory">
+              {t('inventory.import_package.existing_inventory_label')}
+            </InputLabel>
+            <Select
+              labelId="import-existing-inventory"
+              label={t('inventory.import_package.existing_inventory_label')}
+              value={existingInventoryId}
+              onChange={(e) => {
+                setExistingInventoryId(e.target.value);
+                setPreview(null);
+              }}
+              disabled={Boolean(busy)}
+            >
+              {(existingInventoryOptions ?? []).map((inv) => (
+                <MenuItem key={inv.id} value={inv.id}>
+                  {inv.name}
+                  {inv.client_name ? ` · ${inv.client_name}` : ''}
+                </MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+        ) : null}
+
+        {showDestinationChoice &&
+        destinationMode === 'from_package' &&
+        packageManifestInventoryId ? (
+          <Alert severity="info" data-testid="import-package-from-manifest-hint">
+            {packageManifestProvisional
+              ? t('inventory.import_package.from_package_provisional_hint', {
+                  name: packageManifestName || packageManifestInventoryId,
+                  inventoryId: packageManifestInventoryId,
+                })
+              : t('inventory.import_package.from_package_manifest_hint', {
+                  name: packageManifestName || packageManifestInventoryId,
+                  inventoryId: packageManifestInventoryId,
+                })}
+          </Alert>
+        ) : null}
+
         <Button variant="outlined" component="label" disabled={Boolean(busy)} data-testid="import-package-pick-file">
           {file ? file.name : t('inventory.import_package.choose_file')}
           <input
@@ -273,6 +421,7 @@ export default function ImportLocalInventoryPackageDialog({
               setPreview(null);
               setSelectedSupplierId('');
               setSupplierValidationError('');
+              void applyManifestHint(next);
               setError(
                 next && invalidImportFile(next)
                   ? t('inventory.import_package.invalid_file_type')

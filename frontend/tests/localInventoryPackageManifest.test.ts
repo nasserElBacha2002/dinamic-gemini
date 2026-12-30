@@ -2,12 +2,18 @@ import { File as NodeFile } from 'node:buffer';
 import { webcrypto } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { uploadLocalInventoryPackage } from '../src/api/localInventoryPackagesApi';
-import { readStoredPackageInventory } from '../src/api/localInventoryPackageManifest';
+import {
+  readStoredPackageInventory,
+  readStoredPackageManifestHint,
+} from '../src/api/localInventoryPackageManifest';
 
-function storedManifest(inventoryId: string): File {
+function storedManifest(
+  inventoryId: string,
+  extra: Record<string, unknown> = {}
+): File {
   const encoder = new TextEncoder();
   const name = encoder.encode('manifest.json');
-  const body = encoder.encode(JSON.stringify({ inventory_id: inventoryId }));
+  const body = encoder.encode(JSON.stringify({ inventory_id: inventoryId, ...extra }));
   const centralOffset = 30 + name.length + body.length;
   const centralSize = 46 + name.length;
   const zip = new Uint8Array(centralOffset + centralSize + 22);
@@ -30,6 +36,23 @@ function storedManifest(inventoryId: string): File {
 describe('stored ZIP manifest preflight', () => {
   it('reads the package inventory from the ZIP', async () => {
     await expect(readStoredPackageInventory(storedManifest('inv-1'))).resolves.toBe('inv-1');
+  });
+
+  it('reads provisional manifest hints from the ZIP', async () => {
+    await expect(
+      readStoredPackageManifestHint(
+        storedManifest('inv-prov', {
+          inventory_provisional: true,
+          inventory_name: 'Local capture',
+          client_id: 'client-1',
+        })
+      )
+    ).resolves.toMatchObject({
+      inventory_id: 'inv-prov',
+      inventory_provisional: true,
+      inventory_name: 'Local capture',
+      client_id: 'client-1',
+    });
   });
 
   it('rejects a different inventory before any network request', async () => {

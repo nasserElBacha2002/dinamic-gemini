@@ -339,7 +339,9 @@ export default function RaspberryScannerDevicesModule({
             >
               {isProvisionalPackage ? (
                 <MenuItem value={provisionalSourceInventoryId}>
-                  {formatSourceInventoryLabel(provisionalSourceInventoryId)}
+                  {t('raspberryScanner.createInventoryFromPackage', {
+                    label: formatSourceInventoryLabel(provisionalSourceInventoryId),
+                  })}
                 </MenuItem>
               ) : null}
               {inventories
