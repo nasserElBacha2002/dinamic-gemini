@@ -38,6 +38,7 @@ from src.application.use_cases.clients.get_client_recognition_config import (
 )
 from src.application.use_cases.clients.get_raspberry_recognition_config import (
     GetRaspberryRecognitionConfigUseCase,
+    OfflineRaspberryClientConfig,
 )
 from src.application.use_cases.inventories.get_inventory_recognition_config import (
     GetInventoryRecognitionConfigCommand,
@@ -139,7 +140,7 @@ def get_raspberry_recognition_config(
         reraise_if_mapped(exc)
         raise
 
-    clients = bundle.clients
+    clients: list[OfflineRaspberryClientConfig] = list(bundle.clients)
     if auth.uses_per_device_token:
         device_client = (auth.client_id or "").strip()
         clients = [c for c in clients if c.client_id == device_client]

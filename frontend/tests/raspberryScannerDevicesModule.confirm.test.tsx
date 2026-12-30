@@ -5,8 +5,10 @@ import { describe, expect, it, vi } from 'vitest';
 import i18n from '../src/i18n';
 import RaspberryScannerDevicesModule from '../src/features/clients/components/RaspberryScannerDevicesModule';
 
-const getRemotePackageTransfer = vi.fn();
-const getRemotePackageTransferPackagePreview = vi.fn();
+const { getRemotePackageTransfer, getRemotePackageTransferPackagePreview } = vi.hoisted(() => ({
+  getRemotePackageTransfer: vi.fn(),
+  getRemotePackageTransferPackagePreview: vi.fn(),
+}));
 
 vi.mock('../src/api/raspberryScannerDevicesApi', () => ({
   listRaspberryScannerDevices: vi.fn(async () => ({
