@@ -62,9 +62,18 @@ class DeviceOnlineService:
             online = self._online_client_factory()
         except InventoryBackendClientError as exc:
             return {"outcome": "skipped", "reason": exc.code}
+        def session_client_id(session_id: str) -> str | None:
+            session = self._session_store.load_session(session_id)
+            if session is None:
+                return None
+            selection = getattr(session, "selection", None) or {}
+            value = selection.get("client_id") if isinstance(selection, dict) else None
+            return str(value).strip() if value else None
+
         catalog = build_device_catalog_payload(
             client_id=client_id,
             package_upload_store=self._package_upload_store,
+            capture_session_client_id=session_client_id,
         )
         try:
             online.post_heartbeat(
@@ -91,10 +100,18 @@ class DeviceOnlineService:
         for item in pending:
             transfer_id = str(item.get("transfer_id") or "").strip()
             session_id = str(item.get("source_capture_session_id") or "").strip()
-            if not transfer_id or not session_id:
+            export_id = str(item.get("source_export_id") or "").strip()
+            if not transfer_id or not session_id or not export_id:
                 failed += 1
                 continue
-            if self._execute_transfer(online, transfer_id=transfer_id, session_id=session_id):
+            if self._execute_transfer(
+                online,
+                transfer_id=transfer_id,
+                session_id=session_id,
+                expected_export_id=export_id,
+                expected_source_inventory_id=str(item.get("source_inventory_id") or "").strip()
+                or None,
+            ):
                 processed += 1
             else:
                 failed += 1
@@ -106,6 +123,8 @@ class DeviceOnlineService:
         *,
         transfer_id: str,
         session_id: str,
+        expected_export_id: str,
+        expected_source_inventory_id: str | None,
     ) -> bool:
         with self._lock:
             session = self._session_store.load_session(session_id)
@@ -125,18 +144,88 @@ class DeviceOnlineService:
             except Exception as exc:
                 LOGGER.warning("remote transfer %s export failed: %s", transfer_id, exc)
                 return False
-            zip_bytes = export_outcome.zip_path.read_bytes()
+            if export_outcome.export_id != expected_export_id:
+                LOGGER.warning(
+                    "remote transfer %s: export id mismatch (expected %s got %s)",
+                    transfer_id,
+                    expected_export_id,
+                    export_outcome.export_id,
+                )
+                return False
+            if expected_source_inventory_id:
+                context_inv = str(context.inventory_id or "").strip()
+                if context_inv and context_inv != expected_source_inventory_id:
+                    LOGGER.warning(
+                        "remote transfer %s: inventory id mismatch (expected %s got %s)",
+                        transfer_id,
+                        expected_source_inventory_id,
+                        context_inv,
+                    )
+                    return False
             file_name = export_outcome.zip_path.name
             try:
                 online.preview_remote_transfer(
                     transfer_id=transfer_id,
-                    zip_bytes=zip_bytes,
+                    zip_path=export_outcome.zip_path,
                     file_name=file_name,
                 )
             except InventoryBackendClientError as exc:
                 LOGGER.warning("remote transfer %s upload failed: %s", transfer_id, exc)
                 return False
             return True
+
+
+def _run_heartbeat_loop(
+    stop_event: threading.Event,
+    service: DeviceOnlineService,
+    *,
+    interval_seconds: int,
+    initial_delay_seconds: int,
+) -> None:
+    heartbeat_interval = max(
+        30,
+        int(os.environ.get("DINAMIC_RASPBERRY_HEARTBEAT_INTERVAL_SECONDS", str(interval_seconds))),
+    )
+    backoff = 1.0
+    if initial_delay_seconds > 0:
+        stop_event.wait(initial_delay_seconds)
+    next_tick = 0.0
+    while not stop_event.is_set():
+        now = time.monotonic()
+        if now >= next_tick:
+            outcome = service.send_heartbeat()
+            if outcome.get("outcome") == "success":
+                backoff = 1.0
+            else:
+                backoff = min(backoff * 2, float(heartbeat_interval))
+            next_tick = now + backoff if outcome.get("outcome") != "success" else now + heartbeat_interval
+        stop_event.wait(1)
+
+
+def _run_transfer_loop(
+    stop_event: threading.Event,
+    service: DeviceOnlineService,
+    *,
+    initial_delay_seconds: int,
+) -> None:
+    transfer_interval = max(
+        15,
+        int(os.environ.get("DINAMIC_RASPBERRY_REMOTE_TRANSFER_POLL_SECONDS", "30")),
+    )
+    backoff = 1.0
+    if initial_delay_seconds > 0:
+        stop_event.wait(initial_delay_seconds)
+    next_tick = 0.0
+    while not stop_event.is_set():
+        now = time.monotonic()
+        if now >= next_tick:
+            stats = service.process_pending_remote_transfers()
+            if stats.get("failed", 0) and not stats.get("processed", 0):
+                backoff = min(backoff * 2, float(transfer_interval))
+            else:
+                backoff = 1.0
+            next_tick = now + (backoff if stats.get("failed", 0) else transfer_interval)
+        stop_event.wait(1)
 
 
 def run_device_online_worker(
@@ -146,24 +235,25 @@ def run_device_online_worker(
     interval_seconds: int,
     initial_delay_seconds: int = 5,
 ) -> None:
-    heartbeat_interval = max(
-        30,
-        int(os.environ.get("DINAMIC_RASPBERRY_HEARTBEAT_INTERVAL_SECONDS", str(interval_seconds))),
+    workers_started = getattr(run_device_online_worker, "_workers_started", False)
+    if workers_started:
+        LOGGER.warning("device online worker already running; skip duplicate start")
+        return
+    run_device_online_worker._workers_started = True  # type: ignore[attr-defined]
+    heartbeat_thread = threading.Thread(
+        target=_run_heartbeat_loop,
+        args=(stop_event, service),
+        kwargs={"interval_seconds": interval_seconds, "initial_delay_seconds": initial_delay_seconds},
+        name="raspberry-online-heartbeat",
+        daemon=True,
     )
-    transfer_interval = max(
-        15,
-        int(os.environ.get("DINAMIC_RASPBERRY_REMOTE_TRANSFER_POLL_SECONDS", "30")),
+    transfer_thread = threading.Thread(
+        target=_run_transfer_loop,
+        args=(stop_event, service),
+        kwargs={"initial_delay_seconds": initial_delay_seconds},
+        name="raspberry-online-transfers",
+        daemon=True,
     )
-    if initial_delay_seconds > 0:
-        stop_event.wait(initial_delay_seconds)
-    last_heartbeat = 0.0
-    last_transfer = 0.0
-    while not stop_event.is_set():
-        now = time.monotonic()
-        if now - last_heartbeat >= heartbeat_interval:
-            service.send_heartbeat()
-            last_heartbeat = now
-        if now - last_transfer >= transfer_interval:
-            service.process_pending_remote_transfers()
-            last_transfer = now
-        stop_event.wait(1)
+    heartbeat_thread.start()
+    transfer_thread.start()
+    stop_event.wait()

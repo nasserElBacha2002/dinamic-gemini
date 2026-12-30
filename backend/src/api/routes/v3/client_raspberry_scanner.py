@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
@@ -48,13 +49,44 @@ from src.domain.raspberry_scanner.entities import (
 router = APIRouter(tags=["clients-v3-raspberry"])
 
 
+def _catalog_for_client_view(
+    catalog: dict[str, Any] | None, *, client_id: str
+) -> dict[str, Any] | None:
+    if catalog is None:
+        return None
+    cid = client_id.strip()
+    catalog_client = str(catalog.get("client_id") or cid).strip()
+    if catalog_client != cid:
+        return {"client_id": cid, "inventories": [], "packages": []}
+    inventories_raw = catalog.get("inventories")
+    packages_raw = catalog.get("packages")
+    inventories = (
+        [
+            entry
+            for entry in inventories_raw
+            if isinstance(entry, dict) and str(entry.get("client_id") or cid).strip() in {"", cid}
+        ]
+        if isinstance(inventories_raw, list)
+        else []
+    )
+    packages = (
+        [entry for entry in packages_raw if isinstance(entry, dict)]
+        if isinstance(packages_raw, list)
+        else []
+    )
+    return {"client_id": cid, "inventories": inventories, "packages": packages}
+
+
 def _online_grace() -> timedelta:
     return timedelta(seconds=load_settings().raspberry_device_online_grace_seconds)
 
 
-def _device_response(device: RaspberryScannerDevice, *, now: datetime) -> RaspberryScannerDeviceResponse:
+def _device_response(
+    device: RaspberryScannerDevice, *, now: datetime
+) -> RaspberryScannerDeviceResponse:
     meta = device.metadata or {}
-    catalog = meta.get("catalog") if isinstance(meta.get("catalog"), dict) else None
+    raw_catalog = meta.get("catalog") if isinstance(meta.get("catalog"), dict) else None
+    catalog = _catalog_for_client_view(raw_catalog, client_id=device.client_id)
     online = (
         device.last_heartbeat_at is not None
         and not device.is_revoked
@@ -113,9 +145,7 @@ def list_client_raspberry_devices(
         reraise_if_mapped(exc)
         raise
     now = datetime.now(timezone.utc)
-    return RaspberryScannerDeviceListResponse(
-        items=[_device_response(d, now=now) for d in devices]
-    )
+    return RaspberryScannerDeviceListResponse(items=[_device_response(d, now=now) for d in devices])
 
 
 @router.post(
@@ -164,11 +194,11 @@ def revoke_raspberry_device(
     use_case: RevokeRaspberryDeviceUseCase = Depends(get_revoke_raspberry_device_use_case),
 ) -> RaspberryScannerDeviceResponse:
     try:
-        device = use_case.execute(RevokeRaspberryDeviceCommand(device_id=device_id))
+        device = use_case.execute(
+            RevokeRaspberryDeviceCommand(client_id=client_id, device_id=device_id)
+        )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    if device.client_id != client_id.strip():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="device not found")
     now = datetime.now(timezone.utc)
     return _device_response(device, now=now)
 
@@ -207,9 +237,7 @@ def create_remote_package_transfer(
     except Exception as exc:
         reraise_if_mapped(exc)
         raise
-    response.status_code = (
-        status.HTTP_200_OK if result.duplicate else status.HTTP_201_CREATED
-    )
+    response.status_code = status.HTTP_200_OK if result.duplicate else status.HTTP_201_CREATED
     return _transfer_response(result.transfer, duplicate=result.duplicate)
 
 

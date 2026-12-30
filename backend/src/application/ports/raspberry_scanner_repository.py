@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from src.domain.raspberry_scanner.entities import (
     RaspberryScannerDevice,
@@ -24,6 +24,26 @@ class RaspberryScannerRepository(ABC):
 
     @abstractmethod
     def save_device(self, device: RaspberryScannerDevice) -> None: ...
+
+    @abstractmethod
+    def try_update_device_heartbeat(
+        self,
+        device_id: str,
+        *,
+        last_heartbeat_at: datetime,
+        software_version: str | None,
+        metadata: dict | None,
+        updated_at: datetime,
+    ) -> RaspberryScannerDevice | None: ...
+
+    @abstractmethod
+    def recover_stale_transfers_for_device(
+        self,
+        device_id: str,
+        *,
+        now: datetime,
+        stale_after: timedelta,
+    ) -> int: ...
 
     @abstractmethod
     def get_transfer_by_id(self, transfer_id: str) -> RemotePackageTransferRequest | None: ...

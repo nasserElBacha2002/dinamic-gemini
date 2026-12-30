@@ -175,6 +175,66 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                 ),
             )
 
+    def try_update_device_heartbeat(
+        self,
+        device_id: str,
+        *,
+        last_heartbeat_at: datetime,
+        software_version: str | None,
+        metadata: dict | None,
+        updated_at: datetime,
+    ) -> RaspberryScannerDevice | None:
+        metadata_json = (
+            json.dumps(metadata, separators=(",", ":"), sort_keys=True)
+            if metadata is not None
+            else None
+        )
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE raspberry_scanner_devices
+                SET last_heartbeat_at = ?,
+                    software_version = ?,
+                    metadata_json = ?,
+                    updated_at = ?
+                WHERE device_id = ? AND revoked_at IS NULL
+                """,
+                (
+                    last_heartbeat_at,
+                    software_version,
+                    metadata_json,
+                    updated_at,
+                    device_id,
+                ),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return None
+        return self.get_device_by_id(device_id)
+
+    def recover_stale_transfers_for_device(
+        self,
+        device_id: str,
+        *,
+        now: datetime,
+        stale_after,
+    ) -> int:
+        cutoff = now - stale_after
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET status = N'pending',
+                    error_code = N'TRANSFER_STALE_RECOVERED',
+                    error_message = N'transfer claim expired; eligible for retry',
+                    updated_at = ?
+                WHERE device_id = ?
+                  AND status IN (N'transferring', N'received')
+                  AND updated_at <= ?
+                """,
+                (now, device_id, cutoff),
+            )
+            return int(cursor.rowcount or 0)
+
     def get_transfer_by_id(self, transfer_id: str) -> RemotePackageTransferRequest | None:
         with sql_repository_cursor(self._client) as cursor:
             cursor.execute(f"{_TRANSFER_SELECT} WHERE id = ?", (transfer_id,))

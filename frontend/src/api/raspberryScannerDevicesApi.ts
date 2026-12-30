@@ -14,6 +14,42 @@ function clientBase(clientId: string): string {
   return `${API_BASE}${V3_CLIENTS_BASE}/${encodeURIComponent(clientId)}`;
 }
 
+export interface RegisterRaspberryDeviceRequest {
+  device_id: string;
+  display_name: string;
+}
+
+export interface RegisterRaspberryDeviceResponse {
+  device_id: string;
+  client_id: string;
+  display_name: string;
+  device_token: string;
+  created_at: string;
+}
+
+export async function registerRaspberryScannerDevice(
+  clientId: string,
+  body: RegisterRaspberryDeviceRequest,
+  signal?: AbortSignal
+): Promise<RegisterRaspberryDeviceResponse> {
+  return apiRequestJson(`${clientBase(clientId)}/raspberry-devices`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+    signal,
+  });
+}
+
+export async function revokeRaspberryScannerDevice(
+  clientId: string,
+  deviceId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  await apiRequestJson(
+    `${clientBase(clientId)}/raspberry-devices/${encodeURIComponent(deviceId)}/revoke`,
+    { method: 'POST', signal }
+  );
+}
+
 export async function listRaspberryScannerDevices(
   clientId: string,
   signal?: AbortSignal

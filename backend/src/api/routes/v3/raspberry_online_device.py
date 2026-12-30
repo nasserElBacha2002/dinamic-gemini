@@ -10,7 +10,10 @@ from src.api.deps.raspberry_scanner import (
     get_list_pending_remote_transfers_use_case,
     get_raspberry_heartbeat_use_case,
 )
-from src.api.deps.security import RaspberryDeviceAuth, require_registered_raspberry_device
+from src.api.deps.security import (
+    RaspberryDeviceAuth,
+    require_per_device_registered_raspberry_device,
+)
 from src.api.errors import reraise_if_mapped
 from src.api.routes.v3.client_raspberry_scanner import _transfer_response
 from src.api.schemas.local_inventory_package_schemas import LocalInventoryPackageResponse
@@ -39,7 +42,7 @@ router = APIRouter(
 )
 def raspberry_heartbeat(
     body: RaspberryHeartbeatRequest,
-    auth: RaspberryDeviceAuth = Depends(require_registered_raspberry_device),
+    auth: RaspberryDeviceAuth = Depends(require_per_device_registered_raspberry_device),
     use_case: RaspberryHeartbeatUseCase = Depends(get_raspberry_heartbeat_use_case),
 ) -> None:
     assert auth.device_id is not None
@@ -64,16 +67,14 @@ def raspberry_heartbeat(
     summary="Poll pending remote package transfer requests",
 )
 def list_pending_remote_package_transfers(
-    auth: RaspberryDeviceAuth = Depends(require_registered_raspberry_device),
+    auth: RaspberryDeviceAuth = Depends(require_per_device_registered_raspberry_device),
     use_case: ListPendingRemoteTransfersUseCase = Depends(
         get_list_pending_remote_transfers_use_case
     ),
 ) -> RemotePackageTransferListResponse:
     assert auth.device_id is not None
     items = use_case.execute(auth.device_id)
-    return RemotePackageTransferListResponse(
-        items=[_transfer_response(t) for t in items]
-    )
+    return RemotePackageTransferListResponse(items=[_transfer_response(t) for t in items])
 
 
 @router.post(
@@ -84,28 +85,47 @@ def list_pending_remote_package_transfers(
 async def preview_remote_package_transfer(
     transfer_id: str,
     file: UploadFile = File(...),
-    auth: RaspberryDeviceAuth = Depends(require_registered_raspberry_device),
+    auth: RaspberryDeviceAuth = Depends(require_per_device_registered_raspberry_device),
     use_case: DevicePreviewRemoteTransferUseCase = Depends(
         get_device_preview_remote_transfer_use_case
     ),
 ) -> LocalInventoryPackageResponse:
     from src.api.routes.v3.local_inventory_packages import _response as package_response
+    from src.application.services.upload_stream_io import spool_upload_to_tempfile
+    from src.config import load_settings
 
     assert auth.device_id is not None
-    payload = await file.read()
-    if not payload:
+    settings = load_settings()
+    max_bytes = int(
+        getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024)
+    )
+    try:
+        spooled, size, _digest = spool_upload_to_tempfile(file.file, max_file_bytes=max_bytes)
+    except ValueError as exc:
+        if "exceeds max size" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if size <= 0:
+        spooled.close()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="empty file")
     try:
-        _transfer, package = use_case.execute(
-            DevicePreviewRemoteTransferCommand(
-                device_id=auth.device_id,
-                transfer_id=transfer_id,
-                zip_bytes=payload,
+        spooled.seek(0)
+        try:
+            _transfer, package = use_case.execute(
+                DevicePreviewRemoteTransferCommand(
+                    device_id=auth.device_id,
+                    transfer_id=transfer_id,
+                    zip_content=spooled,
+                )
             )
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except Exception as exc:
-        reraise_if_mapped(exc)
-        raise
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except Exception as exc:
+            reraise_if_mapped(exc)
+            raise
+    finally:
+        spooled.close()
     return package_response(package, duplicate=False)

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from inventory_backend_client import InventoryBackendClientError, inventory_backend_client_from_environment
@@ -71,20 +74,44 @@ class RaspberryOnlineClient:
             )
         return [item for item in items if isinstance(item, dict)]
 
-    def preview_remote_transfer(self, *, transfer_id: str, zip_bytes: bytes, file_name: str) -> dict[str, Any]:
+    def preview_remote_transfer(
+        self,
+        *,
+        transfer_id: str,
+        file_name: str,
+        zip_path: Path | None = None,
+        zip_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
         boundary = f"dinamic-transfer-{transfer_id[:8]}"
         safe_name = file_name.replace('"', "_")
-        body = b"".join(
+        header = b"".join(
             [
                 f"--{boundary}\r\n".encode(),
                 (
                     f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
                     f"Content-Type: application/zip\r\n\r\n"
                 ).encode(),
-                zip_bytes,
-                f"\r\n--{boundary}--\r\n".encode(),
             ]
         )
+        footer = f"\r\n--{boundary}--\r\n".encode()
+        if zip_path is not None:
+            return self._post_multipart_file(
+                url_path=(
+                    f"/api/v3/raspberry/remote-package-transfers/"
+                    f"{urllib.parse.quote(transfer_id, safe='')}/preview"
+                ),
+                header=header,
+                footer=footer,
+                file_path=zip_path,
+                content_type=f"multipart/form-data; boundary={boundary}",
+            )
+        elif zip_bytes is not None:
+            body = header + zip_bytes + footer
+        else:
+            raise InventoryBackendClientError(
+                "BACKEND_INVALID_REQUEST",
+                "zip_path or zip_bytes is required for remote transfer preview",
+            )
         url = (
             f"{self._config.base_url}/api/v3/raspberry/remote-package-transfers/"
             f"{urllib.parse.quote(transfer_id, safe='')}/preview"
@@ -95,6 +122,71 @@ class RaspberryOnlineClient:
             body=body,
             content_type=f"multipart/form-data; boundary={boundary}",
         )
+
+    def _post_multipart_file(
+        self,
+        *,
+        url_path: str,
+        header: bytes,
+        footer: bytes,
+        file_path: Path,
+        content_type: str,
+    ) -> dict[str, Any]:
+        parsed = urllib.parse.urlparse(self._config.base_url)
+        if not parsed.hostname:
+            raise InventoryBackendClientError("BACKEND_INVALID_URL", "invalid backend base URL")
+        content_length = len(header) + file_path.stat().st_size + len(footer)
+        conn: http.client.HTTPConnection | http.client.HTTPSConnection
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port or 443,
+                timeout=self._config.timeout_seconds,
+                context=ssl.create_default_context(),
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                parsed.hostname,
+                parsed.port or 80,
+                timeout=self._config.timeout_seconds,
+            )
+        try:
+            conn.putrequest("POST", url_path)
+            for key, value in self._headers().items():
+                conn.putheader(key, value)
+            conn.putheader("Content-Type", content_type)
+            conn.putheader("Content-Length", str(content_length))
+            conn.endheaders()
+            conn.send(header)
+            with file_path.open("rb") as handle:
+                while True:
+                    piece = handle.read(1024 * 1024)
+                    if not piece:
+                        break
+                    conn.send(piece)
+            conn.send(footer)
+            response = conn.getresponse()
+            raw_bytes = response.read()
+            status = response.status
+        except OSError as exc:
+            raise InventoryBackendClientError(
+                "BACKEND_UNAVAILABLE",
+                f"backend unavailable: {exc}",
+            ) from exc
+        finally:
+            conn.close()
+        if status < 200 or status >= 300:
+            raise InventoryBackendClientError(
+                "BACKEND_HTTP_ERROR",
+                f"unexpected HTTP status {status}",
+                http_status=status,
+            )
+        if not raw_bytes:
+            return {}
+        parsed_json = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed_json, dict):
+            raise InventoryBackendClientError("BACKEND_INVALID_JSON", "expected JSON object")
+        return parsed_json
 
     def _request(
         self,

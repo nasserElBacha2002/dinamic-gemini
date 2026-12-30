@@ -3,11 +3,16 @@ import { useTranslation } from 'react-i18next';
 import {
   Alert,
   Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
   FormControl,
   InputLabel,
   MenuItem,
   Select,
   Stack,
+  TextField,
   Typography,
 } from '@mui/material';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -17,6 +22,8 @@ import {
   createRemotePackageTransfer,
   getRemotePackageTransfer,
   listRaspberryScannerDevices,
+  registerRaspberryScannerDevice,
+  revokeRaspberryScannerDevice,
 } from '../../../api/raspberryScannerDevicesApi';
 import { queryKeys } from '../../../api/queryKeys';
 import { ErrorAlert, LoadingBlock, SectionCard, StatusBadge } from '../../../components/ui';
@@ -47,6 +54,10 @@ export default function RaspberryScannerDevicesModule({
   const [targetInventoryId, setTargetInventoryId] = useState('');
   const [activeTransferId, setActiveTransferId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [registerDeviceId, setRegisterDeviceId] = useState('');
+  const [registerDisplayName, setRegisterDisplayName] = useState('');
+  const [issuedToken, setIssuedToken] = useState<string | null>(null);
 
   const devicesQuery = useQuery({
     queryKey: [...queryKeys.clients.detail(clientId), 'raspberry-devices'],
@@ -100,7 +111,40 @@ export default function RaspberryScannerDevicesModule({
       setActiveTransferId(data.transfer_id);
       setError(null);
     },
-    onError: (err) => setError(resolveApiErrorMessage(err, t)),
+    onError: (err) => setError(resolveApiErrorMessage(err, 'raspberryScanner.remoteImport.requestError')),
+  });
+
+  const registerMutation = useMutation({
+    mutationFn: () =>
+      registerRaspberryScannerDevice(clientId, {
+        device_id: registerDeviceId.trim(),
+        display_name: registerDisplayName.trim() || registerDeviceId.trim(),
+      }),
+    onSuccess: async (data) => {
+      setIssuedToken(data.device_token);
+      setRegisterOpen(false);
+      setRegisterDeviceId('');
+      setRegisterDisplayName('');
+      setError(null);
+      await queryClient.invalidateQueries({
+        queryKey: [...queryKeys.clients.detail(clientId), 'raspberry-devices'],
+      });
+    },
+    onError: (err) => setError(resolveApiErrorMessage(err, 'errors.request_failed')),
+  });
+
+  const revokeMutation = useMutation({
+    mutationFn: () => revokeRaspberryScannerDevice(clientId, selectedDeviceId),
+    onSuccess: async () => {
+      setSelectedDeviceId('');
+      setSelectedPackageKey('');
+      setActiveTransferId(null);
+      setError(null);
+      await queryClient.invalidateQueries({
+        queryKey: [...queryKeys.clients.detail(clientId), 'raspberry-devices'],
+      });
+    },
+    onError: (err) => setError(resolveApiErrorMessage(err, 'errors.request_failed')),
   });
 
   const confirmMutation = useMutation({
@@ -109,7 +153,7 @@ export default function RaspberryScannerDevicesModule({
       setError(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.clients.detail(clientId) });
     },
-    onError: (err) => setError(resolveApiErrorMessage(err, t)),
+    onError: (err) => setError(resolveApiErrorMessage(err, 'raspberryScanner.remoteImport.confirmError')),
   });
 
   const transfer = transferQuery.data;
@@ -120,6 +164,22 @@ export default function RaspberryScannerDevicesModule({
       {devicesQuery.isError ? <ErrorAlert error={devicesQuery.error} /> : null}
       {!devicesQuery.isLoading && !devicesQuery.isError ? (
         <Stack spacing={2}>
+          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1}>
+            <Button variant="outlined" onClick={() => setRegisterOpen(true)}>
+              {t('raspberryScanner.registerDevice')}
+            </Button>
+            {selectedDeviceId ? (
+              <Button
+                variant="outlined"
+                color="error"
+                disabled={revokeMutation.isPending}
+                onClick={() => revokeMutation.mutate()}
+              >
+                {t('raspberryScanner.revokeDevice')}
+              </Button>
+            ) : null}
+          </Stack>
+
           <FormControl fullWidth size="small">
             <InputLabel id="raspberry-device-label">{t('raspberryScanner.device')}</InputLabel>
             <Select
@@ -221,13 +281,54 @@ export default function RaspberryScannerDevicesModule({
           {transfer ? (
             <Alert severity={transfer.status === 'failed' ? 'error' : 'info'}>
               {t('raspberryScanner.transferStatus', { status: transfer.status })}
+              {transfer.server_export_id
+                ? ` · ${t('raspberryScanner.serverExportId')}: ${transfer.server_export_id}`
+                : ''}
               {transfer.error_message ? ` — ${transfer.error_message}` : ''}
+            </Alert>
+          ) : null}
+
+          {issuedToken ? (
+            <Alert severity="warning" onClose={() => setIssuedToken(null)}>
+              {t('raspberryScanner.deviceTokenOnce', { token: issuedToken })}
             </Alert>
           ) : null}
 
           {error ? <Alert severity="error">{error}</Alert> : null}
         </Stack>
       ) : null}
+
+      <Dialog open={registerOpen} onClose={() => setRegisterOpen(false)} maxWidth="sm" fullWidth>
+        <DialogTitle>{t('raspberryScanner.registerDevice')}</DialogTitle>
+        <DialogContent>
+          <Stack spacing={2} sx={{ pt: 1 }}>
+            <TextField
+              label={t('raspberryScanner.register.deviceId')}
+              value={registerDeviceId}
+              onChange={(e) => setRegisterDeviceId(e.target.value)}
+              fullWidth
+              size="small"
+            />
+            <TextField
+              label={t('raspberryScanner.register.displayName')}
+              value={registerDisplayName}
+              onChange={(e) => setRegisterDisplayName(e.target.value)}
+              fullWidth
+              size="small"
+            />
+          </Stack>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setRegisterOpen(false)}>{t('common.cancel')}</Button>
+          <Button
+            variant="contained"
+            disabled={registerMutation.isPending || !registerDeviceId.trim()}
+            onClick={() => registerMutation.mutate()}
+          >
+            {t('common.save')}
+          </Button>
+        </DialogActions>
+      </Dialog>
     </SectionCard>
   );
 }

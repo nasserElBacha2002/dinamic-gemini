@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
 from src.domain.raspberry_scanner.entities import (
@@ -39,6 +39,58 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
             self._devices_by_hash.pop(previous.token_hash, None)
         self._devices[device.device_id] = device
         self._devices_by_hash[device.token_hash] = device
+
+    def try_update_device_heartbeat(
+        self,
+        device_id: str,
+        *,
+        last_heartbeat_at: datetime,
+        software_version: str | None,
+        metadata: dict | None,
+        updated_at: datetime,
+    ) -> RaspberryScannerDevice | None:
+        current = self._devices.get(device_id)
+        if current is None or current.is_revoked:
+            return None
+        updated = RaspberryScannerDevice(
+            device_id=current.device_id,
+            client_id=current.client_id,
+            display_name=current.display_name,
+            token_hash=current.token_hash,
+            created_at=current.created_at,
+            updated_at=updated_at,
+            revoked_at=current.revoked_at,
+            last_heartbeat_at=last_heartbeat_at,
+            software_version=software_version,
+            metadata=metadata,
+        )
+        self.save_device(updated)
+        return updated
+
+    def recover_stale_transfers_for_device(
+        self,
+        device_id: str,
+        *,
+        now: datetime,
+        stale_after: timedelta,
+    ) -> int:
+        updated = 0
+        for transfer_id, row in list(self._transfers.items()):
+            if row.device_id != device_id:
+                continue
+            if row.status not in {"transferring", "received"}:
+                continue
+            if now - row.updated_at <= stale_after:
+                continue
+            self._transfers[transfer_id] = replace(
+                row,
+                status="pending",
+                updated_at=now,
+                error_code="TRANSFER_STALE_RECOVERED",
+                error_message="transfer claim expired; eligible for retry",
+            )
+            updated += 1
+        return updated
 
     def get_transfer_by_id(self, transfer_id: str) -> RemotePackageTransferRequest | None:
         return self._transfers.get(transfer_id)

@@ -21,9 +21,9 @@ from src.application.use_cases.raspberry.manage_raspberry_scanner import (
     DevicePreviewRemoteTransferUseCase,
     ListClientRaspberryDevicesUseCase,
     ListPendingRemoteTransfersUseCase,
+    RaspberryHeartbeatUseCase,
     RegisterRaspberryDeviceUseCase,
     RevokeRaspberryDeviceUseCase,
-    RaspberryHeartbeatUseCase,
 )
 from src.runtime.app_container import get_app_container
 from src.runtime.v3_deps import get_client_repo, get_clock, get_inventory_repo

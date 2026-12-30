@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, BinaryIO
 
 from src.application.dto.access_principal import AccessPrincipal
 from src.application.errors import ClientNotFoundError, InventoryNotFoundError
@@ -26,6 +26,7 @@ from src.domain.raspberry_scanner.entities import (
 )
 
 DEFAULT_TRANSFER_TTL = timedelta(hours=24)
+DEFAULT_TRANSFERING_STALE_AFTER = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class RegisterRaspberryDeviceUseCase:
 
 @dataclass(frozen=True)
 class RevokeRaspberryDeviceCommand:
+    client_id: str
     device_id: str
 
 
@@ -88,8 +90,9 @@ class RevokeRaspberryDeviceUseCase:
         self._clock = clock
 
     def execute(self, command: RevokeRaspberryDeviceCommand) -> RaspberryScannerDevice:
+        client_id = command.client_id.strip()
         device = self._repo.get_device_by_id(command.device_id.strip())
-        if device is None:
+        if device is None or device.client_id != client_id:
             raise ValueError("device not found")
         now = self._clock.now()
         revoked = RaspberryScannerDevice(
@@ -128,20 +131,20 @@ class RaspberryHeartbeatUseCase:
         now = self._clock.now()
         metadata = dict(device.metadata or {})
         if command.catalog is not None:
+            catalog_client = str(command.catalog.get("client_id") or "").strip()
+            if catalog_client and catalog_client != device.client_id:
+                raise ValueError("catalog client_id mismatch")
             metadata["catalog"] = command.catalog
-        updated = RaspberryScannerDevice(
-            device_id=device.device_id,
-            client_id=device.client_id,
-            display_name=device.display_name,
-            token_hash=device.token_hash,
-            created_at=device.created_at,
-            updated_at=now,
-            revoked_at=device.revoked_at,
+        software = (command.software_version or "").strip() or device.software_version
+        updated = self._repo.try_update_device_heartbeat(
+            device_id,
             last_heartbeat_at=now,
-            software_version=(command.software_version or "").strip() or device.software_version,
+            software_version=software,
             metadata=metadata,
+            updated_at=now,
         )
-        self._repo.save_device(updated)
+        if updated is None:
+            raise ValueError("device not registered or revoked")
         return updated
 
 
@@ -193,15 +196,20 @@ class CreateRemotePackageTransferUseCase:
         if inventory is None:
             raise InventoryNotFoundError(command.target_inventory_id)
         inv_client = (inventory.client_id or "").strip()
-        if inv_client and inv_client != client_id:
+        if inv_client != client_id:
             raise ValueError("target inventory client mismatch")
         idem = command.idempotency_key.strip()
         if not idem:
             raise ValueError("idempotency_key required")
-        existing = self._repo.get_transfer_by_idempotency(
-            client_id=client_id, idempotency_key=idem
-        )
+        existing = self._repo.get_transfer_by_idempotency(client_id=client_id, idempotency_key=idem)
         if existing is not None:
+            if (
+                existing.device_id != device_id
+                or existing.target_inventory_id != inventory.id
+                or existing.source_capture_session_id != command.source_capture_session_id.strip()
+                or existing.source_export_id != command.source_export_id.strip()
+            ):
+                raise ValueError("idempotency key reused with different transfer parameters")
             return CreateRemotePackageTransferResult(transfer=existing, duplicate=True)
         now = self._clock.now()
         self._repo.expire_stale_transfers(now=now)
@@ -230,7 +238,7 @@ class CreateRemotePackageTransferUseCase:
 class DevicePreviewRemoteTransferCommand:
     device_id: str
     transfer_id: str
-    zip_bytes: bytes
+    zip_content: bytes | BinaryIO
 
 
 class DevicePreviewRemoteTransferUseCase:
@@ -250,7 +258,7 @@ class DevicePreviewRemoteTransferUseCase:
         transfer = self._repo.get_transfer_by_id(command.transfer_id.strip())
         if transfer is None or transfer.device_id != command.device_id.strip():
             raise ValueError("transfer not found")
-        if transfer.status not in {"pending", "transferring"}:
+        if transfer.status not in {"pending", "transferring", "received"}:
             raise ValueError("transfer not open for upload")
         if transfer.expires_at <= now:
             raise ValueError("transfer expired")
@@ -263,11 +271,7 @@ class DevicePreviewRemoteTransferUseCase:
         if claimed is None and transfer.status != "transferring":
             raise ValueError("transfer already claimed")
         working = claimed or transfer
-        package = self._preview.execute(
-            inventory_id=working.target_inventory_id,
-            content=command.zip_bytes,
-        )
-        updated = RemotePackageTransferRequest(
+        received = RemotePackageTransferRequest(
             id=working.id,
             client_id=working.client_id,
             device_id=working.device_id,
@@ -275,17 +279,111 @@ class DevicePreviewRemoteTransferUseCase:
             source_capture_session_id=working.source_capture_session_id,
             source_export_id=working.source_export_id,
             idempotency_key=working.idempotency_key,
-            status="preview_ready",
+            status="received",
             expires_at=working.expires_at,
             created_at=working.created_at,
             updated_at=now,
             source_inventory_id=working.source_inventory_id,
+            package_id=working.package_id,
+            server_export_id=working.server_export_id,
+            created_by_user_id=working.created_by_user_id,
+        )
+        self._repo.save_transfer(received)
+        try:
+            package = self._preview.execute(
+                inventory_id=received.target_inventory_id,
+                content=command.zip_content,
+            )
+        except Exception as exc:
+            self._repo.save_transfer(
+                RemotePackageTransferRequest(
+                    id=received.id,
+                    client_id=received.client_id,
+                    device_id=received.device_id,
+                    target_inventory_id=received.target_inventory_id,
+                    source_capture_session_id=received.source_capture_session_id,
+                    source_export_id=received.source_export_id,
+                    idempotency_key=received.idempotency_key,
+                    status="pending",
+                    expires_at=received.expires_at,
+                    created_at=received.created_at,
+                    updated_at=now,
+                    source_inventory_id=received.source_inventory_id,
+                    package_id=received.package_id,
+                    server_export_id=received.server_export_id,
+                    error_code="PREVIEW_FAILED",
+                    error_message=str(exc)[:500],
+                    created_by_user_id=received.created_by_user_id,
+                )
+            )
+            raise
+        if package.export_id != received.source_export_id:
+            self._fail_transfer(
+                received,
+                now=now,
+                error_code="PACKAGE_EXPORT_MISMATCH",
+                error_message="uploaded package export_id does not match transfer request",
+            )
+            raise ValueError("package export_id mismatch")
+        if (received.source_capture_session_id or "").strip() and (
+            package.capture_session_id or ""
+        ).strip() != received.source_capture_session_id.strip():
+            self._fail_transfer(
+                received,
+                now=now,
+                error_code="PACKAGE_SESSION_MISMATCH",
+                error_message="uploaded package capture_session_id does not match transfer request",
+            )
+            raise ValueError("package capture_session_id mismatch")
+        updated = RemotePackageTransferRequest(
+            id=received.id,
+            client_id=received.client_id,
+            device_id=received.device_id,
+            target_inventory_id=received.target_inventory_id,
+            source_capture_session_id=received.source_capture_session_id,
+            source_export_id=received.source_export_id,
+            idempotency_key=received.idempotency_key,
+            status="preview_ready",
+            expires_at=received.expires_at,
+            created_at=received.created_at,
+            updated_at=now,
+            source_inventory_id=received.source_inventory_id,
             package_id=package.id,
             server_export_id=package.export_id,
-            created_by_user_id=working.created_by_user_id,
+            created_by_user_id=received.created_by_user_id,
         )
         self._repo.save_transfer(updated)
         return updated, package
+
+    def _fail_transfer(
+        self,
+        transfer: RemotePackageTransferRequest,
+        *,
+        now,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        self._repo.save_transfer(
+            RemotePackageTransferRequest(
+                id=transfer.id,
+                client_id=transfer.client_id,
+                device_id=transfer.device_id,
+                target_inventory_id=transfer.target_inventory_id,
+                source_capture_session_id=transfer.source_capture_session_id,
+                source_export_id=transfer.source_export_id,
+                idempotency_key=transfer.idempotency_key,
+                status="failed",
+                expires_at=transfer.expires_at,
+                created_at=transfer.created_at,
+                updated_at=now,
+                source_inventory_id=transfer.source_inventory_id,
+                package_id=transfer.package_id,
+                server_export_id=transfer.server_export_id,
+                error_code=error_code,
+                error_message=error_message[:500],
+                created_by_user_id=transfer.created_by_user_id,
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -364,4 +462,9 @@ class ListPendingRemoteTransfersUseCase:
     def execute(self, device_id: str) -> list[RemotePackageTransferRequest]:
         now = self._clock.now()
         self._repo.expire_stale_transfers(now=now)
+        self._repo.recover_stale_transfers_for_device(
+            device_id.strip(),
+            now=now,
+            stale_after=DEFAULT_TRANSFERING_STALE_AFTER,
+        )
         return self._repo.list_pending_transfers_for_device(device_id.strip(), now=now)

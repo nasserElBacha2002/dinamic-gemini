@@ -142,7 +142,9 @@ def resolve_raspberry_device_auth(
     repo = get_app_container().get_raspberry_scanner_repo()
     hashed = hash_raspberry_device_token(token)
     by_hash = repo.get_device_by_token_hash(hashed)
-    if by_hash is not None and not by_hash.is_revoked:
+    if by_hash is not None:
+        if by_hash.is_revoked:
+            raise _invalid_device_token()
         if device_id_hdr and device_id_hdr != by_hash.device_id:
             raise _invalid_device_token()
         resolved_id = device_id_hdr or by_hash.device_id
@@ -181,6 +183,12 @@ def require_registered_raspberry_device(
         x_device_token=x_device_token,
         x_device_id=x_device_id,
     )
+    if not auth.uses_per_device_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="A per-device token is required for this operation",
+            headers={"WWW-Authenticate": "Device-Token"},
+        )
     if not auth.device_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -203,6 +211,9 @@ def require_registered_raspberry_device(
         client_id=device.client_id,
         uses_per_device_token=auth.uses_per_device_token,
     )
+
+
+require_per_device_registered_raspberry_device = require_registered_raspberry_device
 
 
 def get_access_principal(
