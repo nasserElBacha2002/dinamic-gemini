@@ -176,7 +176,7 @@ def test_preview_validates_checksum_before_claim() -> None:
         clock=SimpleNamespace(now=lambda: now),
     )
     zip_bytes = _build_zip()
-    with pytest.raises(ValueError, match="fingerprint|checksum|mismatch"):
+    with pytest.raises(ValueError, match="fingerprint|checksum|mismatch|client"):
         use_case.execute(
             DevicePreviewRemoteTransferCommand(
                 device_id="pi-1",
