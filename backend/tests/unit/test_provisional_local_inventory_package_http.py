@@ -62,9 +62,7 @@ def test_provisional_preview_and_confirm_free_aisle_via_http(
     zip_bytes = _build_provisional_scanner_zip(client_supplier_id=None)
     export_id = "export-provisional-1"
     scope = f"provisional_client_id={CLIENT_ID}"
-    preview_path = (
-        f"/api/v3/inventories/{INVENTORY_ID}/local-inventory-packages/preview?{scope}"
-    )
+    preview_path = f"/api/v3/inventories/{INVENTORY_ID}/local-inventory-packages/preview?{scope}"
     preview_resp = client.post(
         preview_path,
         files={"file": ("pkg.zip", BytesIO(zip_bytes), "application/zip")},

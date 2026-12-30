@@ -241,6 +241,7 @@ from src.api.constants.error_wire import (
     HTTP_DETAIL_UPLOAD_FILE_TOO_LARGE,
     HTTP_DETAIL_UPLOAD_REQUEST_TOO_LARGE,
 )
+from src.api.errors.package_import_http import package_import_http_exception
 from src.api.errors.structured_api_http import (
     ACTIVE_JOB_EXISTS,
     AISLE_HAS_NO_SOURCE_ASSETS_FOR_CODE_SCAN,
@@ -478,7 +479,6 @@ from src.application.services.upload_request_limits import (
     UploadFileTooLargeError,
     UploadRequestTooLargeError,
 )
-from src.api.errors.package_import_http import package_import_http_exception
 from src.domain.label_profiles.errors import SupplierLabelProfileNotConfiguredError
 from src.domain.local_inventory_package.errors import LocalInventoryPackageImportError
 

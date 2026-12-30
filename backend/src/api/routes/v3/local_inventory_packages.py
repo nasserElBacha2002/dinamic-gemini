@@ -15,6 +15,7 @@ from src.api.dependencies import (
     get_preview_local_inventory_package_use_case,
 )
 from src.api.deps.security import require_inventory_client_scope_for_local_package
+from src.api.errors.package_import_http import raise_package_import_error
 from src.api.errors.structured_api_http import StructuredApiHttpError
 from src.api.schemas.local_csv_import_schemas import (
     LocalCsvImportResponse,
@@ -36,7 +37,6 @@ from src.config import load_settings
 from src.domain.local_csv_import.entities import LocalCsvImport
 from src.domain.local_csv_import.sources import INGESTION_SOURCE_LOCAL_CSV_IMPORT
 from src.domain.local_inventory_package.entities import LocalInventoryPackage
-from src.api.errors.package_import_http import raise_package_import_error
 from src.domain.local_inventory_package.errors import (
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
@@ -239,14 +239,14 @@ async def preview_local_inventory_package(
     inventory_id: str,
     request: Request,
     _principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
-    use_case: PreviewLocalInventoryPackage = Depends(
-        get_preview_local_inventory_package_use_case
-    ),
+    use_case: PreviewLocalInventoryPackage = Depends(get_preview_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     settings = load_settings()
     if not getattr(settings, "server_local_inventory_package_enabled", False):
         _raise_package_error(LocalInventoryPackageDisabledError())
-    max_bytes = int(getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024))
+    max_bytes = int(
+        getattr(settings, "server_local_inventory_package_max_bytes", 200 * 1024 * 1024)
+    )
     content = await _read_zip_request(request, max_bytes)
     try:
         return _response(use_case.execute(inventory_id=inventory_id, content=content))
@@ -312,7 +312,9 @@ async def put_local_inventory_package_chunk(
     root, max_bytes = _upload_configuration()
     with open_upload(root, inventory_id, principal, upload_id) as (directory, size, _):
         if size > max_bytes:
-            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+            raise upload_error(
+                413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit"
+            )
         offset = index * CHUNK_BYTES
         if index < 0 or offset >= size:
             raise upload_error(422, "INVALID_INDEX", "Chunk index is out of range")
@@ -326,7 +328,9 @@ async def put_local_inventory_package_chunk(
                 async for block in request.stream():
                     received += len(block)
                     if received > expected:
-                        raise upload_error(413, "CHUNK_TOO_LARGE", "Chunk exceeds its expected size")
+                        raise upload_error(
+                            413, "CHUNK_TOO_LARGE", "Chunk exceeds its expected size"
+                        )
                     output.write(block)
                     digest.update(block)
             if received != expected:
@@ -338,7 +342,9 @@ async def put_local_inventory_package_chunk(
             elif destination.exists():
                 with destination.open("rb") as stored:
                     if hashlib.file_digest(stored, "sha256").digest() != digest.digest():
-                        raise upload_error(409, "CHUNK_CONFLICT", "Chunk already has different bytes")
+                        raise upload_error(
+                            409, "CHUNK_CONFLICT", "Chunk already has different bytes"
+                        )
             else:
                 temporary.replace(destination)
         finally:
@@ -360,7 +366,9 @@ def complete_local_inventory_package_upload(
     root, max_bytes = _upload_configuration()
     with open_upload(root, inventory_id, principal, upload_id) as (directory, size, sha256):
         if size > max_bytes:
-            raise upload_error(413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit")
+            raise upload_error(
+                413, "TOO_LARGE", f"Package exceeds configured {max_bytes} byte limit"
+            )
         try:
             receipt = read_receipt(directory)
             if receipt is not None:
@@ -384,9 +392,7 @@ def confirm_local_inventory_package(
     inventory_id: str,
     body: ConfirmLocalInventoryPackageRequest,
     principal: AccessPrincipal = Depends(require_inventory_client_scope_for_local_package),
-    use_case: ConfirmLocalInventoryPackage = Depends(
-        get_confirm_local_inventory_package_use_case
-    ),
+    use_case: ConfirmLocalInventoryPackage = Depends(get_confirm_local_inventory_package_use_case),
 ) -> LocalInventoryPackageResponse:
     try:
         record, duplicate = use_case.execute(

@@ -3,8 +3,8 @@
 from src.api.errors import mapped_http_exception
 from src.api.errors.structured_api_http import StructuredApiHttpError
 from src.domain.local_inventory_package.errors import (
-    LocalInventoryPackageImportError,
     PACKAGE_NOT_FOUND,
+    LocalInventoryPackageImportError,
 )
 
 
