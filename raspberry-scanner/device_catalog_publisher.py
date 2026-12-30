@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from config.inventory_catalog import InventoryCatalogRepository, default_catalog_path
@@ -13,7 +13,7 @@ from package_upload_store import PackageUploadRecord, PackageUploadStore
 
 
 def _list_upload_records(store: PackageUploadStore) -> list[PackageUploadRecord]:
-    root = store._root  # noqa: SLF001 — intentional for stdlib scanner
+    root = store._root
     records: list[PackageUploadRecord] = []
     if not root.is_dir():
         return records
@@ -50,16 +50,15 @@ def build_device_catalog_payload(
     for record in _list_upload_records(package_upload_store):
         if record.state not in {"EXPORTED", "PREVIEWED", "CONFIRMED"}:
             continue
-        session_client = ""
-        if capture_session_client_id is not None:
-            session_client = (capture_session_client_id(record.capture_session_id) or "").strip()
-            if session_client and session_client != configured_client:
-                continue
+        if capture_session_client_id is None:
+            continue
+        session_client = (capture_session_client_id(record.capture_session_id) or "").strip()
+        if not session_client or session_client != configured_client:
+            continue
         inventory_id = str(record.inventory_id or "").strip()
-        if inventory_id and known_inventory_ids and inventory_id not in known_inventory_ids:
-            if not session_client or session_client != configured_client:
-                continue
-        elif not inventory_id and not session_client:
+        if not inventory_id:
+            continue
+        if not known_inventory_ids or inventory_id not in known_inventory_ids:
             continue
         zip_path = Path(record.zip_path)
         packages.append(

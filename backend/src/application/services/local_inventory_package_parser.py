@@ -597,3 +597,76 @@ def parse_local_inventory_package(
             raw_record_count=raw_record_count,
             raw_events=raw_events,
         )
+
+
+@dataclass(frozen=True)
+class LocalInventoryPackageTransferExpectations:
+    export_id: str
+    inventory_id: str | None = None
+    capture_session_id: str | None = None
+    package_checksum_sha256: str | None = None
+    csv_checksum_sha256: str | None = None
+
+
+def _normalized_checksum(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip().lower()
+    return text or None
+
+
+def assert_local_inventory_package_matches_transfer_expectations(
+    parsed: ParsedLocalInventoryPackage,
+    *,
+    expectations: LocalInventoryPackageTransferExpectations,
+) -> None:
+    if parsed.export_id.strip() != expectations.export_id.strip():
+        raise LocalInventoryPackageError(
+            "PACKAGE_EXPORT_MISMATCH",
+            "package export_id does not match transfer request",
+        )
+    if expectations.inventory_id:
+        if parsed.inventory_id.strip() != expectations.inventory_id.strip():
+            raise LocalInventoryPackageError(
+                "PACKAGE_INVENTORY_MISMATCH",
+                "package inventory_id does not match transfer request",
+            )
+    if expectations.capture_session_id:
+        session = (parsed.capture_session_id or "").strip()
+        if session != expectations.capture_session_id.strip():
+            raise LocalInventoryPackageError(
+                "PACKAGE_SESSION_MISMATCH",
+                "package capture_session_id does not match transfer request",
+            )
+    expected_csv = _normalized_checksum(expectations.csv_checksum_sha256)
+    if expected_csv and parsed.csv_checksum_sha256.lower() != expected_csv:
+        raise LocalInventoryPackageError(
+            "PACKAGE_CSV_CHECKSUM_MISMATCH",
+            "results.csv checksum does not match authorized transfer",
+        )
+    expected_pkg = _normalized_checksum(expectations.package_checksum_sha256)
+    if expected_pkg:
+        declared = parsed.package_checksum_sha256
+        if not declared:
+            raise LocalInventoryPackageError(
+                "PACKAGE_LEGACY_CHECKSUM_MISSING",
+                "package manifest missing package_checksum_sha256 required for transfer",
+            )
+        if declared != expected_pkg:
+            raise LocalInventoryPackageError(
+                "PACKAGE_CHECKSUM_MISMATCH",
+                "package fingerprint does not match authorized transfer",
+            )
+
+
+def validate_local_inventory_package_zip_identity(
+    content: bytes | BinaryIO,
+    *,
+    expectations: LocalInventoryPackageTransferExpectations,
+) -> ParsedLocalInventoryPackage:
+    """Parse and verify ZIP integrity + transfer binding before staging."""
+    parsed = parse_local_inventory_package(content)
+    assert_local_inventory_package_matches_transfer_expectations(
+        parsed, expectations=expectations
+    )
+    return parsed

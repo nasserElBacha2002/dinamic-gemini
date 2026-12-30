@@ -104,6 +104,8 @@ def _transfer_response(
         status=transfer.status,
         package_id=transfer.package_id,
         server_export_id=transfer.server_export_id,
+        expected_package_checksum_sha256=transfer.expected_package_checksum_sha256,
+        expected_csv_checksum_sha256=transfer.expected_csv_checksum_sha256,
         error_code=transfer.error_code,
         error_message=transfer.error_message,
         expires_at=transfer.expires_at,

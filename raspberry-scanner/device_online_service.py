@@ -6,16 +6,18 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from capture_session_store import CaptureSessionStore
 from device_catalog_publisher import build_device_catalog_payload
 from inventory_backend_client import InventoryBackendClientError
 from package_upload_store import PackageUploadStore
-from raspberry_online_client import RaspberryOnlineClient, raspberry_online_client_from_environment
+from raspberry_online_client import (
+    RaspberryOnlineClient,
+    raspberry_online_client_from_environment,
+)
 from session_package_upload import (
-    device_id_from_environment,
     ensure_session_package_exported,
     export_context_for_session,
     package_export_directory_from_environment,
@@ -111,6 +113,7 @@ class DeviceOnlineService:
                 expected_export_id=export_id,
                 expected_source_inventory_id=str(item.get("source_inventory_id") or "").strip()
                 or None,
+                transfer_item=item,
             ):
                 processed += 1
             else:
@@ -125,6 +128,7 @@ class DeviceOnlineService:
         session_id: str,
         expected_export_id: str,
         expected_source_inventory_id: str | None,
+        transfer_item: dict,
     ) -> bool:
         with self._lock:
             session = self._session_store.load_session(session_id)
@@ -162,6 +166,14 @@ class DeviceOnlineService:
                         context_inv,
                     )
                     return False
+            if not self._validate_transfer_zip_identity(
+                zip_path=export_outcome.zip_path,
+                session_id=session_id,
+                expected_export_id=expected_export_id,
+                expected_source_inventory_id=expected_source_inventory_id,
+                transfer_item=transfer_item,
+            ):
+                return False
             file_name = export_outcome.zip_path.name
             try:
                 online.preview_remote_transfer(
@@ -173,6 +185,53 @@ class DeviceOnlineService:
                 LOGGER.warning("remote transfer %s upload failed: %s", transfer_id, exc)
                 return False
             return True
+
+    def _validate_transfer_zip_identity(
+        self,
+        *,
+        zip_path: Path,
+        session_id: str,
+        expected_export_id: str,
+        expected_source_inventory_id: str | None,
+        transfer_item: dict,
+    ) -> bool:
+        record = self._package_upload_store.load(session_id)
+        try:
+            from src.application.services.local_inventory_package_parser import (
+                LocalInventoryPackageError,
+                LocalInventoryPackageTransferExpectations,
+                validate_local_inventory_package_zip_identity,
+            )
+        except ImportError:
+            LOGGER.warning("remote transfer zip validation unavailable (backend parser missing)")
+            return False
+        expected_pkg = transfer_item.get("expected_package_checksum_sha256")
+        if expected_pkg is None and record is not None:
+            expected_pkg = record.package_checksum_sha256
+        expected_csv = transfer_item.get("expected_csv_checksum_sha256")
+        if expected_csv is None and record is not None:
+            expected_csv = record.csv_checksum_sha256
+        expectations = LocalInventoryPackageTransferExpectations(
+            export_id=expected_export_id,
+            inventory_id=expected_source_inventory_id,
+            capture_session_id=session_id,
+            package_checksum_sha256=(
+                str(expected_pkg).strip().lower() if expected_pkg else None
+            ),
+            csv_checksum_sha256=(
+                str(expected_csv).strip().lower() if expected_csv else None
+            ),
+        )
+        try:
+            with zip_path.open("rb") as handle:
+                validate_local_inventory_package_zip_identity(handle, expectations=expectations)
+        except LocalInventoryPackageError as exc:
+            LOGGER.warning("remote transfer zip identity rejected: %s", exc)
+            return False
+        except OSError as exc:
+            LOGGER.warning("remote transfer zip read failed: %s", exc)
+            return False
+        return True
 
 
 def _run_heartbeat_loop(

@@ -69,6 +69,8 @@ class RemotePackageTransferResponse(BaseModel):
     status: RemotePackageTransferStatusLiteral
     package_id: str | None = None
     server_export_id: str | None = None
+    expected_package_checksum_sha256: str | None = None
+    expected_csv_checksum_sha256: str | None = None
     error_code: str | None = None
     error_message: str | None = None
     expires_at: datetime

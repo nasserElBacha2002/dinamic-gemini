@@ -43,9 +43,11 @@ def test_only_one_concurrent_claim_succeeds() -> None:
         barrier.wait(timeout=5)
         claimed = repo.try_claim_transfer(
             "transfer-1",
+            claim_owner_id="pi-1",
             expected_status="pending",
             new_status="transferring",
             now=now,
+            lease_duration=timedelta(minutes=10),
         )
         results.append(claimed is not None)
 

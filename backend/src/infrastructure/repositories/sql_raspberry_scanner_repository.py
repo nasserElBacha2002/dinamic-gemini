@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from src.application.errors import RepositoryRowMappingError
 from src.application.ports.raspberry_scanner_repository import RaspberryScannerRepository
@@ -22,6 +22,13 @@ def _ensure_utc(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is not None:
         return dt
     return dt.replace(tzinfo=timezone.utc)
+
+
+def _optional_checksum(raw: object | None) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    return text or None
 
 
 def _metadata_from_raw(raw: object) -> dict | None:
@@ -80,6 +87,15 @@ def _transfer_from_row(row: object) -> RemotePackageTransferRequest:
         error_code=getattr(row, "error_code", None),
         error_message=getattr(row, "error_message", None),
         created_by_user_id=getattr(row, "created_by_user_id", None),
+        expected_package_checksum_sha256=_optional_checksum(
+            getattr(row, "expected_package_checksum_sha256", None)
+        ),
+        expected_csv_checksum_sha256=_optional_checksum(
+            getattr(row, "expected_csv_checksum_sha256", None)
+        ),
+        claim_owner_id=getattr(row, "claim_owner_id", None),
+        claim_fencing_token=int(getattr(row, "claim_fencing_token", 0) or 0),
+        claim_expires_at=_ensure_utc(getattr(row, "claim_expires_at", None)),
     )
 
 
@@ -93,7 +109,9 @@ _TRANSFER_SELECT = """
 SELECT id, client_id, device_id, target_inventory_id, source_inventory_id,
        source_capture_session_id, source_export_id, idempotency_key, status,
        package_id, server_export_id, error_code, error_message,
-       created_by_user_id, expires_at, created_at, updated_at
+       created_by_user_id, expected_package_checksum_sha256, expected_csv_checksum_sha256,
+       expires_at, created_at, updated_at,
+       claim_owner_id, claim_fencing_token, claim_expires_at
 FROM remote_package_transfer_requests
 """
 
@@ -226,7 +244,10 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                 SET status = N'pending',
                     error_code = N'TRANSFER_STALE_RECOVERED',
                     error_message = N'transfer claim expired; eligible for retry',
-                    updated_at = ?
+                    updated_at = ?,
+                    claim_owner_id = NULL,
+                    claim_expires_at = NULL,
+                    claim_fencing_token = claim_fencing_token + 1
                 WHERE device_id = ?
                   AND status IN (N'transferring', N'received')
                   AND updated_at <= ?
@@ -266,16 +287,23 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                         server_export_id = ?,
                         error_code = ?,
                         error_message = ?,
-                        updated_at = ?
+                        updated_at = ?,
+                        expected_package_checksum_sha256 = ?,
+                        expected_csv_checksum_sha256 = ?,
+                        claim_owner_id = ?,
+                        claim_fencing_token = ?,
+                        claim_expires_at = ?
                 WHEN NOT MATCHED THEN
                     INSERT (
                         id, client_id, device_id, target_inventory_id,
                         source_inventory_id, source_capture_session_id,
                         source_export_id, idempotency_key, status, package_id,
                         server_export_id, error_code, error_message,
-                        created_by_user_id, expires_at, created_at, updated_at
+                        created_by_user_id, expected_package_checksum_sha256,
+                        expected_csv_checksum_sha256, expires_at, created_at, updated_at,
+                        claim_owner_id, claim_fencing_token, claim_expires_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     transfer.id,
@@ -285,6 +313,11 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                     transfer.error_code,
                     transfer.error_message,
                     transfer.updated_at,
+                    transfer.expected_package_checksum_sha256,
+                    transfer.expected_csv_checksum_sha256,
+                    transfer.claim_owner_id,
+                    transfer.claim_fencing_token,
+                    transfer.claim_expires_at,
                     transfer.id,
                     transfer.client_id,
                     transfer.device_id,
@@ -299,9 +332,16 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
                     transfer.error_code,
                     transfer.error_message,
                     transfer.created_by_user_id,
+                    transfer.expected_package_checksum_sha256,
+                    transfer.expected_csv_checksum_sha256,
                     transfer.expires_at,
                     transfer.created_at,
                     transfer.updated_at,
+                    transfer.claim_owner_id,
+                    transfer.claim_fencing_token,
+                    transfer.claim_expires_at,
+                    transfer.expected_package_checksum_sha256,
+                    transfer.expected_csv_checksum_sha256,
                 ),
             )
 
@@ -339,19 +379,166 @@ class SqlRaspberryScannerRepository(RaspberryScannerRepository):
         self,
         transfer_id: str,
         *,
+        claim_owner_id: str,
         expected_status: RemotePackageTransferStatus,
         new_status: RemotePackageTransferStatus,
         now: datetime,
+        lease_duration: timedelta,
+        renew_if_owner_matches: bool = False,
     ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        if not owner:
+            return None
+        lease_until = now + lease_duration
         with sql_repository_cursor(self._client) as cursor:
             cursor.execute(
                 """
                 UPDATE remote_package_transfer_requests
-                SET status = ?, updated_at = ?
+                SET status = ?, updated_at = ?, claim_owner_id = ?,
+                    claim_fencing_token = claim_fencing_token + 1,
+                    claim_expires_at = ?
                 WHERE id = ? AND status = ? AND expires_at > ?
                 """,
-                (new_status, now, transfer_id, expected_status, now),
+                (new_status, now, owner, lease_until, transfer_id, expected_status, now),
+            )
+            if int(cursor.rowcount or 0) == 1:
+                return self.get_transfer_by_id(transfer_id)
+            if not renew_if_owner_matches:
+                return None
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET updated_at = ?, claim_expires_at = ?
+                WHERE id = ? AND status = ? AND claim_owner_id = ?
+                  AND expires_at > ? AND claim_expires_at > ?
+                """,
+                (
+                    now,
+                    lease_until,
+                    transfer_id,
+                    new_status,
+                    owner,
+                    now,
+                    now,
+                ),
             )
             if int(cursor.rowcount or 0) != 1:
                 return None
         return self.get_transfer_by_id(transfer_id)
+
+    def try_persist_transfer_with_claim(
+        self,
+        transfer: RemotePackageTransferRequest,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET status = ?, package_id = ?, server_export_id = ?,
+                    error_code = ?, error_message = ?, updated_at = ?,
+                    expected_package_checksum_sha256 = ?,
+                    expected_csv_checksum_sha256 = ?,
+                    claim_owner_id = ?, claim_fencing_token = ?, claim_expires_at = ?
+                WHERE id = ? AND claim_owner_id = ? AND claim_fencing_token = ?
+                """,
+                (
+                    transfer.status,
+                    transfer.package_id,
+                    transfer.server_export_id,
+                    transfer.error_code,
+                    transfer.error_message,
+                    transfer.updated_at,
+                    transfer.expected_package_checksum_sha256,
+                    transfer.expected_csv_checksum_sha256,
+                    transfer.claim_owner_id,
+                    transfer.claim_fencing_token,
+                    transfer.claim_expires_at,
+                    transfer.id,
+                    owner,
+                    fencing_token,
+                ),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return None
+        return self.get_transfer_by_id(transfer.id)
+
+    def try_release_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET status = N'pending', updated_at = ?,
+                    claim_owner_id = NULL, claim_expires_at = NULL,
+                    claim_fencing_token = claim_fencing_token + 1
+                WHERE id = ? AND claim_owner_id = ? AND claim_fencing_token = ?
+                """,
+                (now, transfer_id, owner, fencing_token),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return None
+        return self.get_transfer_by_id(transfer_id)
+
+    def renew_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+        lease_duration: timedelta,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        lease_until = now + lease_duration
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET updated_at = ?, claim_expires_at = ?
+                WHERE id = ? AND claim_owner_id = ? AND claim_fencing_token = ?
+                  AND expires_at > ? AND claim_expires_at IS NOT NULL
+                """,
+                (now, lease_until, transfer_id, owner, fencing_token, now),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return None
+        return self.get_transfer_by_id(transfer_id)
+
+    def try_finalize_transfer_confirm(
+        self,
+        transfer_id: str,
+        *,
+        client_id: str,
+        now: datetime,
+    ) -> tuple[RemotePackageTransferRequest | None, bool]:
+        current = self.get_transfer_by_id(transfer_id)
+        if current is None or current.client_id != client_id.strip():
+            return None, False
+        if current.status == "confirmed":
+            return current, True
+        with sql_repository_cursor(self._client) as cursor:
+            cursor.execute(
+                """
+                UPDATE remote_package_transfer_requests
+                SET status = N'confirmed', updated_at = ?,
+                    claim_owner_id = NULL, claim_expires_at = NULL
+                WHERE id = ? AND client_id = ? AND status = N'preview_ready'
+                  AND expires_at > ?
+                """,
+                (now, transfer_id, client_id.strip(), now),
+            )
+            if int(cursor.rowcount or 0) != 1:
+                return None, False
+        refreshed = self.get_transfer_by_id(transfer_id)
+        return refreshed, False

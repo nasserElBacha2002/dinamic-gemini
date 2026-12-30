@@ -64,3 +64,8 @@ class RemotePackageTransferRequest:
     error_code: str | None = None
     error_message: str | None = None
     created_by_user_id: str | None = None
+    expected_package_checksum_sha256: str | None = None
+    expected_csv_checksum_sha256: str | None = None
+    claim_owner_id: str | None = None
+    claim_fencing_token: int = 0
+    claim_expires_at: datetime | None = None

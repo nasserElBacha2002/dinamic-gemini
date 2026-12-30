@@ -88,6 +88,9 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
                 row,
                 status="pending",
                 updated_at=now,
+                claim_owner_id=None,
+                claim_expires_at=None,
+                claim_fencing_token=row.claim_fencing_token + 1,
                 error_code="TRANSFER_STALE_RECOVERED",
                 error_message="transfer claim expired; eligible for retry",
             )
@@ -145,19 +148,146 @@ class MemoryRaspberryScannerRepository(RaspberryScannerRepository):
         self,
         transfer_id: str,
         *,
+        claim_owner_id: str,
         expected_status: RemotePackageTransferStatus,
         new_status: RemotePackageTransferStatus,
         now: datetime,
+        lease_duration: timedelta,
+        renew_if_owner_matches: bool = False,
     ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        if not owner:
+            return None
         with self._transfer_claim_lock:
             row = self._transfers.get(transfer_id)
-            if row is None or row.status != expected_status:
+            if row is None or row.expires_at <= now:
                 return None
-            if row.expires_at <= now:
+            if row.status == expected_status:
+                claimed = replace(
+                    row,
+                    status=new_status,
+                    updated_at=now,
+                    claim_owner_id=owner,
+                    claim_fencing_token=row.claim_fencing_token + 1,
+                    claim_expires_at=now + lease_duration,
+                )
+                self._transfers[transfer_id] = claimed
+                return claimed
+            if (
+                renew_if_owner_matches
+                and row.status == new_status
+                and (row.claim_owner_id or "").strip() == owner
+                and row.claim_expires_at is not None
+                and row.claim_expires_at > now
+            ):
+                renewed = replace(
+                    row,
+                    updated_at=now,
+                    claim_expires_at=now + lease_duration,
+                )
+                self._transfers[transfer_id] = renewed
+                return renewed
+            return None
+
+    def try_persist_transfer_with_claim(
+        self,
+        transfer: RemotePackageTransferRequest,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        with self._transfer_claim_lock:
+            row = self._transfers.get(transfer.id)
+            if row is None:
                 return None
-            claimed = replace(row, status=new_status, updated_at=now)
-            self._transfers[transfer_id] = claimed
-            return claimed
+            if (row.claim_owner_id or "").strip() != owner:
+                return None
+            if int(row.claim_fencing_token) != int(fencing_token):
+                return None
+            self._transfers[transfer.id] = transfer
+            return transfer
+
+    def try_release_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        with self._transfer_claim_lock:
+            row = self._transfers.get(transfer_id)
+            if row is None:
+                return None
+            if (row.claim_owner_id or "").strip() != owner:
+                return None
+            if int(row.claim_fencing_token) != int(fencing_token):
+                return None
+            released = replace(
+                row,
+                status="pending",
+                updated_at=now,
+                claim_owner_id=None,
+                claim_expires_at=None,
+                claim_fencing_token=row.claim_fencing_token + 1,
+            )
+            self._transfers[transfer_id] = released
+            return released
+
+    def renew_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+        lease_duration: timedelta,
+    ) -> RemotePackageTransferRequest | None:
+        owner = claim_owner_id.strip()
+        with self._transfer_claim_lock:
+            row = self._transfers.get(transfer_id)
+            if row is None or row.expires_at <= now:
+                return None
+            if (row.claim_owner_id or "").strip() != owner:
+                return None
+            if int(row.claim_fencing_token) != int(fencing_token):
+                return None
+            if row.claim_expires_at is None:
+                return None
+            renewed = replace(
+                row,
+                updated_at=now,
+                claim_expires_at=now + lease_duration,
+            )
+            self._transfers[transfer_id] = renewed
+            return renewed
+
+    def try_finalize_transfer_confirm(
+        self,
+        transfer_id: str,
+        *,
+        client_id: str,
+        now: datetime,
+    ) -> tuple[RemotePackageTransferRequest | None, bool]:
+        with self._transfer_claim_lock:
+            row = self._transfers.get(transfer_id)
+            if row is None or row.client_id != client_id.strip():
+                return None, False
+            if row.status == "confirmed":
+                return row, True
+            if row.status != "preview_ready" or row.expires_at <= now:
+                return None, False
+            confirmed = replace(
+                row,
+                status="confirmed",
+                updated_at=now,
+                claim_owner_id=None,
+                claim_expires_at=None,
+            )
+            self._transfers[transfer_id] = confirmed
+            return confirmed, False
 
 
 def metadata_json_dump(metadata: dict | None) -> str | None:

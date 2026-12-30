@@ -69,7 +69,50 @@ class RaspberryScannerRepository(ABC):
         self,
         transfer_id: str,
         *,
+        claim_owner_id: str,
         expected_status: RemotePackageTransferStatus,
         new_status: RemotePackageTransferStatus,
         now: datetime,
+        lease_duration: timedelta,
+        renew_if_owner_matches: bool = False,
     ) -> RemotePackageTransferRequest | None: ...
+
+    @abstractmethod
+    def try_persist_transfer_with_claim(
+        self,
+        transfer: RemotePackageTransferRequest,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+    ) -> RemotePackageTransferRequest | None: ...
+
+    @abstractmethod
+    def try_release_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+    ) -> RemotePackageTransferRequest | None: ...
+
+    @abstractmethod
+    def renew_transfer_claim(
+        self,
+        transfer_id: str,
+        *,
+        claim_owner_id: str,
+        fencing_token: int,
+        now: datetime,
+        lease_duration: timedelta,
+    ) -> RemotePackageTransferRequest | None: ...
+
+    @abstractmethod
+    def try_finalize_transfer_confirm(
+        self,
+        transfer_id: str,
+        *,
+        client_id: str,
+        now: datetime,
+    ) -> tuple[RemotePackageTransferRequest | None, bool]:
+        """Mark preview_ready transfer confirmed. Returns (row, already_confirmed)."""

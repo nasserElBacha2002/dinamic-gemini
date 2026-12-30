@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, BinaryIO
 
@@ -14,9 +14,15 @@ from src.application.ports.raspberry_scanner_repository import RaspberryScannerR
 from src.application.ports.repositories import ClientRepository, InventoryRepository
 from src.application.services.local_inventory_package_parser import (
     LocalInventoryPackageError,
-    read_local_inventory_package_manifest_identity,
+    LocalInventoryPackageTransferExpectations,
+    validate_local_inventory_package_zip_identity,
 )
-from src.application.services.raspberry_device_catalog import sanitize_device_catalog_for_client
+from src.application.services.raspberry_device_catalog import (
+    catalog_checksum_fields,
+    find_device_catalog_package,
+    provisional_inventory_in_device_catalog,
+    sanitize_device_catalog_for_client,
+)
 from src.application.services.raspberry_device_token_crypto import (
     hash_raspberry_device_token,
     mint_raspberry_device_token,
@@ -32,6 +38,12 @@ from src.domain.raspberry_scanner.entities import (
 
 DEFAULT_TRANSFER_TTL = timedelta(hours=24)
 DEFAULT_TRANSFERING_STALE_AFTER = timedelta(minutes=10)
+DEFAULT_TRANSFER_CLAIM_LEASE = timedelta(minutes=5)
+DEFAULT_PREVIEW_CLAIM_LEASE = timedelta(minutes=15)
+
+
+def _device_claim_owner(device_id: str) -> str:
+    return f"device:{device_id.strip()}"
 
 
 @dataclass(frozen=True)
@@ -190,6 +202,28 @@ class CreateRemotePackageTransferUseCase:
         self._clock = clock
         self._transfer_ttl = transfer_ttl
 
+    def _resolve_target_inventory_id(
+        self,
+        *,
+        client_id: str,
+        device: RaspberryScannerDevice,
+        target_inventory_id: str,
+        source_inventory_id: str | None,
+    ) -> str:
+        target_id = target_inventory_id.strip()
+        inventory = self._inventory_repo.get_by_id(target_id)
+        if inventory is not None:
+            inv_client = (inventory.client_id or "").strip()
+            if inv_client != client_id:
+                raise ValueError("target inventory client mismatch")
+            return inventory.id
+        source_id = (source_inventory_id or "").strip()
+        if not source_id or source_id != target_id:
+            raise InventoryNotFoundError(target_id)
+        if not provisional_inventory_in_device_catalog(device, target_id):
+            raise InventoryNotFoundError(target_id)
+        return target_id
+
     def execute(
         self, command: CreateRemotePackageTransferCommand
     ) -> CreateRemotePackageTransferResult:
@@ -200,12 +234,20 @@ class CreateRemotePackageTransferUseCase:
         device = self._repo.get_device_by_id(device_id)
         if device is None or device.client_id != client_id or device.is_revoked:
             raise ValueError("device not found for client")
-        inventory = self._inventory_repo.get_by_id(command.target_inventory_id.strip())
-        if inventory is None:
-            raise InventoryNotFoundError(command.target_inventory_id)
-        inv_client = (inventory.client_id or "").strip()
-        if inv_client != client_id:
-            raise ValueError("target inventory client mismatch")
+        target_id = command.target_inventory_id.strip()
+        inventory = self._inventory_repo.get_by_id(target_id)
+        if inventory is not None:
+            inv_client = (inventory.client_id or "").strip()
+            if inv_client != client_id:
+                raise ValueError("target inventory client mismatch")
+            resolved_target_id = inventory.id
+        else:
+            source_inv = (command.source_inventory_id or "").strip()
+            if not source_inv or source_inv != target_id:
+                raise InventoryNotFoundError(command.target_inventory_id)
+            if not provisional_inventory_in_device_catalog(device, target_id):
+                raise InventoryNotFoundError(command.target_inventory_id)
+            resolved_target_id = target_id
         idem = command.idempotency_key.strip()
         if not idem:
             raise ValueError("idempotency_key required")
@@ -213,19 +255,45 @@ class CreateRemotePackageTransferUseCase:
         if existing is not None:
             if (
                 existing.device_id != device_id
-                or existing.target_inventory_id != inventory.id
+                or existing.target_inventory_id != resolved_target_id
                 or existing.source_capture_session_id != command.source_capture_session_id.strip()
                 or existing.source_export_id != command.source_export_id.strip()
             ):
                 raise ValueError("idempotency key reused with different transfer parameters")
+            if existing.status == "failed":
+                now = self._clock.now()
+                retried = replace(
+                    existing,
+                    status="pending",
+                    updated_at=now,
+                    error_code=None,
+                    error_message=None,
+                    claim_owner_id=None,
+                    claim_expires_at=None,
+                )
+                self._repo.save_transfer(retried)
+                return CreateRemotePackageTransferResult(transfer=retried, duplicate=True)
             return CreateRemotePackageTransferResult(transfer=existing, duplicate=True)
+        meta = device.metadata or {}
+        raw_catalog = meta.get("catalog")
+        catalog = raw_catalog if isinstance(raw_catalog, dict) else None
+        catalog_pkg = find_device_catalog_package(
+            catalog,
+            client_id=client_id,
+            source_export_id=command.source_export_id.strip(),
+            source_capture_session_id=command.source_capture_session_id.strip(),
+            source_inventory_id=command.source_inventory_id,
+        )
+        if catalog_pkg is None:
+            raise ValueError("package not authorized in device catalog")
+        expected_pkg_checksum, expected_csv_checksum = catalog_checksum_fields(catalog_pkg)
         now = self._clock.now()
         self._repo.expire_stale_transfers(now=now)
         transfer = RemotePackageTransferRequest(
             id=str(uuid.uuid4()),
             client_id=client_id,
             device_id=device_id,
-            target_inventory_id=inventory.id,
+            target_inventory_id=resolved_target_id,
             source_capture_session_id=command.source_capture_session_id.strip(),
             source_export_id=command.source_export_id.strip(),
             idempotency_key=idem,
@@ -236,6 +304,8 @@ class CreateRemotePackageTransferUseCase:
             source_inventory_id=(
                 command.source_inventory_id.strip() if command.source_inventory_id else None
             ),
+            expected_package_checksum_sha256=expected_pkg_checksum,
+            expected_csv_checksum_sha256=expected_csv_checksum,
             created_by_user_id=command.created_by.actor_id,
         )
         self._repo.save_transfer(transfer)
@@ -263,83 +333,67 @@ class DevicePreviewRemoteTransferUseCase:
 
     def execute(self, command: DevicePreviewRemoteTransferCommand):
         now = self._clock.now()
+        self._repo.expire_stale_transfers(now=now)
         transfer = self._repo.get_transfer_by_id(command.transfer_id.strip())
         if transfer is None or transfer.device_id != command.device_id.strip():
             raise ValueError("transfer not found")
-        if transfer.status not in {"pending", "transferring", "received"}:
+        if transfer.status == "preview_ready" and transfer.package_id and transfer.server_export_id:
+            package = self._preview._package_repo.get_by_id(transfer.package_id)
+            if package is not None:
+                return transfer, package
+        if transfer.status not in {"pending", "transferring"}:
             raise ValueError("transfer not open for upload")
         if transfer.expires_at <= now:
             raise ValueError("transfer expired")
+        claim_owner = _device_claim_owner(command.device_id.strip())
+        expectations = LocalInventoryPackageTransferExpectations(
+            export_id=transfer.source_export_id.strip(),
+            inventory_id=(transfer.source_inventory_id or "").strip() or None,
+            capture_session_id=(transfer.source_capture_session_id or "").strip() or None,
+            package_checksum_sha256=transfer.expected_package_checksum_sha256,
+            csv_checksum_sha256=transfer.expected_csv_checksum_sha256,
+        )
         try:
-            identity = read_local_inventory_package_manifest_identity(command.zip_content)
+            validate_local_inventory_package_zip_identity(
+                command.zip_content,
+                expectations=expectations,
+            )
         except LocalInventoryPackageError as exc:
             raise ValueError(str(exc)) from exc
-        if identity.export_id != transfer.source_export_id.strip():
-            raise ValueError("package export_id mismatch")
-        if (transfer.source_capture_session_id or "").strip():
-            manifest_session = (identity.capture_session_id or "").strip()
-            if manifest_session != transfer.source_capture_session_id.strip():
-                raise ValueError("package capture_session_id mismatch")
-        if transfer.source_inventory_id:
-            manifest_inv = (identity.inventory_id or "").strip()
-            if manifest_inv and manifest_inv != transfer.source_inventory_id.strip():
-                raise ValueError("package inventory_id mismatch")
         claimed = self._repo.try_claim_transfer(
             transfer.id,
+            claim_owner_id=claim_owner,
             expected_status="pending",
             new_status="transferring",
             now=now,
+            lease_duration=DEFAULT_PREVIEW_CLAIM_LEASE,
+            renew_if_owner_matches=True,
         )
-        if claimed is None and transfer.status != "transferring":
+        if claimed is None:
             raise ValueError("transfer already claimed")
-        working = claimed or transfer
+        working = claimed
         try:
             package = self._preview.execute(
                 inventory_id=working.target_inventory_id,
                 content=command.zip_content,
             )
         except Exception as exc:
-            if working.status == "transferring":
-                self._repo.save_transfer(
-                    RemotePackageTransferRequest(
-                        id=working.id,
-                        client_id=working.client_id,
-                        device_id=working.device_id,
-                        target_inventory_id=working.target_inventory_id,
-                        source_capture_session_id=working.source_capture_session_id,
-                        source_export_id=working.source_export_id,
-                        idempotency_key=working.idempotency_key,
-                        status="pending",
-                        expires_at=working.expires_at,
-                        created_at=working.created_at,
-                        updated_at=now,
-                        source_inventory_id=working.source_inventory_id,
-                        package_id=working.package_id,
-                        server_export_id=working.server_export_id,
-                        error_code="PREVIEW_FAILED",
-                        error_message=str(exc)[:500],
-                        created_by_user_id=working.created_by_user_id,
-                    )
-                )
+            failed = replace(
+                working,
+                status="pending",
+                updated_at=now,
+                claim_owner_id=None,
+                claim_expires_at=None,
+                claim_fencing_token=working.claim_fencing_token + 1,
+                error_code="PREVIEW_FAILED",
+                error_message=str(exc)[:500],
+            )
+            self._repo.try_persist_transfer_with_claim(
+                failed,
+                claim_owner_id=claim_owner,
+                fencing_token=working.claim_fencing_token,
+            )
             raise
-        if package.export_id != working.source_export_id:
-            self._fail_transfer(
-                working,
-                now=now,
-                error_code="PACKAGE_EXPORT_MISMATCH",
-                error_message="uploaded package export_id does not match transfer request",
-            )
-            raise ValueError("package export_id mismatch")
-        if (working.source_capture_session_id or "").strip() and (
-            package.capture_session_id or ""
-        ).strip() != working.source_capture_session_id.strip():
-            self._fail_transfer(
-                working,
-                now=now,
-                error_code="PACKAGE_SESSION_MISMATCH",
-                error_message="uploaded package capture_session_id does not match transfer request",
-            )
-            raise ValueError("package capture_session_id mismatch")
         updated = RemotePackageTransferRequest(
             id=working.id,
             client_id=working.client_id,
@@ -355,10 +409,21 @@ class DevicePreviewRemoteTransferUseCase:
             source_inventory_id=working.source_inventory_id,
             package_id=package.id,
             server_export_id=package.export_id,
+            expected_package_checksum_sha256=working.expected_package_checksum_sha256,
+            expected_csv_checksum_sha256=working.expected_csv_checksum_sha256,
+            claim_owner_id=None,
+            claim_fencing_token=working.claim_fencing_token + 1,
+            claim_expires_at=None,
             created_by_user_id=working.created_by_user_id,
         )
-        self._repo.save_transfer(updated)
-        return updated, package
+        persisted = self._repo.try_persist_transfer_with_claim(
+            updated,
+            claim_owner_id=claim_owner,
+            fencing_token=working.claim_fencing_token,
+        )
+        if persisted is None:
+            raise ValueError("transfer claim lost during preview")
+        return persisted, package
 
     def _fail_transfer(
         self,
@@ -384,6 +449,8 @@ class DevicePreviewRemoteTransferUseCase:
                 source_inventory_id=transfer.source_inventory_id,
                 package_id=transfer.package_id,
                 server_export_id=transfer.server_export_id,
+                expected_package_checksum_sha256=transfer.expected_package_checksum_sha256,
+                expected_csv_checksum_sha256=transfer.expected_csv_checksum_sha256,
                 error_code=error_code,
                 error_message=error_message[:500],
                 created_by_user_id=transfer.created_by_user_id,
@@ -412,39 +479,41 @@ class ConfirmRemotePackageTransferUseCase:
         self._clock = clock
 
     def execute(self, command: ConfirmRemotePackageTransferCommand):
+        now = self._clock.now()
+        self._repo.expire_stale_transfers(now=now)
         transfer = self._repo.get_transfer_by_id(command.transfer_id.strip())
         if transfer is None or transfer.client_id != command.client_id.strip():
             raise ValueError("transfer not found")
-        if transfer.status != "preview_ready":
-            raise ValueError("transfer not ready for confirm")
         if not transfer.server_export_id:
             raise ValueError("missing server export id")
+        if transfer.status == "confirmed":
+            result = self._confirm.execute(
+                inventory_id=transfer.target_inventory_id,
+                export_id=transfer.server_export_id,
+                conflict_policy=command.conflict_policy,
+                client_supplier_id=command.client_supplier_id,
+            )
+            return transfer, result
+        if transfer.status != "preview_ready":
+            raise ValueError("transfer not ready for confirm")
+        if transfer.expires_at <= now:
+            raise ValueError("transfer expired")
         result = self._confirm.execute(
             inventory_id=transfer.target_inventory_id,
             export_id=transfer.server_export_id,
             conflict_policy=command.conflict_policy,
             client_supplier_id=command.client_supplier_id,
         )
-        now = self._clock.now()
-        updated = RemotePackageTransferRequest(
-            id=transfer.id,
-            client_id=transfer.client_id,
-            device_id=transfer.device_id,
-            target_inventory_id=transfer.target_inventory_id,
-            source_capture_session_id=transfer.source_capture_session_id,
-            source_export_id=transfer.source_export_id,
-            idempotency_key=transfer.idempotency_key,
-            status="confirmed",
-            expires_at=transfer.expires_at,
-            created_at=transfer.created_at,
-            updated_at=now,
-            source_inventory_id=transfer.source_inventory_id,
-            package_id=transfer.package_id,
-            server_export_id=transfer.server_export_id,
-            created_by_user_id=transfer.created_by_user_id,
+        finalized, already_confirmed = self._repo.try_finalize_transfer_confirm(
+            transfer.id,
+            client_id=command.client_id.strip(),
+            now=now,
         )
-        self._repo.save_transfer(updated)
-        return updated, result
+        if finalized is None:
+            raise ValueError("transfer not ready for confirm")
+        if already_confirmed:
+            return finalized, result
+        return finalized, result
 
 
 class ListClientRaspberryDevicesUseCase:
