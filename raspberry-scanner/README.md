@@ -1,9 +1,12 @@
-# Raspberry scanner local (V1)
+# Dinamic Scanner V2 (Raspberry Pi)
 
-Módulo aislado para una Raspberry Pi que publica una página local, recibe
-lecturas RAW de un scanner serial y mantiene un snapshot local de configuración
-de reconocimiento por cliente/proveedor. Antes de escanear se seleccionan cliente
-y proveedor (o **Todos**) exclusivamente desde ese snapshot local.
+Módulo para Raspberry Pi + tablet: panel local (6 pantallas), lecturas **RAW**
+durables (JSONL sin deduplicación), captura de fotos, export ZIP
+`DINAMIC_LOCAL_AISLE_EXPORT` v2 y subida opcional a Dinamic Gemini. La selección
+de cliente/proveedor/inventario/pasillo usa snapshot offline sincronizado por
+`X-Device-Token`.
+
+**Validación DIN-748:** plan, umbrales y scripts offline en [`VALIDATION.md`](VALIDATION.md), runbook en [`docs/RUNBOOK.md`](docs/RUNBOOK.md), checklist de campo en [`docs/FIELD-CHECKLIST.md`](docs/FIELD-CHECKLIST.md).
 
 ## Decisiones y alcance
 
@@ -57,6 +60,14 @@ Ejecutar tests sin hardware:
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 -m unittest tests.test_din748_validation_scripts -v
+```
+
+Generar dataset sintético y verificar equivalencia (DIN-748):
+
+```bash
+python3 scripts/din748_generate_synthetic_data.py --output /tmp/din748-synth
+# Ver VALIDATION.md para verify_equivalence y report_metrics
 ```
 
 ## Preparar y ejecutar en Raspberry Pi
@@ -182,7 +193,7 @@ red propio de esa imagen y conservá el servicio web separado.
 
 ## Validación física pendiente
 
-Los tests cubren framing serial sin hardware, concurrencia de inicio/parada,
-lecturas RAW y reconexión simulada. Falta validar físicamente
-en Raspberry: identificación de dispositivo, baud rate/modo real, permisos de
-grupo, reconexión USB y acceso desde un cliente conectado al hotspot.
+Los tests y scripts `din748_*` cubren equivalencia RAW↔ZIP↔parser y métricas con
+datos sintéticos. **Pendiente en sitio** (Pi + GM65-S + Camera v2 + tablet): ver
+[`VALIDATION.md`](VALIDATION.md) y [`docs/FIELD-CHECKLIST.md`](docs/FIELD-CHECKLIST.md).
+No afirmar aptitud de vuelo sin prueba real autorizada.
