@@ -36,10 +36,8 @@ from src.config import load_settings
 from src.domain.local_csv_import.entities import LocalCsvImport
 from src.domain.local_csv_import.sources import INGESTION_SOURCE_LOCAL_CSV_IMPORT
 from src.domain.local_inventory_package.entities import LocalInventoryPackage
+from src.api.errors.package_import_http import raise_package_import_error
 from src.domain.local_inventory_package.errors import (
-    PACKAGE_EXPORT_CONFLICT,
-    PACKAGE_IMPORT_DISABLED,
-    PACKAGE_NOT_FOUND,
     LocalInventoryPackageDisabledError,
     LocalInventoryPackageImportError,
 )
@@ -188,19 +186,7 @@ def _response(
 
 
 def _raise_package_error(exc: LocalInventoryPackageImportError) -> None:
-    status = 422
-    if exc.code in {
-        PACKAGE_IMPORT_DISABLED,
-        PACKAGE_NOT_FOUND,
-        "INVENTORY_NOT_FOUND",
-        "PACKAGE_AISLE_NOT_FOUND",
-    }:
-        status = 404
-    elif exc.code in {PACKAGE_EXPORT_CONFLICT, "LOCAL_CSV_SECONDARY_CONFLICT"}:
-        status = 409
-    elif exc.code in {"PACKAGE_UNCOMPRESSED_TOO_LARGE", "PACKAGE_FILE_TOO_LARGE"}:
-        status = 413
-    raise StructuredApiHttpError(status, error_code=exc.code, detail=str(exc)) from exc
+    raise_package_import_error(exc)
 
 
 async def _read_zip_request(request: Request, max_bytes: int) -> bytes:

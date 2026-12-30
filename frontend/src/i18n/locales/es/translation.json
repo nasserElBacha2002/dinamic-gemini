@@ -1334,7 +1334,8 @@
         "invalid_status": "Este archivo no está en un estado que permita confirmar. Volvé a validar o reintentá.",
         "materialization_failed": "Falló la materialización de la importación. Reintentá confirmar.",
         "inventory_mismatch": "El ZIP pertenece a otro inventario. Abrí el inventario correcto (el del manifesto) o elegí el export que corresponde a este inventario.",
-        "supplier_ambiguous": "Hay varios proveedores para el cliente: elegí cuál asociar al pasillo nuevo antes de confirmar."
+        "supplier_ambiguous": "Hay varios proveedores para el cliente: elegí cuál asociar al pasillo nuevo antes de confirmar.",
+        "package_not_found": "No hay un paquete en preview para ese export. Volvé a validar el ZIP."
       },
       "preview_ready": "Export {{exportId}}: {{valid}}/{{total}} filas válidas, {{rejected}} rechazadas, {{photos}} fotos.",
       "preview_ready_txt": "Export {{exportId}} · pasillo {{aisle}}: {{products}} productos, {{positions}} posiciones, {{omitted}} omitidos; {{valid}}/{{total}} filas válidas, {{rejected}} rechazadas.",
